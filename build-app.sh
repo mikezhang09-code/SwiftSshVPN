@@ -1,0 +1,64 @@
+#!/bin/bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_DIR="$ROOT_DIR/build/SwiftSshVPN.app"
+CONTENTS_DIR="$APP_DIR/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+echo "Building SwiftSshVPN (release)..."
+cd "$ROOT_DIR"
+swift build -c release
+
+BIN_DIR="$(swift build -c release --show-bin-path)"
+BIN_PATH="$BIN_DIR/SwiftSshVPN"
+BUNDLE_PATH="$BIN_DIR/SwiftSshVPN_SwiftSshVPN.bundle"
+
+rm -rf "$APP_DIR"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+
+cp "$BIN_PATH" "$MACOS_DIR/SwiftSshVPN"
+chmod +x "$MACOS_DIR/SwiftSshVPN"
+
+if [ -d "$BUNDLE_PATH" ]; then
+    cp -R "$BUNDLE_PATH" "$RESOURCES_DIR/"
+fi
+cp "$ROOT_DIR/Sources/SwiftSshVPN/Resources/hev-socks5-tunnel" "$RESOURCES_DIR/hev-socks5-tunnel"
+cp "$ROOT_DIR/Sources/SwiftSshVPN/Resources/vpn-helper.sh" "$RESOURCES_DIR/vpn-helper.sh"
+chmod +x "$RESOURCES_DIR/hev-socks5-tunnel" "$RESOURCES_DIR/vpn-helper.sh"
+
+cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>SwiftSshVPN</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.swiftsshvpn.macos</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>SwiftSshVPN</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>SwiftSshVPN uses administrator privileges to configure the macOS utun VPN interface, routes, and DNS.</string>
+</dict>
+</plist>
+EOF
+
+codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true
+
+echo "Built app at: $APP_DIR"

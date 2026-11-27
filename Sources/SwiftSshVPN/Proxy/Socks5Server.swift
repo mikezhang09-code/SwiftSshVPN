@@ -1,0 +1,1510 @@
+import Foundation
+import Darwin
+
+/// Local SOCKS5 server (RFC 1928) backed by `TunnelTransport`:
+/// - TCP (`CONNECT`) runs over a multi-queue POSIX `DispatchSource` splice into the OpenSSH `-D` pool (or `CSSH`).
+/// - UDP (`UDP ASSOCIATE`) intercepts DNS queries (port 53), serves an ASCII-case-normalized TTL cache,
+///   coalesces duplicate in-flight queries, and forwards misses over persistent pipelined DNS-over-TCP connections.
+private final class IPv6CapabilityTracker: @unchecked Sendable {
+    private enum State {
+        case unknown
+        case probing
+        case supported
+        case unsupported(untilNs: UInt64)
+    }
+
+    private let lock = NSLock()
+    private var state: State = .unknown
+    private let retryIntervalNs: UInt64 = 300_000_000_000
+
+    /// Returns `(allowedToDial, isProbe)`. Only one connection probes when state is unknown/expired.
+    func beginAttempt() -> (allowed: Bool, isProbe: Bool) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        return lock.withLock {
+            switch state {
+            case .supported:
+                return (true, false)
+            case .unknown:
+                state = .probing
+                return (true, true)
+            case .probing:
+                return (false, false)
+            case .unsupported(let untilNs):
+                if now >= untilNs {
+                    state = .probing
+                    return (true, true)
+                }
+                return (false, false)
+            }
+        }
+    }
+
+    func recordSuccess() {
+        lock.withLock {
+            state = .supported
+        }
+    }
+
+    func releaseProbeIfCancelled() {
+        lock.withLock {
+            if case .probing = state {
+                state = .unknown
+            }
+        }
+    }
+
+    func recordFailure(logOnce: () -> Void) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let shouldLog: Bool = lock.withLock {
+            switch state {
+            case .supported:
+                return false
+            case .unknown, .probing:
+                state = .unsupported(untilNs: now &+ retryIntervalNs)
+                return true
+            case .unsupported:
+                state = .unsupported(untilNs: now &+ retryIntervalNs)
+                return false
+            }
+        }
+        if shouldLog {
+            logOnce()
+        }
+    }
+}
+
+final class Socks5Server: @unchecked Sendable {
+    let port: UInt16
+    private let transport: TunnelTransport
+    private let acceptQueue = DispatchQueue(label: "com.swiftsshvpn.socks5.accept", qos: .userInitiated)
+    private let udpQueue = DispatchQueue(label: "com.swiftsshvpn.socks5.udp", qos: .userInitiated)
+    private let udpQueueKey = DispatchSpecificKey<UInt8>()
+
+    private var tcpListenFd: Int32 = -1
+    private var tcpAcceptSource: DispatchSourceRead?
+    private var statsTimer: DispatchSourceTimer?
+
+    private var tcpConnections: [ObjectIdentifier: Socks5TcpConnection] = [:]
+    private let lock = NSLock()
+    private let ipv6Capability = IPv6CapabilityTracker()
+    private let dnsCache = DnsResponseCache(defaultTtlSeconds: 300)
+    private let dnsPending = DnsPendingQueries()
+    private lazy var dnsTcpPool = DnsTcpPool(transport: transport) { [weak self] message in
+        self?.logError(message)
+    }
+
+    private var udpFd: Int32 = -1
+    private var udpPort: UInt16 = 0
+    private var udpReadSource: DispatchSourceRead?
+
+    private var onStatsUpdate: ((Int, UInt64, UInt64) -> Void)?
+    private var activeTcpCount: Int = 0
+    private var totalBytesSent: UInt64 = 0
+    private var totalBytesReceived: UInt64 = 0
+    private var traceLogBudget = 30
+    private var errorLogBudget = 40
+    private var stopped = false
+    private var statsDirty = false
+
+    fileprivate func logTrace(_ message: String) {
+        let shouldLog: Bool = lock.withLock {
+            guard traceLogBudget > 0 else { return false }
+            traceLogBudget -= 1
+            return true
+        }
+        if shouldLog {
+            transport.log(message)
+        }
+    }
+
+    fileprivate func logError(_ message: String) {
+        let shouldLog: Bool = lock.withLock {
+            guard errorLogBudget > 0 else { return false }
+            errorLogBudget -= 1
+            return true
+        }
+        if shouldLog {
+            transport.log(message)
+        }
+    }
+
+    init(port: UInt16, transport: TunnelTransport, onStatsUpdate: ((Int, UInt64, UInt64) -> Void)? = nil) {
+        self.port = port
+        self.transport = transport
+        self.onStatsUpdate = onStatsUpdate
+        self.udpQueue.setSpecific(key: udpQueueKey, value: 1)
+    }
+
+    func start() throws {
+        try startUdpRelay()
+
+        let listenFd = try Socks5Dialer.createLoopbackListener(port: port, backlog: 512)
+        self.tcpListenFd = listenFd
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: listenFd, queue: acceptQueue)
+        source.setEventHandler { [weak self] in
+            self?.acceptPending()
+        }
+        source.setCancelHandler {
+            Darwin.close(listenFd)
+        }
+        self.tcpAcceptSource = source
+        source.resume()
+
+        let timer = DispatchSource.makeTimerSource(queue: acceptQueue)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            self?.publishStatsIfNeeded()
+        }
+        self.statsTimer = timer
+        timer.resume()
+
+        transport.log("SOCKS5 + DNS proxy listening on 127.0.0.1:\(port) (UDP relay :\(udpPort))")
+    }
+
+    func stop() {
+        let conns: [ObjectIdentifier: Socks5TcpConnection] = lock.withLock {
+            if stopped { return [:] }
+            stopped = true
+            let copy = tcpConnections
+            tcpConnections.removeAll()
+            activeTcpCount = 0
+            return copy
+        }
+
+        statsTimer?.cancel()
+        statsTimer = nil
+        tcpAcceptSource?.cancel()
+        tcpAcceptSource = nil
+        tcpListenFd = -1
+
+        dnsTcpPool.stop()
+
+        udpQueue.async { [weak self] in
+            guard let self else { return }
+            self.udpReadSource?.cancel()
+            self.udpReadSource = nil
+            self.udpFd = -1
+        }
+
+        for (_, conn) in conns {
+            conn.close()
+        }
+    }
+
+    // MARK: - UDP Relay (Persistent DNS-over-TCP with TTL Cache)
+
+    private func startUdpRelay() throws {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "Socks5Server", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to create UDP relay socket"])
+        }
+        _ = Darwin.fcntl(fd, F_SETFL, Darwin.fcntl(fd, F_GETFL) | O_NONBLOCK)
+
+        var buf: Int32 = 262_144
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            Darwin.close(fd)
+            throw NSError(domain: "Socks5Server", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to bind UDP relay socket"])
+        }
+
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRes == 0 else {
+            Darwin.close(fd)
+            throw NSError(domain: "Socks5Server", code: 4, userInfo: [NSLocalizedDescriptionKey: "getsockname failed on UDP relay"])
+        }
+
+        self.udpFd = fd
+        self.udpPort = UInt16(bigEndian: boundAddr.sin_port)
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: udpQueue)
+        source.setEventHandler { [weak self] in
+            self?.drainUdpSocket()
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+        source.resume()
+        self.udpReadSource = source
+    }
+
+    private func drainUdpSocket() {
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while udpFd >= 0 {
+            var srcAddr = sockaddr_storage()
+            var srcLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let n = withUnsafeMutablePointer(to: &srcAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.recvfrom(udpFd, &buffer, buffer.count, 0, $0, &srcLen)
+                }
+            }
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                break
+            }
+            handleUdpDatagram(buffer[0..<n], from: srcAddr, addrLen: srcLen)
+        }
+    }
+
+    private func handleUdpDatagram(_ b: ArraySlice<UInt8>, from clientAddr: sockaddr_storage, addrLen: socklen_t) {
+        let base = b.startIndex
+        guard b.count >= 10, b[base] == 0, b[base + 1] == 0, b[base + 2] == 0 else { return }
+
+        let atyp = b[base + 3]
+        let dstHost: String
+        let offset: Int
+        switch atyp {
+        case 0x01:
+            guard b.count >= 10 else { return }
+            dstHost = "\(b[base + 4]).\(b[base + 5]).\(b[base + 6]).\(b[base + 7])"
+            offset = base + 8
+        case 0x03:
+            guard b.count >= 5 else { return }
+            let dlen = Int(b[base + 4])
+            guard b.count >= 5 + dlen + 2 else { return }
+            dstHost = String(bytes: b[(base + 5)..<(base + 5 + dlen)], encoding: .utf8) ?? ""
+            offset = base + 5 + dlen
+        case 0x04:
+            guard b.count >= 22 else { return }
+            let parts = (0..<8).map { i in String(format: "%02x%02x", b[base + 4 + i * 2], b[base + 4 + i * 2 + 1]) }
+            dstHost = parts.joined(separator: ":")
+            offset = base + 20
+        default:
+            return
+        }
+
+        let dstPort = Int(b[offset]) << 8 | Int(b[offset + 1])
+        let headerEnd = offset + 2
+        guard dstPort == 53, !dstHost.isEmpty, headerEnd < b.endIndex else {
+            // Non-DNS UDP (e.g. QUIC/443) is dropped so clients fall back to TCP.
+            return
+        }
+
+        let header = Data(b[base..<headerEnd])
+        let dnsQuery = Data(b[headerEnd..<b.endIndex])
+
+        if let cached = dnsCache.lookup(query: dnsQuery) {
+            var datagram = Data(capacity: header.count + cached.count)
+            datagram.append(header)
+            datagram.append(cached)
+            sendUdpDatagram(datagram, to: clientAddr, addrLen: addrLen)
+            return
+        }
+
+        let upstreamDnsHost = Self.resolvePublicDnsHost(dstHost)
+        addTraffic(sent: UInt64(dnsQuery.count), received: 0)
+        logTrace("[DNS] query \(dstHost):53 -> \(upstreamDnsHost):53 (\(dnsQuery.count)B)")
+
+        let shouldForward = dnsPending.join(query: dnsQuery) { [weak self] response in
+            guard let self, var reply = response else { return }
+            if reply.count >= 2 && dnsQuery.count >= 2 {
+                reply[0] = dnsQuery[0]
+                reply[1] = dnsQuery[1]
+            }
+            var datagram = Data(capacity: header.count + reply.count)
+            datagram.append(header)
+            datagram.append(reply)
+            self.sendUdpDatagram(datagram, to: clientAddr, addrLen: addrLen)
+        }
+
+        if shouldForward {
+            forwardDnsOverTcp(host: upstreamDnsHost, query: dnsQuery)
+        }
+    }
+
+    private static func resolvePublicDnsHost(_ host: String) -> String {
+        var addr = in_addr()
+        guard inet_pton(AF_INET, host, &addr) == 1 else {
+            return "1.1.1.1"
+        }
+        let ip = UInt32(bigEndian: addr.s_addr)
+        let b0 = (ip >> 24) & 0xff
+        let b1 = (ip >> 16) & 0xff
+        // Redirect loopback, RFC1918, link-local, and CGNAT (e.g. Tailscale 100.64/10, hotspot 172.20.10.1)
+        // to public 1.1.1.1 since the remote VPS cannot reach local/private resolvers.
+        let isPrivate = (b0 == 0)
+            || (b0 == 10)
+            || (b0 == 127)
+            || (b0 == 172 && (16...31).contains(b1))
+            || (b0 == 192 && b1 == 168)
+            || (b0 == 169 && b1 == 254)
+            || (b0 == 100 && (64...127).contains(b1))
+            || (b0 == 198 && (b1 == 18 || b1 == 19))
+        return isPrivate ? "1.1.1.1" : host
+    }
+
+    private func forwardDnsOverTcp(host: String, query: Data) {
+        switch transport {
+        case .openSsh:
+            dnsTcpPool.query(host: host, query: query) { [weak self] response in
+                guard let self else { return }
+                if let response {
+                    self.finishDns(response, query: query)
+                } else {
+                    self.dnsPending.fail(query: query)
+                }
+            }
+
+        case .libssh2(let session):
+            Task { [weak self] in
+                guard let self else { return }
+                await self.forwardDnsOverLibssh2(session: session, host: host, query: query)
+            }
+        }
+    }
+
+    private func forwardDnsOverLibssh2(session: SocketSession, host: String, query: Data) async {
+        var tcpPayload = Data(capacity: 2 + query.count)
+        var lenBE = UInt16(query.count).bigEndian
+        tcpPayload.append(Data(bytes: &lenBE, count: 2))
+        tcpPayload.append(query)
+
+        let state = DnsRelayState()
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if state.markFailedIfIncomplete() {
+                self?.dnsPending.fail(query: query)
+            }
+        }
+
+        let ch = await session.tunnelTcp(
+            host: host,
+            port: 53,
+            originatingHost: "127.0.0.1",
+            originatingPort: Int32(udpPort)
+        ) { [weak self] channel, out, _, eof in
+            guard let self else { return }
+            if let out, !out.isEmpty, let response = state.appendAndExtract(out) {
+                timeoutTask.cancel()
+                self.finishDns(response, query: query)
+                await channel.close()
+                session.unregister(channel: channel)
+                return
+            }
+            if eof {
+                timeoutTask.cancel()
+                if state.markFailedIfIncomplete() {
+                    self.dnsPending.fail(query: query)
+                }
+                session.unregister(channel: channel)
+            }
+        }
+
+        guard let ch else {
+            timeoutTask.cancel()
+            if state.markFailedIfIncomplete() {
+                dnsPending.fail(query: query)
+            }
+            let err = await session.lastErrorMessage()
+            transport.log("DNS-over-TCP direct-tcpip failed for \(host):53: \(err)")
+            return
+        }
+
+        session.activate(channel: ch)
+        await ch.send(tcpPayload) { [weak self] sent in
+            if sent != tcpPayload.count {
+                timeoutTask.cancel()
+                if state.markFailedIfIncomplete() {
+                    self?.dnsPending.fail(query: query)
+                }
+                session.unregister(channel: ch)
+                Task { await ch.close() }
+            }
+        }
+    }
+
+    private func finishDns(_ response: Data, query: Data) {
+        dnsCache.store(query: query, response: response)
+        addTraffic(sent: 0, received: UInt64(response.count))
+        dnsPending.resolve(query: query, response: response)
+    }
+
+    private func sendUdpDatagram(_ data: Data, to addr: sockaddr_storage, addrLen: socklen_t) {
+        let sendBlock: () -> Void = { [weak self] in
+            guard let self, self.udpFd >= 0 else { return }
+            var copy = addr
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                withUnsafePointer(to: &copy) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        _ = Darwin.sendto(self.udpFd, base, data.count, 0, $0, addrLen)
+                    }
+                }
+            }
+        }
+
+        if DispatchQueue.getSpecific(key: udpQueueKey) != nil {
+            sendBlock()
+        } else {
+            udpQueue.async(execute: sendBlock)
+        }
+    }
+
+    // MARK: - TCP Connection Acceptance
+
+    private func acceptPending() {
+        while tcpListenFd >= 0 {
+            var addr = sockaddr_storage()
+            var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let clientFd = withUnsafeMutablePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(tcpListenFd, $0, &len)
+                }
+            }
+            if clientFd < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+
+            let workerQueue = ProxyWorkerPool.nextQueue()
+            let tcpConn = Socks5TcpConnection(
+                clientFd: clientFd,
+                transport: transport,
+                localPort: port,
+                udpRelayPort: udpPort,
+                queue: workerQueue,
+                ipv6Capability: ipv6Capability,
+                onTrace: { [weak self] message in self?.logTrace(message) },
+                onErrorLog: { [weak self] message in self?.logError(message) },
+                onTcpConnectStart: { [weak self] in
+                    guard let self else { return }
+                    self.lock.withLock {
+                        self.activeTcpCount += 1
+                        self.statsDirty = true
+                    }
+                },
+                onTraffic: { [weak self] sent, received in
+                    self?.addTraffic(sent: sent, received: received)
+                },
+                onClose: { [weak self] closed, wasActiveTcp in
+                    guard let self else { return }
+                    self.lock.withLock {
+                        self.tcpConnections.removeValue(forKey: ObjectIdentifier(closed))
+                        if wasActiveTcp {
+                            self.activeTcpCount = max(0, self.activeTcpCount - 1)
+                        }
+                        self.statsDirty = true
+                    }
+                }
+            )
+            let id = ObjectIdentifier(tcpConn)
+            let added = lock.withLock {
+                guard !stopped, tcpConnections[id] == nil else { return false }
+                tcpConnections[id] = tcpConn
+                return true
+            }
+            guard added else {
+                Darwin.close(clientFd)
+                continue
+            }
+            workerQueue.async {
+                tcpConn.start()
+            }
+        }
+    }
+
+    // MARK: - Traffic Accounting (throttled 4 Hz)
+
+    func addTraffic(sent: UInt64, received: UInt64) {
+        lock.withLock {
+            totalBytesSent &+= sent
+            totalBytesReceived &+= received
+            statsDirty = true
+        }
+    }
+
+    private func publishStatsIfNeeded() {
+        let snapshot: (Int, UInt64, UInt64)? = lock.withLock {
+            guard statsDirty else { return nil }
+            statsDirty = false
+            return (activeTcpCount, totalBytesSent, totalBytesReceived)
+        }
+        if let snapshot {
+            onStatsUpdate?(snapshot.0, snapshot.1, snapshot.2)
+        }
+    }
+}
+
+// MARK: - Persistent Pipelined DNS-over-TCP Pool (RFC 7766)
+
+private final class DnsTcpPool: @unchecked Sendable {
+    private let transport: TunnelTransport
+    private let onTrace: (String) -> Void
+    private let queue = DispatchQueue(label: "com.swiftsshvpn.dns.tcp", qos: .userInitiated)
+    private var connections: [String: DnsTcpConnection] = [:]
+    private var stopped = false
+
+    init(transport: TunnelTransport, onTrace: @escaping (String) -> Void) {
+        self.transport = transport
+        self.onTrace = onTrace
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stopped = true
+            for (_, conn) in self.connections {
+                conn.close(reason: "stopped")
+            }
+            self.connections.removeAll()
+        }
+    }
+
+    func query(host: String, query: Data, attempt: Int = 0, completion: @escaping (Data?) -> Void) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else {
+                completion(nil)
+                return
+            }
+            guard case .openSsh(let pool, _) = self.transport else {
+                completion(nil)
+                return
+            }
+
+            let conn: DnsTcpConnection
+            if let existing = self.connections[host], !existing.isClosed {
+                conn = existing
+            } else {
+                guard let socksPort = pool.nextPort() else {
+                    completion(nil)
+                    return
+                }
+                let created = DnsTcpConnection(host: host, socksPort: socksPort, queue: self.queue, onTrace: self.onTrace) { [weak self] failed in
+                    guard let self else { return }
+                    if self.connections[host] === failed {
+                        self.connections.removeValue(forKey: host)
+                    }
+                }
+                self.connections[host] = created
+                created.start()
+                conn = created
+            }
+
+            conn.enqueue(query: query) { [weak self] result in
+                guard let self else {
+                    completion(nil)
+                    return
+                }
+                switch result {
+                case .success(let response):
+                    completion(response)
+                case .failure(let retryable):
+                    if retryable && attempt == 0 && !self.stopped {
+                        if self.connections[host] === conn {
+                            self.connections.removeValue(forKey: host)
+                        }
+                        self.query(host: host, query: query, attempt: 1, completion: completion)
+                    } else {
+                        completion(nil)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private enum DnsQueryResult {
+    case success(Data)
+    case failure(retryable: Bool)
+}
+
+private final class DnsTcpConnection: @unchecked Sendable {
+    private struct InFlightQuery {
+        let origTx0: UInt8
+        let origTx1: UInt8
+        let timeoutTimer: DispatchSourceTimer
+        let completion: (DnsQueryResult) -> Void
+    }
+
+    private struct QueuedQuery {
+        let query: Data
+        let completion: (DnsQueryResult) -> Void
+    }
+
+    private let host: String
+    private let socksPort: UInt16
+    private let queue: DispatchQueue
+    private let onTrace: (String) -> Void
+    private let onDead: (DnsTcpConnection) -> Void
+
+    private var stream: PosixStream?
+    private var dialStream: PosixStream?
+    private var ready = false
+    private(set) var isClosed = false
+
+    private var nextTxId: UInt16 = 1
+    private var pendingBeforeReady: [QueuedQuery] = []
+    private var inFlight: [UInt16: InFlightQuery] = [:]
+    private var rxBuffer: [UInt8] = []
+    private var rxOffset = 0
+    private var rxScratch = [UInt8](repeating: 0, count: 16384)
+
+    init(
+        host: String,
+        socksPort: UInt16,
+        queue: DispatchQueue,
+        onTrace: @escaping (String) -> Void,
+        onDead: @escaping (DnsTcpConnection) -> Void
+    ) {
+        self.host = host
+        self.socksPort = socksPort
+        self.queue = queue
+        self.onTrace = onTrace
+        self.onDead = onDead
+    }
+
+    func start() {
+        dialStream = Socks5Dialer.dialPosix(
+            to: host,
+            port: 53,
+            viaSocksPort: socksPort,
+            queue: queue,
+            timeoutSeconds: 6.0
+        ) { [weak self] result in
+            guard let self else { return }
+            self.dialStream = nil
+            guard !self.isClosed else {
+                if case .success(let (s, _)) = result { s.close() }
+                return
+            }
+            switch result {
+            case .success(let (connected, leftover)):
+                self.ready = true
+                self.stream = connected
+                connected.onReadable = { [weak self] s in
+                    self?.readResponses(from: s)
+                }
+                connected.onError = { [weak self] _, _ in
+                    self?.close(reason: "DNS TCP upstream error")
+                }
+                connected.setReadingEnabled(true)
+                if !leftover.isEmpty {
+                    self.rxBuffer.append(contentsOf: leftover)
+                    self.drainFrames()
+                }
+                let queued = self.pendingBeforeReady
+                self.pendingBeforeReady.removeAll()
+                for item in queued {
+                    self.sendNow(query: item.query, completion: item.completion)
+                }
+
+            case .failure(let err):
+                self.onTrace("[DNS] dial \(self.host):53 failed: \(err.localizedDescription)")
+                self.close(reason: err.localizedDescription, retryable: false)
+            }
+        }
+    }
+
+    func enqueue(query: Data, completion: @escaping (DnsQueryResult) -> Void) {
+        guard !isClosed else {
+            completion(.failure(retryable: true))
+            return
+        }
+        guard query.count >= 2 else {
+            completion(.failure(retryable: false))
+            return
+        }
+        if !ready {
+            pendingBeforeReady.append(QueuedQuery(query: query, completion: completion))
+        } else {
+            sendNow(query: query, completion: completion)
+        }
+    }
+
+    private func sendNow(query: Data, completion: @escaping (DnsQueryResult) -> Void) {
+        guard !isClosed, let stream else {
+            completion(.failure(retryable: true))
+            return
+        }
+
+        let wireId = allocateWireTxId()
+        var frame = Data(capacity: 2 + query.count)
+        let len = UInt16(query.count)
+        frame.append(UInt8(len >> 8))
+        frame.append(UInt8(len & 0xff))
+        frame.append(UInt8(wireId >> 8))
+        frame.append(UInt8(wireId & 0xff))
+        frame.append(query[2...])
+
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .seconds(4))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            if let item = self.inFlight.removeValue(forKey: wireId) {
+                item.timeoutTimer.cancel()
+                item.completion(.failure(retryable: false))
+            }
+        }
+        timer.resume()
+
+        inFlight[wireId] = InFlightQuery(
+            origTx0: query[0],
+            origTx1: query[1],
+            timeoutTimer: timer,
+            completion: completion
+        )
+
+        if !stream.writeData(frame) {
+            close(reason: "DNS TCP write failed")
+        }
+    }
+
+    private func allocateWireTxId() -> UInt16 {
+        for _ in 0..<65535 {
+            let candidate = nextTxId
+            nextTxId = nextTxId == UInt16.max ? 1 : (nextTxId &+ 1)
+            if inFlight[candidate] == nil {
+                return candidate
+            }
+        }
+        return nextTxId
+    }
+
+    private func readResponses(from s: PosixStream) {
+        while !isClosed {
+            let n = Darwin.recv(s.fd, &rxScratch, rxScratch.count, 0)
+            if n > 0 {
+                rxBuffer.append(contentsOf: rxScratch[0..<n])
+                drainFrames()
+            } else if n == 0 {
+                close(reason: "DNS TCP upstream EOF")
+                return
+            } else {
+                if errno == EAGAIN || errno == EWOULDBLOCK { return }
+                if errno == EINTR { continue }
+                close(reason: "DNS TCP recv error")
+                return
+            }
+        }
+    }
+
+    private func drainFrames() {
+        while rxBuffer.count - rxOffset >= 2 {
+            let b0 = rxBuffer[rxOffset]
+            let b1 = rxBuffer[rxOffset + 1]
+            let frameLen = (Int(b0) << 8) | Int(b1)
+            guard frameLen > 0 else {
+                close(reason: "Invalid DNS TCP frame length 0")
+                return
+            }
+            guard rxBuffer.count - rxOffset >= 2 + frameLen else {
+                break
+            }
+            var response = Data(rxBuffer[(rxOffset + 2)..<(rxOffset + 2 + frameLen)])
+            rxOffset += 2 + frameLen
+
+            if response.count >= 2 {
+                let wireId = (UInt16(response[0]) << 8) | UInt16(response[1])
+                if let item = inFlight.removeValue(forKey: wireId) {
+                    item.timeoutTimer.cancel()
+                    response[0] = item.origTx0
+                    response[1] = item.origTx1
+                    item.completion(.success(response))
+                }
+            }
+        }
+
+        if rxOffset == rxBuffer.count {
+            rxBuffer.removeAll(keepingCapacity: rxBuffer.capacity <= 32768)
+            rxOffset = 0
+        } else if rxOffset >= 16384 && rxOffset * 2 >= rxBuffer.count {
+            rxBuffer.removeFirst(rxOffset)
+            rxOffset = 0
+        }
+    }
+
+    func close(reason: String, retryable: Bool = true) {
+        guard !isClosed else { return }
+        isClosed = true
+        ready = false
+        dialStream?.close()
+        dialStream = nil
+        stream?.close()
+        stream = nil
+
+        let queued = pendingBeforeReady
+        pendingBeforeReady.removeAll()
+        for item in queued {
+            item.completion(.failure(retryable: retryable))
+        }
+
+        let active = inFlight
+        inFlight.removeAll()
+        for (_, item) in active {
+            item.timeoutTimer.cancel()
+            item.completion(.failure(retryable: retryable))
+        }
+        onDead(self)
+    }
+}
+
+// MARK: - DNS Cache & Coalescing
+
+private final class DnsResponseCache: @unchecked Sendable {
+    private struct Entry {
+        let response: Data
+        let expiresAt: Date
+        var lastAccess: Date
+    }
+
+    private let defaultTtl: TimeInterval
+    private let maxEntries = 2048
+    private let lock = NSLock()
+    private var entries: [Data: Entry] = [:]
+
+    init(defaultTtlSeconds: TimeInterval) {
+        self.defaultTtl = defaultTtlSeconds
+    }
+
+    func lookup(query: Data) -> Data? {
+        guard let key = DnsResponseCache.questionKey(from: query), query.count >= 2 else { return nil }
+        let now = Date()
+        let cached = lock.withLock { () -> Data? in
+            guard var entry = entries[key] else { return nil }
+            if entry.expiresAt <= now {
+                entries.removeValue(forKey: key)
+                return nil
+            }
+            entry.lastAccess = now
+            entries[key] = entry
+            return entry.response
+        }
+        guard var reply = cached, reply.count >= 2 else { return nil }
+        reply[0] = query[0]
+        reply[1] = query[1]
+        return reply
+    }
+
+    func store(query: Data, response: Data) {
+        let rcode = response.count >= 12 ? Int(response[3] & 0x0f) : 0xff
+        guard rcode == 0 || rcode == 3, let key = DnsResponseCache.questionKey(from: query) else { return }
+
+        let now = Date()
+        let ttl: TimeInterval
+        if rcode == 3 {
+            ttl = 30
+        } else if let parsedTtl = DnsResponseCache.minimumAnswerTTL(from: response) {
+            ttl = max(30, min(3600, TimeInterval(parsedTtl)))
+        } else {
+            ttl = defaultTtl
+        }
+
+        lock.withLock {
+            if entries.count >= maxEntries {
+                // First prune expired entries, then evict oldest-accessed quarter if still full.
+                for (k, v) in entries where v.expiresAt <= now {
+                    entries.removeValue(forKey: k)
+                }
+                if entries.count >= maxEntries {
+                    let dropCount = max(1, entries.count / 4)
+                    let oldest = entries.sorted { $0.value.lastAccess < $1.value.lastAccess }.prefix(dropCount)
+                    for (k, _) in oldest {
+                        entries.removeValue(forKey: k)
+                    }
+                }
+            }
+            entries[key] = Entry(response: response, expiresAt: now.addingTimeInterval(ttl), lastAccess: now)
+        }
+    }
+
+    /// Extracts an ASCII-lowercased DNS question key (QNAME + QTYPE + QCLASS).
+    static func questionKey(from packet: Data) -> Data? {
+        guard packet.count > 16, packet[4] == 0, packet[5] == 1 else { return nil }
+        var index = 12
+        var key = Data(capacity: 64)
+        while index < packet.count {
+            let length = Int(packet[index])
+            key.append(packet[index])
+            index += 1
+            if length == 0 { break }
+            if (length & 0xc0) != 0 { return nil }
+            guard index + length <= packet.count else { return nil }
+            for i in index..<(index + length) {
+                let c = packet[i]
+                key.append((c >= 65 && c <= 90) ? (c + 32) : c)
+            }
+            index += length
+        }
+        guard index + 4 <= packet.count else { return nil }
+        key.append(packet[index..<(index + 4)])
+        return key
+    }
+
+    private static func skipDnsName(in packet: Data, startingAt start: Int) -> Int? {
+        var idx = start
+        var steps = 0
+        while idx < packet.count && steps < 128 {
+            steps += 1
+            let len = Int(packet[idx])
+            if len == 0 {
+                return idx + 1
+            }
+            if (len & 0xc0) == 0xc0 {
+                guard idx + 2 <= packet.count else { return nil }
+                return idx + 2
+            }
+            if (len & 0xc0) != 0 {
+                return nil
+            }
+            idx += 1 + len
+        }
+        return nil
+    }
+
+    private static func minimumAnswerTTL(from response: Data) -> UInt32? {
+        guard response.count >= 12 else { return nil }
+        let qdCount = Int(response[4]) << 8 | Int(response[5])
+        let anCount = Int(response[6]) << 8 | Int(response[7])
+        guard anCount > 0 else { return nil }
+
+        var offset = 12
+        for _ in 0..<qdCount {
+            guard let next = skipDnsName(in: response, startingAt: offset), next + 4 <= response.count else {
+                return nil
+            }
+            offset = next + 4
+        }
+
+        var minTtl: UInt32?
+        for _ in 0..<min(anCount, 16) {
+            guard let nameEnd = skipDnsName(in: response, startingAt: offset), nameEnd + 10 <= response.count else {
+                break
+            }
+            let ttl = (UInt32(response[nameEnd + 4]) << 24)
+                | (UInt32(response[nameEnd + 5]) << 16)
+                | (UInt32(response[nameEnd + 6]) << 8)
+                | UInt32(response[nameEnd + 7])
+            let rdLength = Int(response[nameEnd + 8]) << 8 | Int(response[nameEnd + 9])
+            let nextRR = nameEnd + 10 + rdLength
+            guard nextRR <= response.count else { break }
+            minTtl = minTtl.map { min($0, ttl) } ?? ttl
+            offset = nextRR
+        }
+        return minTtl
+    }
+}
+
+private final class DnsPendingQueries: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: [Data: [(Data?) -> Void]] = [:]
+
+    func join(query: Data, onResolved: @escaping (Data?) -> Void) -> Bool {
+        guard let key = DnsResponseCache.questionKey(from: query) else { return true }
+        return lock.withLock {
+            if pending[key] != nil {
+                pending[key]?.append(onResolved)
+                return false
+            }
+            pending[key] = [onResolved]
+            return true
+        }
+    }
+
+    func resolve(query: Data, response: Data) {
+        guard let key = DnsResponseCache.questionKey(from: query) else { return }
+        let callbacks = lock.withLock { pending.removeValue(forKey: key) ?? [] }
+        for cb in callbacks {
+            cb(response)
+        }
+    }
+
+    func fail(query: Data) {
+        guard let key = DnsResponseCache.questionKey(from: query) else { return }
+        let callbacks = lock.withLock { pending.removeValue(forKey: key) ?? [] }
+        for cb in callbacks {
+            cb(nil)
+        }
+    }
+}
+
+private final class DnsRelayState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var completed = false
+
+    func appendAndExtract(_ chunk: Data) -> Data? {
+        lock.withLock {
+            if completed { return nil }
+            buffer.append(chunk)
+            guard buffer.count >= 2 else { return nil }
+            let length = Int(buffer[0]) << 8 | Int(buffer[1])
+            guard length > 0, buffer.count >= length + 2 else { return nil }
+            completed = true
+            return Data(buffer[2..<(length + 2)])
+        }
+    }
+
+    func markFailedIfIncomplete() -> Bool {
+        lock.withLock {
+            if completed { return false }
+            completed = true
+            return true
+        }
+    }
+}
+
+// MARK: - Per-Connection SOCKS5 State Machine
+
+private final class Socks5TcpConnection: @unchecked Sendable {
+    private enum Phase {
+        case greeting
+        case request
+        case udpControl
+        case dialing
+        case relaying
+        case closed
+    }
+
+    private let clientStream: PosixStream
+    private let transport: TunnelTransport
+    private let localPort: UInt16
+    private let udpRelayPort: UInt16
+    private let queue: DispatchQueue
+    private let ipv6Capability: IPv6CapabilityTracker
+    private let onTrace: (String) -> Void
+    private let onErrorLog: (String) -> Void
+    private let onTcpConnectStart: () -> Void
+    private let onTraffic: (UInt64, UInt64) -> Void
+    private let onClose: (Socks5TcpConnection, Bool) -> Void
+
+    private var phase: Phase = .greeting
+    private var rxBuffer: [UInt8] = []
+    private var countedAsActiveTcp = false
+    private var clientReadEOF = false
+    private var holdsIPv6Probe = false
+
+    private var dialStream: PosixStream?
+    private var relay: PosixRelay?
+    private var channel: Channel?
+    private let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: 262_144)
+
+    init(
+        clientFd: Int32,
+        transport: TunnelTransport,
+        localPort: UInt16,
+        udpRelayPort: UInt16,
+        queue: DispatchQueue,
+        ipv6Capability: IPv6CapabilityTracker,
+        onTrace: @escaping (String) -> Void,
+        onErrorLog: @escaping (String) -> Void,
+        onTcpConnectStart: @escaping () -> Void,
+        onTraffic: @escaping (UInt64, UInt64) -> Void,
+        onClose: @escaping (Socks5TcpConnection, Bool) -> Void
+    ) {
+        self.clientStream = PosixStream(fd: clientFd, queue: queue)
+        self.transport = transport
+        self.localPort = localPort
+        self.udpRelayPort = udpRelayPort
+        self.queue = queue
+        self.ipv6Capability = ipv6Capability
+        self.onTrace = onTrace
+        self.onErrorLog = onErrorLog
+        self.onTcpConnectStart = onTcpConnectStart
+        self.onTraffic = onTraffic
+        self.onClose = onClose
+    }
+
+    deinit {
+        scratch.deallocate()
+    }
+
+    func start() {
+        guard phase != .closed else { return }
+        clientStream.startSources(enableRead: true, enableWrite: false)
+        clientStream.onError = { [weak self] _, _ in
+            self?.closeOnQueue()
+        }
+        clientStream.onReadable = { [weak self] stream in
+            self?.handleHandshakeReadable(stream)
+        }
+    }
+
+    private func handleHandshakeReadable(_ stream: PosixStream) {
+        while phase == .greeting || phase == .request || phase == .udpControl {
+            let n = Darwin.recv(stream.fd, scratch, 4096, 0)
+            if n > 0 {
+                if phase == .udpControl {
+                    continue
+                }
+                rxBuffer.append(contentsOf: UnsafeBufferPointer(start: scratch, count: n))
+                if phase == .greeting {
+                    parseGreeting()
+                }
+                if phase == .request {
+                    parseRequest()
+                }
+            } else if n == 0 {
+                closeOnQueue()
+                return
+            } else {
+                if errno == EAGAIN || errno == EWOULDBLOCK { return }
+                if errno == EINTR { continue }
+                closeOnQueue()
+                return
+            }
+        }
+    }
+
+    private func parseGreeting() {
+        guard rxBuffer.count >= 2 else { return }
+        guard rxBuffer[0] == 5 else {
+            closeOnQueue()
+            return
+        }
+        let methodCount = Int(rxBuffer[1])
+        guard rxBuffer.count >= 2 + methodCount else { return }
+        rxBuffer.removeFirst(2 + methodCount)
+
+        phase = .request
+        // Write method selection reply immediately without blocking pipelined CONNECT parsing.
+        if !clientStream.writeBytes([5, 0]) {
+            closeOnQueue()
+        }
+    }
+
+    private func parseRequest() {
+        guard rxBuffer.count >= 4 else { return }
+        guard rxBuffer[0] == 5 else {
+            closeOnQueue()
+            return
+        }
+        let command = rxBuffer[1]
+        let atyp = rxBuffer[3]
+        let host: String
+        let offset: Int
+        switch atyp {
+        case 1:
+            guard rxBuffer.count >= 10 else { return }
+            host = "\(rxBuffer[4]).\(rxBuffer[5]).\(rxBuffer[6]).\(rxBuffer[7])"
+            offset = 8
+        case 3:
+            guard rxBuffer.count >= 5 else { return }
+            let length = Int(rxBuffer[4])
+            guard rxBuffer.count >= 5 + length + 2 else { return }
+            host = String(bytes: rxBuffer[5..<(5 + length)], encoding: .utf8) ?? ""
+            offset = 5 + length
+        case 4:
+            guard rxBuffer.count >= 22 else { return }
+            host = (0..<8).map { i in String(format: "%02x%02x", rxBuffer[4 + i * 2], rxBuffer[5 + i * 2]) }.joined(separator: ":")
+            offset = 20
+        default:
+            replyAndClose(code: 8)
+            return
+        }
+
+        let targetPort = (Int(rxBuffer[offset]) << 8) | Int(rxBuffer[offset + 1])
+        rxBuffer.removeFirst(offset + 2)
+
+        guard command == 1 else {
+            if command == 3 {
+                phase = .udpControl
+                let reply: [UInt8] = [5, 0, 0, 1, 127, 0, 0, 1, UInt8(udpRelayPort >> 8), UInt8(udpRelayPort & 255)]
+                if !clientStream.writeBytes(reply) {
+                    closeOnQueue()
+                }
+            } else {
+                replyAndClose(code: 7)
+            }
+            return
+        }
+
+        guard !host.isEmpty, targetPort > 0 else {
+            replyAndClose(code: 4)
+            return
+        }
+
+        let isIPv6Target = (atyp == 4)
+        if isIPv6Target {
+            let decision = ipv6Capability.beginAttempt()
+            if !decision.allowed {
+                replyAndClose(code: 4)
+                return
+            }
+            holdsIPv6Probe = decision.isProbe
+        }
+
+        phase = .dialing
+        clientStream.setReadingEnabled(false)
+        countedAsActiveTcp = true
+        onTcpConnectStart()
+        openTunnel(host: host, port: targetPort, isIPv6: isIPv6Target)
+    }
+
+    private func openTunnel(host: String, port: Int, isIPv6: Bool) {
+        onTrace("[SOCKS5] CONNECT \(host):\(port)")
+        switch transport {
+        case .openSsh(let pool, _):
+            dialOpenSshPool(host: host, port: port, isIPv6: isIPv6, pool: pool, attempt: 0)
+
+        case .libssh2(let session):
+            Task { [weak self] in
+                await self?.openLibsshTunnel(session: session, host: host, port: port, isIPv6: isIPv6)
+            }
+        }
+    }
+
+    private func dialOpenSshPool(host: String, port: Int, isIPv6: Bool, pool: OpenSshPortPool, attempt: Int) {
+        guard phase == .dialing, let upPort = pool.nextPort() else {
+            replyAndClose(code: 5)
+            return
+        }
+
+        dialStream = Socks5Dialer.dialPosix(
+            to: host,
+            port: port,
+            viaSocksPort: upPort,
+            queue: queue,
+            timeoutSeconds: 8.0
+        ) { [weak self] result in
+            guard let self else { return }
+            self.dialStream = nil
+            guard self.phase == .dialing else {
+                if case .success(let (up, _)) = result { up.close() }
+                return
+            }
+
+            switch result {
+            case .success(let (upstream, leftover)):
+                if isIPv6 {
+                    self.holdsIPv6Probe = false
+                    self.ipv6Capability.recordSuccess()
+                }
+                self.phase = .relaying
+                var clientHead: [UInt8] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+                if !leftover.isEmpty {
+                    self.onTraffic(0, UInt64(leftover.count))
+                    clientHead.append(contentsOf: leftover)
+                }
+                guard self.clientStream.writeBytes(clientHead) else {
+                    upstream.close()
+                    self.closeOnQueue()
+                    return
+                }
+
+                if !self.rxBuffer.isEmpty {
+                    let initial = self.rxBuffer
+                    self.rxBuffer.removeAll(keepingCapacity: false)
+                    self.onTraffic(UInt64(initial.count), 0)
+                    guard upstream.writeBytes(initial) else {
+                        upstream.close()
+                        self.closeOnQueue()
+                        return
+                    }
+                }
+
+                let posixRelay = PosixRelay(
+                    client: self.clientStream,
+                    upstream: upstream,
+                    onBytes: { [weak self] sent, received in
+                        self?.onTraffic(UInt64(sent), UInt64(received))
+                    },
+                    onClose: { [weak self] in
+                        self?.closeOnQueue()
+                    }
+                )
+                self.relay = posixRelay
+                posixRelay.start()
+
+            case .failure(let err):
+                // Retry once on another OpenSSH tunnel worker if multiple tunnels exist in the pool.
+                if attempt == 0 && pool.count > 1 {
+                    self.dialOpenSshPool(host: host, port: port, isIPv6: isIPv6, pool: pool, attempt: 1)
+                    return
+                }
+                if isIPv6 {
+                    let nsErr = err as NSError
+                    let wasProbe = self.holdsIPv6Probe
+                    self.holdsIPv6Probe = false
+                    if wasProbe || (1...8).contains(nsErr.code) {
+                        self.ipv6Capability.recordFailure {
+                            self.onErrorLog("[SOCKS5] IPv6 unavailable on VPS (code \(nsErr.code)); fast-failing IPv6 -> IPv4 for 300s")
+                        }
+                    } else {
+                        self.onErrorLog("[SOCKS5] CONNECT failed \(host):\(port): \(err.localizedDescription)")
+                    }
+                } else {
+                    self.onErrorLog("[SOCKS5] CONNECT failed \(host):\(port): \(err.localizedDescription)")
+                }
+                self.replyAndClose(code: isIPv6 ? 4 : 5)
+            }
+        }
+    }
+
+    private func openLibsshTunnel(session: SocketSession, host: String, port: Int, isIPv6: Bool) async {
+        let channel = await session.tunnelTcp(
+            host: host,
+            port: Int32(port),
+            originatingHost: "127.0.0.1",
+            originatingPort: Int32(localPort)
+        ) { [weak self] _, out, _, eof in
+            guard let self else { return }
+            self.queue.async {
+                guard self.phase == .relaying else { return }
+                if let out, !out.isEmpty {
+                    self.onTraffic(0, UInt64(out.count))
+                    if !self.clientStream.writeData(out) {
+                        self.closeOnQueue()
+                        return
+                    }
+                }
+                if eof {
+                    self.clientStream.shutdownWrite()
+                    if self.clientReadEOF {
+                        self.closeOnQueue()
+                    }
+                }
+            }
+        }
+
+        guard let channel else {
+            queue.async { [weak self] in
+                guard let self else { return }
+                if isIPv6 {
+                    self.holdsIPv6Probe = false
+                    self.ipv6Capability.recordFailure {
+                        self.onErrorLog("[SOCKS5] IPv6 unavailable on VPS; fast-failing IPv6 -> IPv4 for 300s")
+                    }
+                } else {
+                    self.onErrorLog("[SOCKS5] CONNECT failed \(host):\(port) via libssh2")
+                }
+                self.replyAndClose(code: isIPv6 ? 4 : 5)
+            }
+            return
+        }
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.phase == .dialing else {
+                if self.holdsIPv6Probe {
+                    self.holdsIPv6Probe = false
+                    self.ipv6Capability.releaseProbeIfCancelled()
+                }
+                Task {
+                    await channel.close()
+                    session.unregister(channel: channel)
+                }
+                return
+            }
+            if isIPv6 {
+                self.holdsIPv6Probe = false
+                self.ipv6Capability.recordSuccess()
+            }
+            self.channel = channel
+            self.phase = .relaying
+            session.activate(channel: channel)
+
+            guard self.clientStream.writeBytes([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]) else {
+                self.closeOnQueue()
+                return
+            }
+
+            if !self.rxBuffer.isEmpty {
+                let initial = Data(self.rxBuffer)
+                self.rxBuffer.removeAll(keepingCapacity: false)
+                self.onTraffic(UInt64(initial.count), 0)
+                Task { [weak self] in
+                    await channel.send(initial) { sent in
+                        self?.queue.async {
+                            guard let self, self.phase == .relaying else { return }
+                            if sent != initial.count {
+                                self.closeOnQueue()
+                            } else {
+                                self.startLibsshReadPump(channel: channel)
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.startLibsshReadPump(channel: channel)
+            }
+        }
+    }
+
+    private func startLibsshReadPump(channel: Channel) {
+        clientStream.onReadable = { [weak self] stream in
+            guard let self, self.phase == .relaying else { return }
+            let n = Darwin.read(stream.fd, self.scratch, 262_144)
+            if n > 0 {
+                stream.setReadingEnabled(false)
+                let payload = Data(bytes: self.scratch, count: n)
+                self.onTraffic(UInt64(n), 0)
+                Task { [weak self] in
+                    await channel.send(payload) { sent in
+                        self?.queue.async {
+                            guard let self, self.phase == .relaying else { return }
+                            if sent != n {
+                                self.closeOnQueue()
+                            } else {
+                                self.clientStream.setReadingEnabled(true)
+                            }
+                        }
+                    }
+                }
+            } else if n == 0 {
+                self.clientReadEOF = true
+                stream.setReadingEnabled(false)
+            } else if errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
+                self.closeOnQueue()
+            }
+        }
+        clientStream.setReadingEnabled(true)
+    }
+
+    private func replyAndClose(code: UInt8) {
+        if phase != .closed {
+            _ = clientStream.writeBytes([5, code, 0, 1, 0, 0, 0, 0, 0, 0])
+        }
+        closeOnQueue()
+    }
+
+    func close() {
+        queue.async {
+            self.closeOnQueue()
+        }
+    }
+
+    private func closeOnQueue() {
+        guard phase != .closed else { return }
+        phase = .closed
+        if holdsIPv6Probe {
+            holdsIPv6Probe = false
+            ipv6Capability.releaseProbeIfCancelled()
+        }
+        rxBuffer.removeAll(keepingCapacity: false)
+        dialStream?.close()
+        dialStream = nil
+        if let relay {
+            self.relay = nil
+            relay.close()
+        } else {
+            clientStream.close()
+        }
+        if let channel, case .libssh2(let session) = transport {
+            self.channel = nil
+            Task {
+                await channel.close()
+                session.unregister(channel: channel)
+            }
+        }
+        onClose(self, countedAsActiveTcp)
+    }
+}

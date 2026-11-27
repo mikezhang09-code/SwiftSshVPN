@@ -1,0 +1,14 @@
+{
+  "pins" : [
+    {
+      "identity" : "libssh2prebuild",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/DimaRU/Libssh2Prebuild",
+      "state" : {
+        "revision" : "56e4285f64a34f543cba5d40805537ac927f9723",
+        "version" : "1.11.0-OpenSSL-1-1-1w"
+      }
+    }
+  ],
+  "version" : 2
+}

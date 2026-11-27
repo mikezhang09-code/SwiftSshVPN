@@ -1,0 +1,269 @@
+import Foundation
+import Darwin
+
+/// Manages an OpenSSH `/usr/bin/ssh -N -D` child process for high-concurrency,
+/// pipelined `direct-tcpip` multiplexing after `CSSH` completes host-key & auth checks.
+final class OpenSshTunnelProcess: @unchecked Sendable {
+    let socksPort: UInt16
+
+    private var process: Process?
+    private var askpassDir: URL?
+    private var stderrPipe: Pipe?
+    private var stopping = false
+    private let lock = NSLock()
+
+    var onLog: ((String) -> Void)?
+    var onUnexpectedExit: ((Int32) -> Void)?
+
+    init() throws {
+        self.socksPort = try OpenSshTunnelProcess.pickFreeLoopbackPort()
+    }
+
+    deinit {
+        stop()
+    }
+
+    func start(
+        hostname: String,
+        port: Int,
+        username: String,
+        keyPath: String?,
+        secret: String?,
+        knownHostsFiles: [String],
+        strictHostKeyChecking: Bool = false,
+        forceIPv4: Bool = false
+    ) async throws {
+        var env = ProcessInfo.processInfo.environment
+        var args: [String] = [
+            "-N", "-T",
+            "-D", "127.0.0.1:\(socksPort)",
+            "-p", "\(port)",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "TCPKeepAlive=yes",
+            "-o", "Compression=no",
+            "-o", "IPQoS=throughput",
+            "-c", "aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com",
+            "-o", "ControlMaster=no",
+            "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=\(strictHostKeyChecking ? "yes" : "accept-new")"
+        ]
+        if forceIPv4 {
+            args.insert("-4", at: 0)
+        }
+
+        let existingHosts = knownHostsFiles.filter { !$0.isEmpty }
+        if !existingHosts.isEmpty {
+            let quoted = existingHosts
+                .map { "\"\($0)\"" }
+                .joined(separator: " ")
+            args += ["-o", "UserKnownHostsFile=\(quoted)"]
+        }
+
+        if let keyPath, !keyPath.isEmpty {
+            args += [
+                "-i", keyPath,
+                "-o", "IdentitiesOnly=yes",
+                "-o", "PubkeyAuthentication=yes",
+                "-o", "PasswordAuthentication=no",
+                "-o", "KbdInteractiveAuthentication=no"
+            ]
+        } else {
+            args += [
+                "-o", "PubkeyAuthentication=no",
+                "-o", "PasswordAuthentication=yes"
+            ]
+        }
+
+        if let secret, !secret.isEmpty {
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("swiftsshvpn-ap-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            let scriptURL = dir.appendingPathComponent("askpass.sh")
+            let script = "#!/bin/sh\nprintf '%s\\n' \"$SWIFTSSHVPN_ASKPASS_SECRET\"\n"
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+            self.askpassDir = dir
+
+            env["DISPLAY"] = "1"
+            env["SSH_ASKPASS"] = scriptURL.path
+            env["SSH_ASKPASS_REQUIRE"] = "force"
+            env["SWIFTSSHVPN_ASKPASS_SECRET"] = secret
+        } else if keyPath != nil {
+            args += ["-o", "BatchMode=yes"]
+        }
+
+        args.append("\(username)@\(hostname)")
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        proc.arguments = args
+        proc.environment = env
+        proc.standardInput = FileHandle.nullDevice
+
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        proc.standardOutput = FileHandle.nullDevice
+        self.stderrPipe = errPipe
+
+        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            for line in text.split(separator: "\n") {
+                let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty {
+                    self?.onLog?("[ssh] \(clean)")
+                }
+            }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            guard let self else { return }
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            let intentional = self.lock.withLock { self.stopping }
+            if !intentional {
+                self.onUnexpectedExit?(p.terminationStatus)
+            }
+        }
+
+        self.process = proc
+        try proc.run()
+        onLog?("[ssh] starting OpenSSH -D 127.0.0.1:\(socksPort) -> \(username)@\(hostname):\(port)")
+
+        let deadline = Date().addingTimeInterval(12)
+        while Date() < deadline {
+            if !proc.isRunning {
+                cleanupAskpass()
+                throw NSError(
+                    domain: "OpenSshTunnelProcess",
+                    code: Int(proc.terminationStatus),
+                    userInfo: [NSLocalizedDescriptionKey: "OpenSSH exited with status \(proc.terminationStatus)"]
+                )
+            }
+            if OpenSshTunnelProcess.isLoopbackPortReady(socksPort) {
+                onLog?("[ssh] OpenSSH -D ready on 127.0.0.1:\(socksPort)")
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        stop()
+        throw NSError(
+            domain: "OpenSshTunnelProcess",
+            code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for OpenSSH SOCKS5 listener"]
+        )
+    }
+
+    func stop() {
+        let proc: Process? = lock.withLock {
+            if stopping { return nil }
+            stopping = true
+            let p = process
+            process = nil
+            return p
+        }
+        stderrPipe?.fileHandleForReading.readabilityHandler = nil
+        stderrPipe = nil
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
+        cleanupAskpass()
+    }
+
+    private func cleanupAskpass() {
+        if let dir = askpassDir {
+            askpassDir = nil
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
+
+    private static func pickFreeLoopbackPort() throws -> UInt16 {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "OpenSshTunnelProcess", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate ephemeral port"])
+        }
+        defer { Darwin.close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0 else {
+            throw NSError(domain: "OpenSshTunnelProcess", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to bind ephemeral port"])
+        }
+
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRes == 0 else {
+            throw NSError(domain: "OpenSshTunnelProcess", code: 3, userInfo: [NSLocalizedDescriptionKey: "getsockname failed"])
+        }
+        return UInt16(bigEndian: bound.sin_port)
+    }
+
+    private static func isLoopbackPortReady(_ port: UInt16) -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        _ = Darwin.fcntl(fd, F_SETFL, Darwin.fcntl(fd, F_GETFL) | O_NONBLOCK)
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = port.bigEndian
+
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if connected != 0 {
+            if errno != EINPROGRESS { return false }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            guard Darwin.poll(&pfd, 1, 50) > 0, (pfd.revents & Int16(POLLOUT)) != 0 else {
+                return false
+            }
+            var soError: Int32 = 0
+            var len = socklen_t(MemoryLayout<Int32>.size)
+            guard Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0, soError == 0 else {
+                return false
+            }
+        }
+
+        var greeting: [UInt8] = [0x05, 0x01, 0x00]
+        let sent = greeting.withUnsafeMutableBytes { raw in
+            Darwin.send(fd, raw.baseAddress, raw.count, 0)
+        }
+        guard sent == greeting.count else { return false }
+
+        var pfdIn = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        guard Darwin.poll(&pfdIn, 1, 50) > 0, (pfdIn.revents & Int16(POLLIN)) != 0 else {
+            return false
+        }
+
+        var reply = [UInt8](repeating: 0, count: 2)
+        let received = reply.withUnsafeMutableBytes { raw in
+            Darwin.recv(fd, raw.baseAddress, raw.count, 0)
+        }
+        return received == 2 && reply[0] == 0x05 && reply[1] == 0x00
+    }
+}
