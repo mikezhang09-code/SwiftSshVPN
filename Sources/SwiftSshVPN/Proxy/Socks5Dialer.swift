@@ -120,6 +120,30 @@ enum TunnelTransport: @unchecked Sendable {
     }
 }
 
+/// Per-worker-queue traffic accumulator that avoids cross-core lock contention on hot packet paths.
+final class TrafficShard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sent: UInt64 = 0
+    private var received: UInt64 = 0
+
+    func add(sent s: UInt64, received r: UInt64) {
+        lock.lock()
+        sent &+= s
+        received &+= r
+        lock.unlock()
+    }
+
+    func drain() -> (sent: UInt64, received: UInt64) {
+        lock.lock()
+        let s = sent
+        let r = received
+        sent = 0
+        received = 0
+        lock.unlock()
+        return (s, r)
+    }
+}
+
 /// Pool of serial I/O queues sharded across CPU cores so independent proxy flows
 /// never contend on a single serial DispatchQueue.
 enum ProxyWorkerPool {
@@ -136,30 +160,41 @@ enum ProxyWorkerPool {
     }
 
     private static let scratchKey = DispatchSpecificKey<ScratchBox>()
+    private static let shardKey = DispatchSpecificKey<TrafficShard>()
     static let scratchCapacity = 262_144
 
-    private static let queues: [DispatchQueue] = {
+    private static let workerEntries: [(queue: DispatchQueue, shard: TrafficShard)] = {
         let count = max(4, min(12, ProcessInfo.processInfo.activeProcessorCount))
         return (0..<count).map { idx in
             let q = DispatchQueue(label: "com.swiftsshvpn.proxy.io.\(idx)", qos: .userInitiated)
+            let shard = TrafficShard()
             q.setSpecific(key: scratchKey, value: ScratchBox(capacity: scratchCapacity))
-            return q
+            q.setSpecific(key: shardKey, value: shard)
+            return (q, shard)
         }
     }()
     private static let lock = NSLock()
     private static var nextIndex = 0
 
+    static var allShards: [TrafficShard] {
+        workerEntries.map(\.shard)
+    }
+
     static func nextQueue() -> DispatchQueue {
         let idx = lock.withLock { () -> Int in
             let current = nextIndex
-            nextIndex = (nextIndex &+ 1) % queues.count
+            nextIndex = (nextIndex &+ 1) % workerEntries.count
             return current
         }
-        return queues[idx]
+        return workerEntries[idx].queue
     }
 
     static func sharedScratch(for queue: DispatchQueue) -> UnsafeMutablePointer<UInt8>? {
         queue.getSpecific(key: scratchKey)?.ptr
+    }
+
+    static func trafficShard(for queue: DispatchQueue) -> TrafficShard? {
+        queue.getSpecific(key: shardKey)
     }
 }
 

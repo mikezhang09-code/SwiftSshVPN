@@ -66,6 +66,24 @@ enum SplitTunnelCIDR {
         return result
     }
 
+    static func normalizeIPv4(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var v4 = in_addr()
+        guard !trimmed.isEmpty, inet_pton(AF_INET, trimmed, &v4) == 1 else { return nil }
+        return trimmed
+    }
+
+    static func parseIPv4List(_ text: String) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for token in text.components(separatedBy: CharacterSet(charactersIn: ",;\n\r\t ")) {
+            if let ip = normalizeIPv4(token), seen.insert(ip).inserted {
+                result.append(ip)
+            }
+        }
+        return result
+    }
+
     static func loadBundledChinaIPv4CIDRs() -> [String] {
         let candidates: [URL?] = [
             Bundle.main.url(forResource: "china_ipv4", withExtension: "txt"),

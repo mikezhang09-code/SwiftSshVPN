@@ -87,20 +87,26 @@ final class Socks5Server: @unchecked Sendable {
     private var tcpConnections: [ObjectIdentifier: Socks5TcpConnection] = [:]
     private let lock = NSLock()
     private let ipv6Capability = IPv6CapabilityTracker()
+    private let dnsServers: [String]
     private let dnsCache = DnsResponseCache(defaultTtlSeconds: 300)
     private let dnsPending = DnsPendingQueries()
-    private lazy var dnsTcpPool = DnsTcpPool(transport: transport) { [weak self] message in
+    private lazy var dnsTcpPool = DnsTcpPool(transport: transport, dnsServers: dnsServers) { [weak self] message in
         self?.logError(message)
     }
 
     private var udpFd: Int32 = -1
     private var udpPort: UInt16 = 0
     private var udpReadSource: DispatchSourceRead?
+    private let enableUdpRelay: Bool
+    private let udpgwPort: UInt16
+    private var udpgwClient: UdpgwRelayClient?
 
     private var onStatsUpdate: ((Int, UInt64, UInt64) -> Void)?
     private var activeTcpCount: Int = 0
     private var totalBytesSent: UInt64 = 0
     private var totalBytesReceived: UInt64 = 0
+    private let udpTrafficShard = TrafficShard()
+    private let fallbackTrafficShard = TrafficShard()
     private var traceLogBudget = 30
     private var errorLogBudget = 40
     private var stopped = false
@@ -139,9 +145,20 @@ final class Socks5Server: @unchecked Sendable {
         }
     }
 
-    init(port: UInt16, transport: TunnelTransport, onStatsUpdate: ((Int, UInt64, UInt64) -> Void)? = nil) {
+    init(
+        port: UInt16,
+        transport: TunnelTransport,
+        dnsServers: [String] = ["1.1.1.1", "8.8.8.8"],
+        enableUdpRelay: Bool = false,
+        udpgwPort: UInt16 = 7300,
+        onStatsUpdate: ((Int, UInt64, UInt64) -> Void)? = nil
+    ) {
         self.port = port
         self.transport = transport
+        let cleanedDns = dnsServers.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        self.dnsServers = cleanedDns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : cleanedDns
+        self.enableUdpRelay = enableUdpRelay
+        self.udpgwPort = udpgwPort
         self.onStatsUpdate = onStatsUpdate
         self.udpQueue.setSpecific(key: udpQueueKey, value: 1)
     }
@@ -190,6 +207,8 @@ final class Socks5Server: @unchecked Sendable {
         tcpListenFd = -1
 
         dnsTcpPool.stop()
+        udpgwClient?.stop()
+        udpgwClient = nil
 
         udpQueue.async { [weak self] in
             guard let self else { return }
@@ -256,6 +275,22 @@ final class Socks5Server: @unchecked Sendable {
         }
         source.resume()
         self.udpReadSource = source
+
+        if enableUdpRelay {
+            let client = UdpgwRelayClient(
+                transport: transport,
+                udpgwPort: udpgwPort,
+                queue: udpQueue,
+                onTraffic: { [weak self] sent, received in
+                    self?.udpTrafficShard.add(sent: sent, received: received)
+                },
+                onUdpReply: { [weak self] datagram, addr, addrLen in
+                    self?.sendUdpDatagram(datagram, to: addr, addrLen: addrLen)
+                }
+            )
+            self.udpgwClient = client
+            client.startProbe()
+        }
     }
 
     private func drainUdpSocket() {
@@ -282,22 +317,26 @@ final class Socks5Server: @unchecked Sendable {
 
         let atyp = b[base + 3]
         let dstHost: String
+        let udpgwAddr: UdpgwAddress?
         let offset: Int
         switch atyp {
         case 0x01:
             guard b.count >= 10 else { return }
             dstHost = "\(b[base + 4]).\(b[base + 5]).\(b[base + 6]).\(b[base + 7])"
+            udpgwAddr = .ipv4(Data(b[(base + 4)..<(base + 8)]))
             offset = base + 8
         case 0x03:
             guard b.count >= 5 else { return }
             let dlen = Int(b[base + 4])
             guard b.count >= 5 + dlen + 2 else { return }
             dstHost = String(bytes: b[(base + 5)..<(base + 5 + dlen)], encoding: .utf8) ?? ""
+            udpgwAddr = nil
             offset = base + 5 + dlen
         case 0x04:
             guard b.count >= 22 else { return }
             let parts = (0..<8).map { i in String(format: "%02x%02x", b[base + 4 + i * 2], b[base + 4 + i * 2 + 1]) }
             dstHost = parts.joined(separator: ":")
+            udpgwAddr = .ipv6(Data(b[(base + 4)..<(base + 20)]))
             offset = base + 20
         default:
             return
@@ -305,10 +344,25 @@ final class Socks5Server: @unchecked Sendable {
 
         let dstPort = Int(b[offset]) << 8 | Int(b[offset + 1])
         let headerEnd = offset + 2
-        guard dstPort == 53, !dstHost.isEmpty, headerEnd < b.endIndex else {
-            // Non-DNS UDP (e.g. QUIC/443) is dropped so clients fall back to TCP.
+        if dstPort != 53 {
+            // Forward non-DNS UDP only if full UDP relay is enabled AND remote udpgw was detected;
+            // otherwise drop silently so QUIC/HTTP3 falls back quickly to TCP.
+            if !isKillSwitchBlocking(),
+               (1...65535).contains(dstPort),
+               headerEnd < b.endIndex,
+               let udpgwAddr,
+               let udpgwClient {
+                udpgwClient.forward(
+                    address: udpgwAddr,
+                    dstPort: UInt16(dstPort),
+                    payload: Data(b[headerEnd..<b.endIndex]),
+                    from: clientAddr,
+                    addrLen: addrLen
+                )
+            }
             return
         }
+        guard !dstHost.isEmpty, headerEnd < b.endIndex else { return }
 
         let header = Data(b[base..<headerEnd])
         let dnsQuery = Data(b[headerEnd..<b.endIndex])
@@ -321,8 +375,8 @@ final class Socks5Server: @unchecked Sendable {
             return
         }
 
-        let upstreamDnsHost = Self.resolvePublicDnsHost(dstHost)
-        addTraffic(sent: UInt64(dnsQuery.count), received: 0)
+        let upstreamDnsHost = Self.resolvePublicDnsHost(dstHost, fallbackPrimary: dnsServers.first ?? "1.1.1.1")
+        udpTrafficShard.add(sent: UInt64(dnsQuery.count), received: 0)
         logTrace("[DNS] query \(dstHost):53 -> \(upstreamDnsHost):53 (\(dnsQuery.count)B)")
 
         let shouldForward = dnsPending.join(query: dnsQuery) { [weak self] response in
@@ -342,16 +396,16 @@ final class Socks5Server: @unchecked Sendable {
         }
     }
 
-    private static func resolvePublicDnsHost(_ host: String) -> String {
+    private static func resolvePublicDnsHost(_ host: String, fallbackPrimary: String = "1.1.1.1") -> String {
         var addr = in_addr()
         guard inet_pton(AF_INET, host, &addr) == 1 else {
-            return "1.1.1.1"
+            return fallbackPrimary
         }
         let ip = UInt32(bigEndian: addr.s_addr)
         let b0 = (ip >> 24) & 0xff
         let b1 = (ip >> 16) & 0xff
         // Redirect loopback, RFC1918, link-local, and CGNAT (e.g. Tailscale 100.64/10, hotspot 172.20.10.1)
-        // to public 1.1.1.1 since the remote VPS cannot reach local/private resolvers.
+        // to the primary public DNS since the remote VPS cannot reach local/private resolvers.
         let isPrivate = (b0 == 0)
             || (b0 == 10)
             || (b0 == 127)
@@ -360,7 +414,7 @@ final class Socks5Server: @unchecked Sendable {
             || (b0 == 169 && b1 == 254)
             || (b0 == 100 && (64...127).contains(b1))
             || (b0 == 198 && (b1 == 18 || b1 == 19))
-        return isPrivate ? "1.1.1.1" : host
+        return isPrivate ? fallbackPrimary : host
     }
 
     private func forwardDnsOverTcp(host: String, query: Data) {
@@ -445,7 +499,7 @@ final class Socks5Server: @unchecked Sendable {
 
     private func finishDns(_ response: Data, query: Data) {
         dnsCache.store(query: query, response: response)
-        addTraffic(sent: 0, received: UInt64(response.count))
+        udpTrafficShard.add(sent: 0, received: UInt64(response.count))
         dnsPending.resolve(query: query, response: response)
     }
 
@@ -505,7 +559,7 @@ final class Socks5Server: @unchecked Sendable {
                     }
                 },
                 onTraffic: { [weak self] sent, received in
-                    self?.addTraffic(sent: sent, received: received)
+                    self?.addTraffic(on: workerQueue, sent: sent, received: received)
                 },
                 onClose: { [weak self] closed, wasActiveTcp in
                     guard let self else { return }
@@ -534,19 +588,35 @@ final class Socks5Server: @unchecked Sendable {
         }
     }
 
-    // MARK: - Traffic Accounting (throttled 4 Hz)
+    // MARK: - Traffic Accounting (sharded per worker queue, aggregated at 4 Hz)
 
-    func addTraffic(sent: UInt64, received: UInt64) {
-        lock.withLock {
-            totalBytesSent &+= sent
-            totalBytesReceived &+= received
-            statsDirty = true
+    func addTraffic(on queue: DispatchQueue? = nil, sent: UInt64, received: UInt64) {
+        if let queue, let shard = ProxyWorkerPool.trafficShard(for: queue) {
+            shard.add(sent: sent, received: received)
+        } else {
+            fallbackTrafficShard.add(sent: sent, received: received)
         }
     }
 
     private func publishStatsIfNeeded() {
+        var deltaSent: UInt64 = 0
+        var deltaReceived: UInt64 = 0
+        for shard in ProxyWorkerPool.allShards {
+            let d = shard.drain()
+            deltaSent &+= d.sent
+            deltaReceived &+= d.received
+        }
+        let u = udpTrafficShard.drain()
+        deltaSent &+= u.sent
+        deltaReceived &+= u.received
+        let f = fallbackTrafficShard.drain()
+        deltaSent &+= f.sent
+        deltaReceived &+= f.received
+
         let snapshot: (Int, UInt64, UInt64)? = lock.withLock {
-            guard statsDirty else { return nil }
+            totalBytesSent &+= deltaSent
+            totalBytesReceived &+= deltaReceived
+            guard statsDirty || deltaSent > 0 || deltaReceived > 0 else { return nil }
             statsDirty = false
             return (activeTcpCount, totalBytesSent, totalBytesReceived)
         }
@@ -563,13 +633,15 @@ private final class DnsTcpPool: @unchecked Sendable {
     private static let maxInFlightBeforeScale = 4
 
     private let transport: TunnelTransport
+    private let dnsServers: [String]
     private let onTrace: (String) -> Void
     private let queue = DispatchQueue(label: "com.swiftsshvpn.dns.tcp", qos: .userInitiated)
     private var pools: [String: [DnsTcpConnection]] = [:]
     private var stopped = false
 
-    init(transport: TunnelTransport, onTrace: @escaping (String) -> Void) {
+    init(transport: TunnelTransport, dnsServers: [String], onTrace: @escaping (String) -> Void) {
         self.transport = transport
+        self.dnsServers = dnsServers.isEmpty ? ["1.1.1.1", "8.8.8.8"] : dnsServers
         self.onTrace = onTrace
     }
 
@@ -643,7 +715,7 @@ private final class DnsTcpPool: @unchecked Sendable {
                         return
                     }
                     if retryable && attempt < 2 {
-                        let fallbackHost = (host == "1.1.1.1") ? "8.8.8.8" : "1.1.1.1"
+                        let fallbackHost = self.dnsServers.first(where: { $0 != host }) ?? (host == "1.1.1.1" ? "8.8.8.8" : "1.1.1.1")
                         self.query(host: fallbackHost, query: query, attempt: attempt + 1, completion: completion)
                     } else {
                         completion(nil)

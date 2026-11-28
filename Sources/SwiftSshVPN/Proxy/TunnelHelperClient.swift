@@ -32,7 +32,7 @@ final class TunnelHelperClient: @unchecked Sendable {
     static let socketPath = "/var/run/com.swiftsshvpn.helper.sock"
     static let installDir = "/Library/PrivilegedHelperTools/com.swiftsshvpn.helper"
     static let plistPath = "/Library/LaunchDaemons/com.swiftsshvpn.helper.plist"
-    static let expectedVersion = "1"
+    static let expectedVersion = "2"
 
     private struct DaemonRequest: Encodable {
         let cmd: String
@@ -41,6 +41,7 @@ final class TunnelHelperClient: @unchecked Sendable {
         var ipv6TcpEnabled: Bool? = nil
         var bypassCidrs: [String]? = nil
         var proxyCidrs: [String]? = nil
+        var dnsServers: [String]? = nil
         var offset: UInt64? = nil
     }
 
@@ -189,7 +190,8 @@ final class TunnelHelperClient: @unchecked Sendable {
         vpsIP: String,
         ipv6TcpEnabled: Bool = true,
         bypassCidrs: [String] = [],
-        proxyCidrs: [String] = []
+        proxyCidrs: [String] = [],
+        dnsServers: [String] = ["1.1.1.1", "8.8.8.8"]
     ) async throws -> String {
         stopping = false
         if !Self.daemonStatus().isReady {
@@ -204,7 +206,8 @@ final class TunnelHelperClient: @unchecked Sendable {
                 vpsIP: vpsIP,
                 ipv6TcpEnabled: ipv6TcpEnabled,
                 bypassCidrs: bypassCidrs,
-                proxyCidrs: proxyCidrs
+                proxyCidrs: proxyCidrs,
+                dnsServers: dnsServers
             )
         )
         guard startResp.ok else {

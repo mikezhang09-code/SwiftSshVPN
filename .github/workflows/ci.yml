@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check helper script syntax
+        run: bash -n Sources/SwiftSshVPN/Resources/vpn-helper.sh
+      - name: Build package
+        run: swift build
+      - name: Run unit tests
+        run: swift test

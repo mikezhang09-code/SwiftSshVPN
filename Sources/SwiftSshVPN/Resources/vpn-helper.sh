@@ -9,6 +9,8 @@ APP_PID="$5"
 IPV6_TCP_ENABLED="${6:-1}"
 BYPASS_CIDR_FILE="${7:-}"
 PROXY_CIDR_FILE="${8:-}"
+DNS_SERVERS="${9:-1.1.1.1 8.8.8.8}"
+[ -z "${DNS_SERVERS// }" ] && DNS_SERVERS="1.1.1.1 8.8.8.8"
 
 STATUS_FILE="$CONTROL_DIR/status"
 LOG_FILE="$CONTROL_DIR/helper.log"
@@ -222,13 +224,14 @@ apply_physical_bindings() {
     # Prevent mDNSResponder (scoped en0 queries) or any IP_BOUND_IF($IFACE) socket from sending
     # plaintext UDP/53 to public DNS over the physical NIC, which causes GFW DNS poisoning.
     local dns_ip
-    for dns_ip in 1.1.1.1 8.8.8.8 1.0.0.1 8.8.4.4; do
+    for dns_ip in 1.1.1.1 8.8.8.8 1.0.0.1 8.8.4.4 $DNS_SERVERS; do
         /sbin/route -n add -ifscope "$IFACE" -host "$dns_ip" -interface "$IFACE" -reject >/dev/null 2>&1 || \
         /sbin/route -n add -ifscope "$IFACE" -host "$dns_ip" 127.0.0.1 -reject >/dev/null 2>&1 || true
     done
 
     if [ -n "$SERVICE" ]; then
-        /usr/sbin/networksetup -setdnsservers "$SERVICE" 1.1.1.1 8.8.8.8 >/dev/null 2>&1 && DNS_CHANGED=1
+        # shellcheck disable=SC2086
+        /usr/sbin/networksetup -setdnsservers "$SERVICE" $DNS_SERVERS >/dev/null 2>&1 && DNS_CHANGED=1
         /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
         /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
     fi
@@ -331,7 +334,7 @@ remove_physical_bindings() {
     local dns_ip
     remove_bypass_cidrs
     if [ -n "$IFACE" ]; then
-        for dns_ip in 1.1.1.1 8.8.8.8 1.0.0.1 8.8.4.4; do
+        for dns_ip in 1.1.1.1 8.8.8.8 1.0.0.1 8.8.4.4 $DNS_SERVERS; do
             /sbin/route -n delete -ifscope "$IFACE" -host "$dns_ip" >/dev/null 2>&1 || true
         done
     fi
@@ -398,8 +401,10 @@ cleanup() {
 
     if [ -n "$UTUN_IF" ]; then
         remove_proxy_cidrs
-        /sbin/route -n delete -host 1.1.1.1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
-        /sbin/route -n delete -host 8.8.8.8 -interface "$UTUN_IF" >/dev/null 2>&1 || true
+        local dns_ip
+        for dns_ip in $DNS_SERVERS; do
+            /sbin/route -n delete -host "$dns_ip" -interface "$UTUN_IF" >/dev/null 2>&1 || true
+        done
     fi
 
     remove_physical_bindings
@@ -493,8 +498,10 @@ else
     exit 1
 fi
 
-/sbin/route -n add -host 1.1.1.1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
-/sbin/route -n add -host 8.8.8.8 -interface "$UTUN_IF" >/dev/null 2>&1 || true
+local_dns_ip=""
+for local_dns_ip in $DNS_SERVERS; do
+    /sbin/route -n add -host "$local_dns_ip" -interface "$UTUN_IF" >/dev/null 2>&1 || true
+done
 
 /sbin/route -n add -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
 /sbin/route -n add -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1

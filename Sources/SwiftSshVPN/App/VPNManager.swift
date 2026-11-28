@@ -70,6 +70,13 @@ struct SshTerminalLaunchSpec {
     let askpassDir: URL?
 }
 
+struct ThroughputSample: Identifiable {
+    let id = UUID()
+    let timestamp: Date
+    let txBytesPerSec: Double
+    let rxBytesPerSec: Double
+}
+
 @MainActor
 final class VPNManager: ObservableObject, VpnSessionDelegate {
     @Published var state: VPNState = .disconnected
@@ -87,6 +94,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     @Published var systemProxyActive = false
     @Published var helperStatus: PrivilegedHelperStatus = TunnelHelperClient.daemonStatus()
     @Published var isUpdatingHelper = false
+    @Published var throughputSamples: [ThroughputSample] = []
+    @Published var currentTxRateBps: Double = 0
+    @Published var currentRxRateBps: Double = 0
+    @Published var bbrStatus: String?
+    @Published var isCheckingBBR = false
 
     let store: ProfileStore
 
@@ -105,6 +117,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private var activeOpenSshConfig: ActiveOpenSshConfig?
     private var isReconnecting = false
     private var reconnectTask: Task<Void, Never>?
+    private var throughputTimer: Timer?
+    private var lastSampledTx: UInt64 = 0
+    private var lastSampledRx: UInt64 = 0
     private var pathMonitor: NWPathMonitor?
     private var wakeObserver: NSObjectProtocol?
     private var lastPathSummary: String = ""
@@ -204,10 +219,18 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let hasJump = !profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasAgent = !profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
+        let knownHosts = [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]
+        let isKnown = SshKeyDiscovery.isHostKnown(
+            hostname: profile.hostname,
+            port: profile.port,
+            knownHostsFiles: knownHosts
+        )
+
         switch profile.authMode {
         case .password:
             let pw = store.password(for: profile)
             guard !pw.isEmpty else { return nil }
+            if !hasJump && !isKnown { return nil }
             return DirectOpenSshCandidate(
                 keyPath: nil,
                 secret: pw,
@@ -225,8 +248,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     return nil
                 }
                 let isSk = SshKeyDiscovery.isSecurityKeyFile(path: keyPath)
-                if passphrase.isEmpty && !isSk && SshKeyDiscovery.keyFileRequiresPassphrase(path: keyPath) && !hasAgent && SshKeyDiscovery.detectedAgentSocket() == nil {
-                    return nil
+                if !hasJump && !hasAgent && !isSk {
+                    if !isKnown { return nil }
+                    if passphrase.isEmpty && SshKeyDiscovery.keyFileRequiresPassphrase(path: keyPath) && SshKeyDiscovery.detectedAgentSocket() == nil {
+                        return nil
+                    }
                 }
                 return DirectOpenSshCandidate(
                     keyPath: keyPath,
@@ -246,8 +272,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             if let first = SshKeyDiscovery.discoverPrivateKeys().first {
                 guard FileManager.default.fileExists(atPath: first) else { return nil }
                 let isSk = SshKeyDiscovery.isSecurityKeyFile(path: first)
-                if passphrase.isEmpty && !isSk && SshKeyDiscovery.keyFileRequiresPassphrase(path: first) {
-                    return nil
+                if !hasJump && !isSk {
+                    if !isKnown { return nil }
+                    if passphrase.isEmpty && SshKeyDiscovery.keyFileRequiresPassphrase(path: first) {
+                        return nil
+                    }
                 }
                 return DirectOpenSshCandidate(
                     keyPath: first,
@@ -352,6 +381,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         isReconnecting = false
         reconnectTask?.cancel()
         reconnectTask = nil
+        throughputTimer?.invalidate()
+        throughputTimer = nil
+        throughputSamples.removeAll()
+        currentTxRateBps = 0
+        currentRxRateBps = 0
+        lastSampledTx = 0
+        lastSampledRx = 0
         pathMonitor?.cancel()
         pathMonitor = nil
         if let wakeObserver {
@@ -643,9 +679,29 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     return
                 } catch {
                     self.appendLog("[ssh] Reconnect attempt #\(retryIdx) failed: \(error.localizedDescription)")
+                    if retryIdx >= 3,
+                       self.store.autoFailover,
+                       self.store.profiles.count > 1,
+                       let nextProfile = self.nextFailoverProfile(after: self.activeProfile?.id) {
+                        self.appendLog("[VPN] Auto-failing over to backup VPS: \(nextProfile.name) (\(nextProfile.hostname))")
+                        self.store.selectedProfileId = nextProfile.id
+                        self.disconnectSync(nextState: .disconnected)
+                        self.connect(profile: nextProfile)
+                        return
+                    }
                 }
             }
         }
+    }
+
+    private func nextFailoverProfile(after failedId: UUID?) -> VPNProfile? {
+        guard store.profiles.count > 1 else { return nil }
+        guard let failedId,
+              let idx = store.profiles.firstIndex(where: { $0.id == failedId }) else {
+            return store.profiles.first
+        }
+        let nextIdx = (idx + 1) % store.profiles.count
+        return store.profiles[nextIdx]
     }
 
     private func startProxyAndTunnel(session: SocketSession, profile: VPNProfile, remoteIP: String, attemptId: UUID) async {
@@ -708,7 +764,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         self.tunnelTransport = chosenTransport
         self.activeRemoteIP = remoteIP
 
-        let server = Socks5Server(port: port, transport: chosenTransport) { [weak self] conns, tx, rx in
+        let server = Socks5Server(
+            port: port,
+            transport: chosenTransport,
+            dnsServers: profile.dnsServers,
+            enableUdpRelay: profile.enableUdpRelay,
+            udpgwPort: UInt16(clamping: max(1, min(65535, profile.udpgwPort)))
+        ) { [weak self] conns, tx, rx in
             Task { @MainActor in
                 guard let self else { return }
                 self.activeConnections = conns
@@ -720,6 +782,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         do {
             try server.start()
             self.socksServer = server
+            self.startThroughputSampler()
         } catch {
             appendLog("Failed to start SOCKS5 proxy: \(error.localizedDescription)")
             disconnectSync(nextState: .error(error.localizedDescription))
@@ -734,8 +797,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             transport: chosenTransport,
             pacBypassLAN: profile.bypassLAN,
             pacBypassCIDRs: profile.customBypassCIDRs,
-            onTraffic: { [weak server] sent, received in
-                server?.addTraffic(sent: sent, received: received)
+            onTraffic: { [weak server] queue, sent, received in
+                server?.addTraffic(on: queue, sent: sent, received: received)
             }
         )
         do {
@@ -814,7 +877,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     vpsIP: remoteIP,
                     ipv6TcpEnabled: ipv6Supported,
                     bypassCidrs: bypassCidrs,
-                    proxyCidrs: proxyCidrs
+                    proxyCidrs: proxyCidrs,
+                    dnsServers: profile.dnsServers
                 )
                 guard self.connectionAttemptId == attemptId else {
                     helper.stop()
@@ -955,16 +1019,212 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         Task {
             let result = await performSocksHttpProbe(socksPort: socksPort)
             let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
-            self.isTestingTunnel = false
             switch result {
             case .success(let body):
-                let msg = "Tunnel OK (\(elapsedMs)ms) -> Egress IP: \(body)"
+                self.tunnelTestResult = "Tunnel OK (\(elapsedMs)ms) -> Egress IP: \(body) · Measuring speed..."
+                let speedSummary = await self.performSocksSpeedProbe(socksPort: socksPort)
+                let msg = speedSummary.map { "Tunnel OK (\(elapsedMs)ms) -> Egress IP: \(body) · \($0)" }
+                    ?? "Tunnel OK (\(elapsedMs)ms) -> Egress IP: \(body)"
+                self.isTestingTunnel = false
                 self.tunnelTestResult = msg
                 self.appendLog("[Verify] \(msg)")
             case .failure(let error):
+                self.isTestingTunnel = false
                 let msg = "Tunnel FAILED (\(elapsedMs)ms): \(error.localizedDescription)"
                 self.tunnelTestResult = msg
                 self.appendLog("[Verify] \(msg)")
+            }
+        }
+    }
+
+    private func startThroughputSampler() {
+        throughputTimer?.invalidate()
+        lastSampledTx = bytesSent
+        lastSampledRx = bytesReceived
+        throughputSamples = []
+        throughputTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let txDelta = self.bytesSent >= self.lastSampledTx ? Double(self.bytesSent - self.lastSampledTx) : 0
+                let rxDelta = self.bytesReceived >= self.lastSampledRx ? Double(self.bytesReceived - self.lastSampledRx) : 0
+                self.lastSampledTx = self.bytesSent
+                self.lastSampledRx = self.bytesReceived
+                self.currentTxRateBps = txDelta
+                self.currentRxRateBps = rxDelta
+                self.throughputSamples.append(ThroughputSample(timestamp: Date(), txBytesPerSec: txDelta, rxBytesPerSec: rxDelta))
+                if self.throughputSamples.count > 45 {
+                    self.throughputSamples.removeFirst(self.throughputSamples.count - 45)
+                }
+            }
+        }
+    }
+
+    private func performSocksSpeedProbe(socksPort: UInt16) async -> String? {
+        do {
+            let (conn, leftover) = try await Socks5Dialer.openStream(
+                to: "speed.cloudflare.com",
+                port: 80,
+                viaSocksPort: socksPort,
+                queue: probeQueue,
+                timeoutSeconds: 5.0
+            )
+            defer { conn.cancel() }
+
+            final class SpeedState: @unchecked Sendable {
+                let lock = NSLock()
+                var bytes = 0
+                var done = false
+            }
+
+            let state = SpeedState()
+            state.bytes = leftover.count
+            let start = Date()
+
+            return await withCheckedContinuation { cont in
+                let finish: (String?) -> Void = { summary in
+                    let shouldResume = state.lock.withLock { () -> Bool in
+                        if state.done { return false }
+                        state.done = true
+                        return true
+                    }
+                    if shouldResume { cont.resume(returning: summary) }
+                }
+
+                probeQueue.asyncAfter(deadline: .now() + 5.0) {
+                    let count = state.lock.withLock { state.bytes }
+                    if count > 65_536 {
+                        let mbps = (Double(count) * 8.0) / (5.0 * 1_000_000.0)
+                        finish(String(format: "Speed: %.1f Mbps", mbps))
+                    } else {
+                        finish(nil)
+                    }
+                }
+
+                func recvLoop() {
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
+                        if let data, !data.isEmpty {
+                            state.lock.withLock { state.bytes += data.count }
+                        }
+                        if isComplete || error != nil {
+                            let elapsed = max(0.05, Date().timeIntervalSince(start))
+                            let total = state.lock.withLock { state.bytes }
+                            if total > 32_768 {
+                                let mbps = (Double(total) * 8.0) / (elapsed * 1_000_000.0)
+                                finish(String(format: "Speed: %.1f Mbps", mbps))
+                            } else {
+                                finish(nil)
+                            }
+                            return
+                        }
+                        recvLoop()
+                    }
+                }
+
+                let req = Data("GET /__down?bytes=1048576 HTTP/1.1\r\nHost: speed.cloudflare.com\r\nConnection: close\r\n\r\n".utf8)
+                conn.send(content: req, completion: .contentProcessed { err in
+                    if err != nil {
+                        finish(nil)
+                    } else {
+                        recvLoop()
+                    }
+                })
+            }
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: - VPS TCP BBR Inspection & Tuning
+
+    func checkVpsBbr(for profile: VPNProfile) {
+        runVpsSshCommand(
+            profile: profile,
+            remoteCmd: "sysctl -n net.ipv4.tcp_congestion_control net.core.default_qdisc 2>/dev/null | tr '\n' ' '; uname -r",
+            isApply: false
+        )
+    }
+
+    func enableVpsBbr(for profile: VPNProfile) {
+        let cmd = """
+        SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"; \
+        $SUDO sh -c 'cat >/etc/sysctl.d/99-swiftsshvpn-bbr.conf <<EOF
+        net.core.default_qdisc=fq
+        net.ipv4.tcp_congestion_control=bbr
+        net.ipv4.tcp_rmem=4096 87380 33554432
+        net.ipv4.tcp_wmem=4096 65536 33554432
+        EOF
+        sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-swiftsshvpn-bbr.conf' && \
+        sysctl -n net.ipv4.tcp_congestion_control net.core.default_qdisc | tr '\n' ' '
+        """
+        runVpsSshCommand(profile: profile, remoteCmd: cmd, isApply: true)
+    }
+
+    private func runVpsSshCommand(profile: VPNProfile, remoteCmd: String, isApply: Bool) {
+        guard !isCheckingBBR, let spec = makeSshTerminalLaunchSpec(for: profile) else { return }
+        isCheckingBBR = true
+        bbrStatus = isApply ? "Applying fq + bbr on \(profile.hostname)..." : "Checking TCP congestion control..."
+
+        // Replace `-t` interactive flag with batch command execution
+        let filteredArgs = spec.args.filter { $0 != "-t" } + ["-T", "-o", "BatchMode=yes", remoteCmd]
+        var envDict: [String: String] = [:]
+        for item in spec.environment {
+            if let eq = item.firstIndex(of: "=") {
+                envDict[String(item[..<eq])] = String(item[item.index(after: eq)...])
+            }
+        }
+        let askpassDir = spec.askpassDir
+        let executable = spec.executable
+        let environmentCopy = envDict
+
+        Task.detached { [weak self] in
+            defer {
+                if let askpassDir {
+                    try? FileManager.default.removeItem(at: askpassDir)
+                }
+            }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: executable)
+            proc.arguments = filteredArgs
+            proc.environment = environmentCopy
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+            proc.standardInput = FileHandle.nullDevice
+
+            var exitCode: Int32 = -1
+            var outText = ""
+            var errText = ""
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                exitCode = proc.terminationStatus
+                outText = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            } catch {
+                errText = error.localizedDescription
+            }
+
+            let finalCode = exitCode
+            let finalOut = outText
+            let finalErr = errText
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isCheckingBBR = false
+                if finalCode == 0 && !finalOut.isEmpty {
+                    let msg = isApply ? "VPS BBR enabled: \(finalOut)" : "VPS TCP: \(finalOut)"
+                    self.bbrStatus = msg
+                    self.appendLog("[BBR] \(msg)")
+                } else {
+                    let reason = finalErr.isEmpty ? "exit \(finalCode)" : finalErr
+                    let msg = isApply
+                        ? "BBR enable failed (needs root/passwordless sudo): \(reason)"
+                        : "BBR check failed: \(reason)"
+                    self.bbrStatus = msg
+                    self.appendLog("[BBR] \(msg)")
+                }
             }
         }
     }

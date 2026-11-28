@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import ServiceManagement
 
 enum ProxyMode: String, Codable, CaseIterable, Identifiable {
     case fullVPN = "Full VPN (utun)"
@@ -35,6 +36,9 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
     var bypassChinaIPs: Bool = false
     var customBypassCIDRs: [String] = []
     var customProxyCIDRs: [String] = []
+    var dnsServers: [String] = ["1.1.1.1", "8.8.8.8"]
+    var enableUdpRelay: Bool = false
+    var udpgwPort: Int = 7300
     var proxyJump: String = ""
     var identityAgent: String = ""
     var portForwards: [PortForwardRule] = []
@@ -54,7 +58,8 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         case id, name, hostname, port, username, authMode, privateKeyPath
         case socksPort, httpProxyPort, proxyMode, enableFullVPN
         case sshPoolSize, autoReconnect, killSwitch
-        case bypassLAN, bypassChinaIPs, customBypassCIDRs, customProxyCIDRs
+        case bypassLAN, bypassChinaIPs, customBypassCIDRs, customProxyCIDRs, dnsServers
+        case enableUdpRelay, udpgwPort
         case proxyJump, identityAgent, portForwards
     }
 
@@ -86,6 +91,11 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         bypassChinaIPs = try c.decodeIfPresent(Bool.self, forKey: .bypassChinaIPs) ?? false
         customBypassCIDRs = try c.decodeIfPresent([String].self, forKey: .customBypassCIDRs) ?? []
         customProxyCIDRs = try c.decodeIfPresent([String].self, forKey: .customProxyCIDRs) ?? []
+        let decodedDns = try c.decodeIfPresent([String].self, forKey: .dnsServers) ?? ["1.1.1.1", "8.8.8.8"]
+        dnsServers = decodedDns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : decodedDns
+        enableUdpRelay = try c.decodeIfPresent(Bool.self, forKey: .enableUdpRelay) ?? false
+        let decodedUdpgw = try c.decodeIfPresent(Int.self, forKey: .udpgwPort) ?? 7300
+        udpgwPort = (1...65535).contains(decodedUdpgw) ? decodedUdpgw : 7300
         proxyJump = try c.decodeIfPresent(String.self, forKey: .proxyJump) ?? ""
         identityAgent = try c.decodeIfPresent(String.self, forKey: .identityAgent) ?? ""
         portForwards = try c.decodeIfPresent([PortForwardRule].self, forKey: .portForwards) ?? []
@@ -111,6 +121,9 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         try c.encode(bypassChinaIPs, forKey: .bypassChinaIPs)
         try c.encode(customBypassCIDRs, forKey: .customBypassCIDRs)
         try c.encode(customProxyCIDRs, forKey: .customProxyCIDRs)
+        try c.encode(dnsServers, forKey: .dnsServers)
+        try c.encode(enableUdpRelay, forKey: .enableUdpRelay)
+        try c.encode(udpgwPort, forKey: .udpgwPort)
         try c.encode(proxyJump, forKey: .proxyJump)
         try c.encode(identityAgent, forKey: .identityAgent)
         try c.encode(portForwards, forKey: .portForwards)
@@ -179,6 +192,35 @@ final class ProfileStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(selectedProfileId?.uuidString, forKey: "selectedProfileId")
         }
+    }
+    @Published var autoConnectOnLaunch: Bool = UserDefaults.standard.bool(forKey: "autoConnectOnLaunch") {
+        didSet {
+            UserDefaults.standard.set(autoConnectOnLaunch, forKey: "autoConnectOnLaunch")
+        }
+    }
+    @Published var autoFailover: Bool = UserDefaults.standard.bool(forKey: "autoFailover") {
+        didSet {
+            UserDefaults.standard.set(autoFailover, forKey: "autoFailover")
+        }
+    }
+    @Published var launchAtLogin: Bool = false
+
+    func setLaunchAtLogin(_ enabled: Bool) -> Error? {
+        if #available(macOS 13.0, *) {
+            do {
+                if enabled {
+                    try SMAppService.mainApp.register()
+                } else {
+                    try SMAppService.mainApp.unregister()
+                }
+                launchAtLogin = (SMAppService.mainApp.status == .enabled)
+                return nil
+            } catch {
+                launchAtLogin = (SMAppService.mainApp.status == .enabled)
+                return error
+            }
+        }
+        return nil
     }
 
     static var supportDirectory: URL {
@@ -253,6 +295,9 @@ final class ProfileStore: ObservableObject {
             selectedProfileId = id
         } else {
             selectedProfileId = profiles.first?.id
+        }
+        if #available(macOS 13.0, *) {
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
         }
     }
 

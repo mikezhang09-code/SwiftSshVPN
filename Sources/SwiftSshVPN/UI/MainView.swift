@@ -9,6 +9,16 @@ enum DetailTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum LogCategory: String, CaseIterable, Identifiable {
+    case all = "All"
+    case errors = "Errors"
+    case dns = "DNS"
+    case ssh = "SSH"
+    case helper = "Helper"
+
+    var id: String { rawValue }
+}
+
 struct MainView: View {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var store: ProfileStore
@@ -16,6 +26,11 @@ struct MainView: View {
 
     @State private var editingProfile: VPNProfile?
     @State private var showingSshImport = false
+    @State private var showingSettingsPopover = false
+    @State private var showingBbrSheet = false
+    @State private var showingBbrApplyConfirm = false
+    @State private var logFilterText = ""
+    @State private var logCategory: LogCategory = .all
     @State private var secretInput = ""
     @State private var detailTab: DetailTab = .logs
 
@@ -134,6 +149,9 @@ struct MainView: View {
         .sheet(isPresented: $showingSshImport) {
             SshConfigImportSheet(store: store)
         }
+        .sheet(isPresented: $showingBbrSheet) {
+            VpsBbrSheet(store: store, vpn: vpn, showingApplyConfirm: $showingBbrApplyConfirm)
+        }
         .sheet(item: $vpn.hostKeyPrompt) { prompt in
             HostKeyVerifySheet(prompt: prompt) { accepted in
                 vpn.resolveHostKeyPrompt(accepted: accepted)
@@ -156,10 +174,14 @@ struct MainView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(vpn.state.statusText)
                     .font(.headline)
-                HStack(spacing: 16) {
+                HStack(spacing: 12) {
                     Text("Connections: \(vpn.activeConnections)")
                     Text("TX: \(formatBytes(vpn.bytesSent))")
                     Text("RX: \(formatBytes(vpn.bytesReceived))")
+                    if vpn.state.isConnected {
+                        Text("↑\(formatRate(vpn.currentTxRateBps)) ↓\(formatRate(vpn.currentRxRateBps))")
+                            .foregroundColor(.primary)
+                    }
                     if let httpPort = vpn.activeHttpPort {
                         Text("HTTP: :\(String(httpPort))")
                     }
@@ -173,14 +195,39 @@ struct MainView: View {
             }
             Spacer()
 
+            if vpn.state.isConnected && vpn.throughputSamples.count >= 2 {
+                ThroughputSparklineView(samples: vpn.throughputSamples)
+                    .frame(width: 96, height: 30)
+            }
+
             VStack(alignment: .trailing, spacing: 4) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Circle()
                         .fill(vpn.helperStatus.isReady ? Color.green : Color.orange)
                         .frame(width: 7, height: 7)
                     Text(vpn.helperStatus.isReady ? "Helper Ready" : "Helper Not Ready")
                         .font(.caption)
                         .foregroundColor(.secondary)
+
+                    Button {
+                        showingBbrSheet = true
+                    } label: {
+                        Image(systemName: "speedometer")
+                    }
+                    .buttonStyle(.plain)
+                    .help("VPS TCP BBR Check / Tuning")
+                    .disabled(store.selectedProfile == nil)
+
+                    Button {
+                        showingSettingsPopover.toggle()
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .buttonStyle(.plain)
+                    .help("App Preferences")
+                    .popover(isPresented: $showingSettingsPopover, arrowEdge: .bottom) {
+                        AppPreferencesPopover(store: store)
+                    }
                 }
                 if vpn.helperStatus.isReady {
                     Button("Uninstall Helper") {
@@ -303,13 +350,56 @@ struct MainView: View {
         .cornerRadius(10)
     }
 
+    private var filteredLogs: [(Int, String)] {
+        vpn.logs.enumerated().compactMap { idx, line in
+            switch logCategory {
+            case .all: break
+            case .errors:
+                let lower = line.lowercased()
+                guard lower.contains("fail") || lower.contains("error") || lower.contains("warn") || lower.contains("timed out") else { return nil }
+            case .dns:
+                guard line.localizedCaseInsensitiveContains("[DNS]") || line.localizedCaseInsensitiveContains("MagicDNS") else { return nil }
+            case .ssh:
+                guard line.localizedCaseInsensitiveContains("[ssh]") || line.localizedCaseInsensitiveContains("SSH") else { return nil }
+            case .helper:
+                guard line.localizedCaseInsensitiveContains("[helper]") || line.localizedCaseInsensitiveContains("[VPN]") else { return nil }
+            }
+            let q = logFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !q.isEmpty && !line.localizedCaseInsensitiveContains(q) {
+                return nil
+            }
+            return (idx, line)
+        }
+    }
+
     private var logPanel: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("Logs")
                     .font(.caption.bold())
                     .foregroundColor(.secondary)
+                Picker("", selection: $logCategory) {
+                    ForEach(LogCategory.allCases) { cat in
+                        Text(cat.rawValue).tag(cat)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 260)
+
+                TextField("Filter logs…", text: $logFilterText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .frame(maxWidth: 180)
+
                 Spacer()
+                Button("Export…") {
+                    exportLogs()
+                }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .disabled(vpn.logs.isEmpty)
+
                 Button("Clear") {
                     vpn.logs.removeAll()
                 }
@@ -319,7 +409,7 @@ struct MainView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(Array(vpn.logs.enumerated()), id: \.offset) { idx, line in
+                        ForEach(filteredLogs, id: \.0) { idx, line in
                             Text(line)
                                 .font(.system(.caption, design: .monospaced))
                                 .textSelection(.enabled)
@@ -331,12 +421,22 @@ struct MainView: View {
                 }
                 .background(Color(NSColor.textBackgroundColor))
                 .cornerRadius(8)
-                .onChange(of: vpn.logs.count) { count in
-                    if count > 0 {
-                        proxy.scrollTo(count - 1, anchor: .bottom)
+                .onChange(of: vpn.logs.count) { _ in
+                    if let last = filteredLogs.last?.0 {
+                        proxy.scrollTo(last, anchor: .bottom)
                     }
                 }
             }
+        }
+    }
+
+    private func exportLogs() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "SwiftSshVPN.log"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            let text = vpn.logs.joined(separator: "\n") + "\n"
+            try? text.write(to: url, atomically: true, encoding: .utf8)
         }
     }
 
@@ -352,6 +452,12 @@ struct MainView: View {
     private func formatBytes(_ bytes: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
     }
+
+    private func formatRate(_ bps: Double) -> String {
+        if bps < 1024 { return "\(Int(bps))B/s" }
+        if bps < 1024 * 1024 { return String(format: "%.0fKB/s", bps / 1024) }
+        return String(format: "%.1fMB/s", bps / (1024 * 1024))
+    }
 }
 
 struct ProfileEditorSheet: View {
@@ -363,6 +469,7 @@ struct ProfileEditorSheet: View {
     @State private var passphrase: String
     @State private var customBypassText: String
     @State private var customProxyText: String
+    @State private var dnsServersText: String
     @State private var discoveredKeys: [String] = []
 
     init(store: ProfileStore, profile: VPNProfile) {
@@ -372,6 +479,7 @@ struct ProfileEditorSheet: View {
         self._passphrase = State(initialValue: store.passphrase(for: profile))
         self._customBypassText = State(initialValue: profile.customBypassCIDRs.joined(separator: ", "))
         self._customProxyText = State(initialValue: profile.customProxyCIDRs.joined(separator: ", "))
+        self._dnsServersText = State(initialValue: profile.dnsServers.joined(separator: ", "))
     }
 
     var body: some View {
@@ -430,9 +538,14 @@ struct ProfileEditorSheet: View {
                     Toggle("Auto-reconnect SSH on network drop", isOn: $profile.autoReconnect)
                     Toggle("Kill switch while reconnecting", isOn: $profile.killSwitch)
                         .disabled(!profile.autoReconnect)
+                    Toggle("Full UDP Relay (auto-detect udpgw on VPS)", isOn: $profile.enableUdpRelay)
+                    if profile.enableUdpRelay {
+                        TextField("Remote udpgw Port (127.0.0.1:<port>)", value: $profile.udpgwPort, format: .number)
+                    }
                 }
 
-                Section("Split Tunneling (CIDR)") {
+                Section("Split Tunneling & DNS") {
+                    TextField("DNS Servers (IPv4, comma/space separated)", text: $dnsServersText)
                     Toggle("Bypass LAN & Private IPs (RFC1918 / Link-Local)", isOn: $profile.bypassLAN)
                     Toggle("Bypass Mainland China IPs (APNIC CN)", isOn: $profile.bypassChinaIPs)
                     TextField("Bypass CIDRs (comma/space separated)", text: $customBypassText)
@@ -448,6 +561,8 @@ struct ProfileEditorSheet: View {
                 Button("Save") {
                     profile.customBypassCIDRs = SplitTunnelCIDR.parseList(customBypassText)
                     profile.customProxyCIDRs = SplitTunnelCIDR.parseList(customProxyText)
+                    let parsedDns = SplitTunnelCIDR.parseIPv4List(dnsServersText)
+                    profile.dnsServers = parsedDns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : parsedDns
                     store.upsert(profile)
                     store.setPassword(password, for: profile)
                     store.setPassphrase(passphrase, for: profile)
@@ -722,6 +837,131 @@ struct SshConfigImportSheet: View {
         .frame(width: 480, height: 360)
         .onAppear {
             entries = SshConfigParser.parseDefaultConfig()
+        }
+    }
+}
+
+struct ThroughputSparklineView: View {
+    let samples: [ThroughputSample]
+
+    var body: some View {
+        Canvas { ctx, size in
+            let maxRate = max(
+                1024.0,
+                samples.map { max($0.txBytesPerSec, $0.rxBytesPerSec) }.max() ?? 1024.0
+            )
+            func drawSeries(_ values: [Double], color: Color) {
+                guard values.count >= 2 else { return }
+                var path = Path()
+                let step = size.width / CGFloat(max(1, values.count - 1))
+                for (i, v) in values.enumerated() {
+                    let x = CGFloat(i) * step
+                    let y = size.height - (CGFloat(v / maxRate) * (size.height - 4) + 2)
+                    if i == 0 { path.move(to: CGPoint(x: x, y: y)) }
+                    else { path.addLine(to: CGPoint(x: x, y: y)) }
+                }
+                ctx.stroke(path, with: .color(color), lineWidth: 1.5)
+            }
+            drawSeries(samples.map(\.txBytesPerSec), color: .cyan)
+            drawSeries(samples.map(\.rxBytesPerSec), color: .green)
+        }
+        .padding(4)
+        .background(Color(NSColor.textBackgroundColor))
+        .cornerRadius(6)
+    }
+}
+
+struct AppPreferencesPopover: View {
+    @ObservedObject var store: ProfileStore
+    @State private var launchError: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Preferences")
+                .font(.headline)
+
+            Toggle("Launch at Login", isOn: Binding(
+                get: { store.launchAtLogin },
+                set: { val in
+                    if let err = store.setLaunchAtLogin(val) {
+                        launchError = err.localizedDescription
+                    } else {
+                        launchError = nil
+                    }
+                }
+            ))
+
+            Toggle("Auto-connect on App Launch", isOn: $store.autoConnectOnLaunch)
+            Toggle("Auto-failover to backup VPS (after 3 retries)", isOn: $store.autoFailover)
+
+            if let launchError {
+                Text(launchError)
+                    .font(.caption2)
+                    .foregroundColor(.red)
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+}
+
+struct VpsBbrSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var store: ProfileStore
+    @ObservedObject var vpn: VPNManager
+    @Binding var showingApplyConfirm: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("VPS TCP BBR Congestion Control")
+                .font(.headline)
+
+            Text("Because SwiftSshVPN terminates client TCP locally, the SSH connection between your Mac and VPS is the only TCP link exposed to WAN packet loss. Enabling fq + BBR on the Linux VPS significantly improves long-haul throughput.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            if let status = vpn.bbrStatus {
+                Text(status)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(NSColor.textBackgroundColor))
+                    .cornerRadius(6)
+            }
+
+            HStack {
+                Button("Close") { dismiss() }
+                Spacer()
+                if let profile = store.selectedProfile {
+                    Button(vpn.isCheckingBBR ? "Checking…" : "Check VPS") {
+                        vpn.checkVpsBbr(for: profile)
+                    }
+                    .disabled(vpn.isCheckingBBR)
+
+                    Button("Enable BBR on VPS…") {
+                        showingApplyConfirm = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(vpn.isCheckingBBR)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+        .confirmationDialog(
+            "Apply fq + BBR sysctl settings on remote VPS?",
+            isPresented: $showingApplyConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Apply BBR Tuning", role: .destructive) {
+                if let profile = store.selectedProfile {
+                    vpn.enableVpsBbr(for: profile)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Writes /etc/sysctl.d/99-swiftsshvpn-bbr.conf and runs sysctl -p on the selected VPS (requires root or passwordless sudo).")
         }
     }
 }

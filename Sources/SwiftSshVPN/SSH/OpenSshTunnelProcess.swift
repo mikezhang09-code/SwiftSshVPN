@@ -162,35 +162,36 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
         try proc.run()
         onLog?("[ssh] starting OpenSSH -D 127.0.0.1:\(socksPort) -> \(username)@\(hostname):\(port)")
 
-        let deadline = Date().addingTimeInterval(12)
-        while Date() < deadline {
-            if !proc.isRunning {
-                cleanupAskpass()
-                throw NSError(
-                    domain: "OpenSshTunnelProcess",
-                    code: Int(proc.terminationStatus),
-                    userInfo: [NSLocalizedDescriptionKey: "OpenSSH exited with status \(proc.terminationStatus)"]
-                )
-            }
-            let ready = await withCheckedContinuation { cont in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    cont.resume(returning: OpenSshTunnelProcess.isLoopbackPortReady(self.socksPort))
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let deadline = Date().addingTimeInterval(12)
+                while Date() < deadline {
+                    if !proc.isRunning {
+                        self.cleanupAskpass()
+                        cont.resume(throwing: NSError(
+                            domain: "OpenSshTunnelProcess",
+                            code: Int(proc.terminationStatus),
+                            userInfo: [NSLocalizedDescriptionKey: "OpenSSH exited with status \(proc.terminationStatus)"]
+                        ))
+                        return
+                    }
+                    if OpenSshTunnelProcess.isLoopbackPortReady(self.socksPort) {
+                        self.cleanupAskpass()
+                        self.onLog?("[ssh] OpenSSH -D ready on 127.0.0.1:\(self.socksPort)")
+                        cont.resume()
+                        return
+                    }
+                    usleep(20_000)
                 }
-            }
-            if ready {
-                cleanupAskpass()
-                onLog?("[ssh] OpenSSH -D ready on 127.0.0.1:\(socksPort)")
-                return
-            }
-            try await Task.sleep(nanoseconds: 20_000_000)
-        }
 
-        stop()
-        throw NSError(
-            domain: "OpenSshTunnelProcess",
-            code: -1,
-            userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for OpenSSH SOCKS5 listener"]
-        )
+                self.stop()
+                cont.resume(throwing: NSError(
+                    domain: "OpenSshTunnelProcess",
+                    code: -1,
+                    userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for OpenSSH SOCKS5 listener"]
+                ))
+            }
+        }
     }
 
     func stop() {

@@ -48,6 +48,31 @@ enum SshKeyDiscovery {
         return false
     }
 
+    /// Pre-checks whether `hostname:port` already exists in any of the given OpenSSH `known_hosts` files
+    /// using `/usr/bin/ssh-keygen -F` so first-time connections go straight to the trust prompt cleanly.
+    static func isHostKnown(hostname: String, port: Int, knownHostsFiles: [String]) -> Bool {
+        let cleanHost = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty else { return false }
+        let lookupTarget = (port == 22) ? cleanHost : "[\(cleanHost)]:\(port)"
+        let keygen = "/usr/bin/ssh-keygen"
+        guard FileManager.default.isExecutableFile(atPath: keygen) else { return false }
+
+        for path in knownHostsFiles where !path.isEmpty && FileManager.default.fileExists(atPath: path) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: keygen)
+            proc.arguments = ["-F", lookupTarget, "-f", path]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            if (try? proc.run()) != nil {
+                proc.waitUntilExit()
+                if proc.terminationStatus == 0 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     /// Discovers standard and custom private key files inside ~/.ssh.
     static func discoverPrivateKeys() -> [String] {
         let fm = FileManager.default

@@ -158,6 +158,9 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertEqual(profile.sshPoolSize, 2)
         XCTAssertEqual(profile.proxyMode, .fullVPN)
         XCTAssertEqual(profile.httpProxyPort, 1089)
+        XCTAssertEqual(profile.dnsServers, ["1.1.1.1", "8.8.8.8"])
+        XCTAssertFalse(profile.enableUdpRelay)
+        XCTAssertEqual(profile.udpgwPort, 7300)
         XCTAssertTrue(profile.autoReconnect)
         XCTAssertTrue(profile.bypassLAN)
         XCTAssertFalse(profile.bypassChinaIPs)
@@ -253,5 +256,54 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertTrue(pac.contains("SOCKS5 127.0.0.1:1088; PROXY 127.0.0.1:1089; DIRECT"))
         XCTAssertTrue(pac.contains("192.168.0.0"))
         XCTAssertTrue(pac.contains("198.51.100.0', '255.255.255.0'"))
+    }
+
+    func testTrafficShardAndDnsValidation() {
+        let shard = TrafficShard()
+        shard.add(sent: 100, received: 250)
+        shard.add(sent: 50, received: 75)
+        let first = shard.drain()
+        XCTAssertEqual(first.sent, 150)
+        XCTAssertEqual(first.received, 325)
+        let empty = shard.drain()
+        XCTAssertEqual(empty.sent, 0)
+        XCTAssertEqual(empty.received, 0)
+
+        let parsedDns = SplitTunnelCIDR.parseIPv4List("9.9.9.9, 1.0.0.1; bad$(id) 2001:db8::1 9.9.9.9")
+        XCTAssertEqual(parsedDns, ["9.9.9.9", "1.0.0.1"])
+    }
+
+    func testUdpgwFrameEncodeDecode() {
+        let ipv4Addr = UdpgwAddress.ipv4(Data([142, 250, 190, 78]))
+        let f1 = UdpgwProtocol.encodeFrame(flags: 0, connId: 42, address: ipv4Addr, port: 443, payload: Data("quic-ping".utf8))
+        let ipv6Bytes = Data([0x20, 0x01, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88])
+        let f2 = UdpgwProtocol.encodeFrame(flags: 0, connId: 99, address: .ipv6(ipv6Bytes), port: 5000, payload: Data([1, 2, 3]))
+        let ka = UdpgwProtocol.encodeFrame(flags: UdpgwProtocol.flagKeepalive, connId: 0, address: .ipv4(Data([0, 0, 0, 0])), port: 0, payload: Data())
+
+        var stream = Data()
+        stream.append(f1.prefix(6))
+        XCTAssertTrue(UdpgwProtocol.extractFrames(from: &stream).isEmpty)
+
+        stream.append(f1.dropFirst(6))
+        stream.append(ka)
+        stream.append(f2)
+
+        let decoded = UdpgwProtocol.extractFrames(from: &stream)
+        XCTAssertTrue(stream.isEmpty)
+        XCTAssertEqual(decoded.count, 2)
+        XCTAssertEqual(decoded[0].connId, 42)
+        XCTAssertEqual(decoded[0].address, ipv4Addr)
+        XCTAssertEqual(decoded[0].port, 443)
+        XCTAssertEqual(decoded[0].payload, Data("quic-ping".utf8))
+        XCTAssertEqual(decoded[1].connId, 99)
+        XCTAssertEqual(decoded[1].address, .ipv6(ipv6Bytes))
+        XCTAssertEqual(decoded[1].port, 5000)
+        XCTAssertEqual(decoded[1].payload, Data([1, 2, 3]))
+
+        let socksReply = UdpgwProtocol.buildSocks5UdpReply(from: decoded[0])
+        XCTAssertEqual(socksReply.prefix(4), Data([0x00, 0x00, 0x00, 0x01]))
+        XCTAssertEqual(socksReply.dropFirst(4).prefix(4), Data([142, 250, 190, 78]))
+        XCTAssertEqual(socksReply.dropFirst(8).prefix(2), Data([0x01, 0xbb]))
+        XCTAssertEqual(socksReply.dropFirst(10), Data("quic-ping".utf8))
     }
 }

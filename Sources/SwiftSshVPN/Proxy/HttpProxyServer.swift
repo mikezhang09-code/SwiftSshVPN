@@ -9,7 +9,7 @@ final class HttpProxyServer: @unchecked Sendable {
     private let transport: TunnelTransport
     private let pacBypassLAN: Bool
     private let pacBypassCIDRs: [String]
-    private let onTraffic: (UInt64, UInt64) -> Void
+    private let onTraffic: (DispatchQueue, UInt64, UInt64) -> Void
 
     private var listenFd: Int32 = -1
     private var acceptSource: DispatchSourceRead?
@@ -24,7 +24,7 @@ final class HttpProxyServer: @unchecked Sendable {
         transport: TunnelTransport,
         pacBypassLAN: Bool = true,
         pacBypassCIDRs: [String] = [],
-        onTraffic: @escaping (UInt64, UInt64) -> Void
+        onTraffic: @escaping (DispatchQueue, UInt64, UInt64) -> Void
     ) {
         self.port = port
         self.socksPort = socksPort
@@ -120,7 +120,9 @@ final class HttpProxyServer: @unchecked Sendable {
                 isKillSwitchBlocking: { [weak self] in
                     self?.lock.withLock { self?.killSwitchBlocking ?? true } ?? true
                 },
-                onTraffic: onTraffic,
+                onTraffic: { [weak self] sent, received in
+                    self?.onTraffic(workerQueue, sent, received)
+                },
                 onClose: { [weak self] c in
                     self?.lock.withLock {
                         _ = self?.connections.removeValue(forKey: ObjectIdentifier(c))

@@ -89,6 +89,14 @@ struct SwiftSshVPNApp: App {
         _store = StateObject(wrappedValue: profileStore)
         _vpn = StateObject(wrappedValue: manager)
         appDelegate.vpnManager = manager
+        if profileStore.autoConnectOnLaunch, let selected = profileStore.selectedProfile {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if !manager.state.isConnected && !manager.state.isBusy {
+                    manager.connect(profile: selected)
+                }
+            }
+        }
     }
 
     var body: some Scene {

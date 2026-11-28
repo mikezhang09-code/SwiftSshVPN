@@ -7,8 +7,22 @@ CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-echo "Building SwiftSshVPN (release)..."
+echo "Building universal hev-socks5-tunnel (arm64 + x86_64)..."
 cd "$ROOT_DIR"
+TMP_HEV_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_HEV_DIR"' EXIT
+make -C "$ROOT_DIR/vendor/hev-socks5-tunnel" clean >/dev/null
+make -C "$ROOT_DIR/vendor/hev-socks5-tunnel" -j8 CFLAGS="-arch arm64 -mmacosx-version-min=13.0" LFLAGS="-arch arm64 -mmacosx-version-min=13.0" >/dev/null
+cp "$ROOT_DIR/vendor/hev-socks5-tunnel/bin/hev-socks5-tunnel" "$TMP_HEV_DIR/hev-arm64"
+make -C "$ROOT_DIR/vendor/hev-socks5-tunnel" clean >/dev/null
+make -C "$ROOT_DIR/vendor/hev-socks5-tunnel" -j8 CFLAGS="-arch x86_64 -mmacosx-version-min=13.0" LFLAGS="-arch x86_64 -mmacosx-version-min=13.0" >/dev/null
+cp "$ROOT_DIR/vendor/hev-socks5-tunnel/bin/hev-socks5-tunnel" "$TMP_HEV_DIR/hev-x86_64"
+lipo -create -arch arm64 "$TMP_HEV_DIR/hev-arm64" -arch x86_64 "$TMP_HEV_DIR/hev-x86_64" \
+    -output "$ROOT_DIR/Sources/SwiftSshVPN/Resources/hev-socks5-tunnel"
+chmod +x "$ROOT_DIR/Sources/SwiftSshVPN/Resources/hev-socks5-tunnel"
+make -C "$ROOT_DIR/vendor/hev-socks5-tunnel" clean >/dev/null
+
+echo "Building SwiftSshVPN (release)..."
 swift build -c release
 
 BIN_DIR="$(swift build -c release --show-bin-path)"

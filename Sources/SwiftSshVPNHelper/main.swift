@@ -7,7 +7,7 @@ private let hevInstalledPath = "\(helperInstallDir)/hev-socks5-tunnel"
 private let vpnHelperShPath = "\(helperInstallDir)/vpn-helper.sh"
 private let socketPath = "/var/run/com.swiftsshvpn.helper.sock"
 private let runRootDir = "/var/run/swiftsshvpn"
-private let helperProtocolVersion = "1"
+private let helperProtocolVersion = "2"
 
 private struct HelperRequest: Decodable {
     let cmd: String
@@ -16,6 +16,7 @@ private struct HelperRequest: Decodable {
     let ipv6TcpEnabled: Bool?
     let bypassCidrs: [String]?
     let proxyCidrs: [String]?
+    let dnsServers: [String]?
     let offset: UInt64?
 }
 
@@ -88,9 +89,13 @@ private func sha256Hex(ofFile path: String) -> String {
     return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
-private func isValidIP(_ value: String) -> Bool {
+private func isValidIPv4(_ value: String) -> Bool {
     var v4 = in_addr()
-    if inet_pton(AF_INET, value, &v4) == 1 { return true }
+    return inet_pton(AF_INET, value, &v4) == 1
+}
+
+private func isValidIP(_ value: String) -> Bool {
+    if isValidIPv4(value) { return true }
     var v6 = in6_addr()
     return inet_pton(AF_INET6, value, &v6) == 1
 }
@@ -247,6 +252,10 @@ private func dispatch(requestData: Data, peerPid: pid_t, state: HelperDaemonStat
 
         let validatedBypass = (req.bypassCidrs ?? []).compactMap(normalizeCIDR)
         let validatedProxy = (req.proxyCidrs ?? []).compactMap(normalizeCIDR)
+        let validatedDns = (req.dnsServers ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { isValidIPv4($0) }
+        let dnsArg = (validatedDns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : validatedDns).joined(separator: " ")
 
         do {
             let runDir = try ensureRootRunDirectory()
@@ -270,7 +279,8 @@ private func dispatch(requestData: Data, peerPid: pid_t, state: HelperDaemonStat
                 "\(peerPid)",
                 (req.ipv6TcpEnabled ?? true) ? "1" : "0",
                 validatedBypass.isEmpty ? "" : bypassFile,
-                validatedProxy.isEmpty ? "" : proxyFile
+                validatedProxy.isEmpty ? "" : proxyFile,
+                dnsArg
             ]
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = FileHandle.nullDevice
