@@ -149,6 +149,7 @@ final class UdpgwRelayClient: @unchecked Sendable {
     private let onUdpReply: (Data, sockaddr_storage, socklen_t) -> Void
 
     private var state: ProbeState = .probing
+    private var dialStream: PosixStream?
     private var stream: PosixStream?
     private var libsshChannel: Channel?
     private var rxBuffer = Data()
@@ -256,7 +257,7 @@ final class UdpgwRelayClient: @unchecked Sendable {
                 markUnavailable(retrySeconds: 10)
                 return
             }
-            let dialer = Socks5Dialer.dialPosix(
+            self.dialStream = Socks5Dialer.dialPosix(
                 to: "127.0.0.1",
                 port: Int(udpgwPort),
                 viaSocksPort: socksPort,
@@ -264,6 +265,7 @@ final class UdpgwRelayClient: @unchecked Sendable {
                 timeoutSeconds: 1.5
             ) { [weak self] result in
                 guard let self else { return }
+                self.dialStream = nil
                 if case .stopped = self.state {
                     if case .success(let (st, _)) = result { st.close() }
                     return
@@ -278,7 +280,6 @@ final class UdpgwRelayClient: @unchecked Sendable {
                     self.markUnavailable(retrySeconds: 30)
                 }
             }
-            _ = dialer
 
         case .libssh2(let session):
             Task { [weak self] in
@@ -333,6 +334,7 @@ final class UdpgwRelayClient: @unchecked Sendable {
             self?.handleConnectionDropped()
         }
         connected.startSources(enableRead: true, enableWrite: false)
+        connected.setReadingEnabled(true)
 
         // Validate write path immediately with an initial keepalive packet
         let keepalive = UdpgwProtocol.encodeFrame(
@@ -438,6 +440,8 @@ final class UdpgwRelayClient: @unchecked Sendable {
     private func teardownConnection() {
         keepaliveTimer?.cancel()
         keepaliveTimer = nil
+        dialStream?.close()
+        dialStream = nil
         stream?.close()
         stream = nil
         if let ch = libsshChannel, case .libssh2(let session) = transport {

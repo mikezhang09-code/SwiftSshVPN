@@ -1,4 +1,5 @@
 import XCTest
+import Darwin
 @testable import SwiftSshVPN
 
 final class SwiftSshVPNTests: XCTestCase {
@@ -305,5 +306,186 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertEqual(socksReply.dropFirst(4).prefix(4), Data([142, 250, 190, 78]))
         XCTAssertEqual(socksReply.dropFirst(8).prefix(2), Data([0x01, 0xbb]))
         XCTAssertEqual(socksReply.dropFirst(10), Data("quic-ping".utf8))
+    }
+
+    func testSocks5ServerUdpgwEndToEndRoundtrip() throws {
+        func bindEphemeralLoopbackTcp() throws -> (fd: Int32, port: UInt16) {
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            var one: Int32 = 1
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            addr.sin_port = 0
+            let bindRes = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            XCTAssertEqual(bindRes, 0)
+            var bound = sockaddr_in()
+            var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+            _ = withUnsafeMutablePointer(to: &bound) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.getsockname(fd, $0, &len)
+                }
+            }
+            return (fd, UInt16(bigEndian: bound.sin_port))
+        }
+
+        // 1. Mock OpenSSH -D SOCKS5 server + upstream badvpn-udpgw server
+        let mock = try bindEphemeralLoopbackTcp()
+        XCTAssertEqual(Darwin.listen(mock.fd, 8), 0)
+        defer { Darwin.close(mock.fd) }
+
+        let mockQueue = DispatchQueue(label: "test.mock.udpgw.server", attributes: .concurrent)
+        mockQueue.async {
+            while true {
+                var caddr = sockaddr_in()
+                var clen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &caddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(mock.fd, $0, &clen)
+                    }
+                }
+                if cfd < 0 { break }
+                mockQueue.async {
+                    defer { Darwin.close(cfd) }
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    var rx = Data()
+                    func recvAtLeast(_ count: Int) -> Bool {
+                        while rx.count < count {
+                            let n = Darwin.recv(cfd, &buf, buf.count, 0)
+                            if n <= 0 { return false }
+                            rx.append(buf, count: n)
+                        }
+                        return true
+                    }
+
+                    // SOCKS5 method negotiation (may be pipelined with CONNECT)
+                    guard recvAtLeast(2), rx[rx.startIndex] == 0x05 else { return }
+                    let nMethods = Int(rx[rx.startIndex + 1])
+                    guard recvAtLeast(2 + nMethods) else { return }
+                    rx = Data(rx.dropFirst(2 + nMethods))
+                    let okAuth: [UInt8] = [0x05, 0x00]
+                    _ = Darwin.send(cfd, okAuth, okAuth.count, 0)
+
+                    // SOCKS5 CONNECT 127.0.0.1:7300
+                    guard recvAtLeast(10), rx[rx.startIndex] == 0x05, rx[rx.startIndex + 1] == 0x01 else { return }
+                    rx = Data(rx.dropFirst(10))
+                    let okConn: [UInt8] = [0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+                    _ = Darwin.send(cfd, okConn, okConn.count, 0)
+
+                    // udpgw frame echo loop
+                    while true {
+                        let frames = UdpgwProtocol.extractFrames(from: &rx)
+                        for frame in frames {
+                            let reply = UdpgwProtocol.encodeFrame(
+                                flags: 0,
+                                connId: frame.connId,
+                                address: frame.address,
+                                port: frame.port,
+                                payload: Data("ntp-reply".utf8)
+                            )
+                            _ = reply.withUnsafeBytes { ptr in
+                                Darwin.send(cfd, ptr.baseAddress, reply.count, 0)
+                            }
+                        }
+                        let nr = Darwin.recv(cfd, &buf, buf.count, 0)
+                        if nr <= 0 { break }
+                        rx.append(buf, count: nr)
+                    }
+                }
+            }
+        }
+
+        // 2. Start real Socks5Server wired to the mock OpenSSH pool with UDP relay enabled
+        let reserved = try bindEphemeralLoopbackTcp()
+        let socksPort = reserved.port
+        Darwin.close(reserved.fd)
+
+        let pool = OpenSshPortPool(ports: [mock.port])
+        let readyExp = expectation(description: "udpgw detected")
+        let server = Socks5Server(
+            port: socksPort,
+            transport: .openSsh(pool: pool, log: { msg in
+                if msg.contains("full UDP relay enabled") {
+                    readyExp.fulfill()
+                }
+            }),
+            dnsServers: ["1.1.1.1"],
+            enableUdpRelay: true,
+            udpgwPort: 7300
+        )
+        try server.start()
+        defer { server.stop() }
+
+        wait(for: [readyExp], timeout: 3.0)
+
+        // 3. Open SOCKS5 UDP ASSOCIATE control TCP socket
+        let ctrlFd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(ctrlFd, 0)
+        defer { Darwin.close(ctrlFd) }
+
+        var socksAddr = sockaddr_in()
+        socksAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        socksAddr.sin_family = sa_family_t(AF_INET)
+        socksAddr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        socksAddr.sin_port = socksPort.bigEndian
+        let connRes = withUnsafePointer(to: &socksAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(ctrlFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(connRes, 0)
+
+        let greeting: [UInt8] = [0x05, 0x01, 0x00]
+        XCTAssertEqual(Darwin.send(ctrlFd, greeting, greeting.count, 0), greeting.count)
+        var gResp = [UInt8](repeating: 0, count: 2)
+        XCTAssertEqual(Darwin.recv(ctrlFd, &gResp, 2, 0), 2)
+        XCTAssertEqual(gResp, [0x05, 0x00])
+
+        let assocReq: [UInt8] = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+        XCTAssertEqual(Darwin.send(ctrlFd, assocReq, assocReq.count, 0), assocReq.count)
+        var assocResp = [UInt8](repeating: 0, count: 10)
+        XCTAssertEqual(Darwin.recv(ctrlFd, &assocResp, 10, 0), 10)
+        XCTAssertEqual(assocResp[1], 0x00)
+        let udpRelayPort = (UInt16(assocResp[8]) << 8) | UInt16(assocResp[9])
+        XCTAssertGreaterThan(udpRelayPort, 0)
+
+        // 4. Send a non-53 UDP datagram (203.0.113.5:123) and verify reply returns from udpgw via PosixStream
+        let udpFd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        XCTAssertGreaterThanOrEqual(udpFd, 0)
+        defer { Darwin.close(udpFd) }
+
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        Darwin.setsockopt(udpFd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var relayAddr = sockaddr_in()
+        relayAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        relayAddr.sin_family = sa_family_t(AF_INET)
+        relayAddr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        relayAddr.sin_port = udpRelayPort.bigEndian
+
+        var pkt = Data([0x00, 0x00, 0x00, 0x01, 203, 0, 113, 5, 0x00, 0x7b])
+        pkt.append(Data("ntp-probe".utf8))
+        let sent = pkt.withUnsafeBytes { ptr in
+            withUnsafePointer(to: &relayAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.sendto(udpFd, ptr.baseAddress, pkt.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        XCTAssertEqual(sent, pkt.count)
+
+        var recvBuf = [UInt8](repeating: 0, count: 256)
+        let recvd = Darwin.recv(udpFd, &recvBuf, recvBuf.count, 0)
+        XCTAssertEqual(recvd, 10 + "ntp-reply".utf8.count)
+        let replyData = Data(recvBuf.prefix(max(0, recvd)))
+        XCTAssertEqual(replyData.prefix(10), Data([0x00, 0x00, 0x00, 0x01, 203, 0, 113, 5, 0x00, 0x7b]))
+        XCTAssertEqual(replyData.dropFirst(10), Data("ntp-reply".utf8))
     }
 }
