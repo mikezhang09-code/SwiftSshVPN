@@ -22,6 +22,7 @@ static int multi_queue;
 
 static char tun_ipv4_address[16];
 static char tun_ipv6_address[64];
+static int tun_ipv6_tcp = 1;
 
 static char tun_post_up_script[1024];
 static char tun_pre_down_script[1024];
@@ -141,6 +142,8 @@ hev_config_parse_tunnel (yaml_document_t *doc, yaml_node_t *base)
                 strncpy (tun_ipv4_address, value, 16 - 1);
             else if (0 == strcmp (key, "ipv6"))
                 strncpy (tun_ipv6_address, value, 64 - 1);
+            else if (0 == strcmp (key, "ipv6-tcp"))
+                tun_ipv6_tcp = (strcasecmp (value, "false") != 0 && strcmp (value, "0") != 0);
             else if (0 == strcmp (key, "post-up-script"))
                 strncpy (tun_post_up_script, value, 64 - 1);
             else if (0 == strcmp (key, "pre-down-script"))
@@ -454,6 +457,12 @@ hev_config_get_tunnel_ipv6_address (void)
         return NULL;
 
     return tun_ipv6_address;
+}
+
+int
+hev_config_get_tunnel_ipv6_tcp (void)
+{
+    return tun_ipv6_tcp;
 }
 
 const char *

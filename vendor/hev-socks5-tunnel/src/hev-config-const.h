@@ -14,7 +14,7 @@
 #define MINOR_VERSION (9)
 #define MICRO_VERSION (3)
 
-static const int UDP_BUF_SIZE = 1500;
+static const int UDP_BUF_SIZE = 4096;
 static const int UDP_POOL_SIZE = 512;
 static const int TASK_STACK_SIZE = 20480;
 

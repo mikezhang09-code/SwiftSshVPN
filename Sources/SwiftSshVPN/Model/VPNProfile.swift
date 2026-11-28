@@ -19,10 +19,13 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
     var privateKeyPath: String = ""
     var socksPort: Int = 1088
     var enableFullVPN: Bool = true
+    var sshPoolSize: Int = 2
+    var autoReconnect: Bool = true
+    var killSwitch: Bool = false
     var portForwards: [PortForwardRule] = []
 
     enum CodingKeys: String, CodingKey {
-        case id, name, hostname, port, username, authMode, privateKeyPath, socksPort, enableFullVPN, portForwards
+        case id, name, hostname, port, username, authMode, privateKeyPath, socksPort, enableFullVPN, sshPoolSize, autoReconnect, killSwitch, portForwards
     }
 
     init() {}
@@ -38,6 +41,10 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         privateKeyPath = try c.decodeIfPresent(String.self, forKey: .privateKeyPath) ?? ""
         socksPort = try c.decodeIfPresent(Int.self, forKey: .socksPort) ?? 1088
         enableFullVPN = try c.decodeIfPresent(Bool.self, forKey: .enableFullVPN) ?? true
+        let decodedPool = try c.decodeIfPresent(Int.self, forKey: .sshPoolSize) ?? 2
+        sshPoolSize = max(1, min(4, decodedPool))
+        autoReconnect = try c.decodeIfPresent(Bool.self, forKey: .autoReconnect) ?? true
+        killSwitch = try c.decodeIfPresent(Bool.self, forKey: .killSwitch) ?? false
         portForwards = try c.decodeIfPresent([PortForwardRule].self, forKey: .portForwards) ?? []
     }
 }

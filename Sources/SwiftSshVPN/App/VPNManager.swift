@@ -1,9 +1,12 @@
 import Foundation
 import SwiftUI
+import Network
+import AppKit
 
 enum VPNState: Equatable {
     case disconnected
     case connecting(String)
+    case reconnecting(String)
     case connected(utunName: String?, remoteIP: String, socksPort: Int)
     case error(String)
 
@@ -13,8 +16,12 @@ enum VPNState: Equatable {
     }
 
     var isBusy: Bool {
-        if case .connecting = self { return true }
-        return false
+        switch self {
+        case .connecting, .reconnecting:
+            return true
+        default:
+            return false
+        }
     }
 
     var statusText: String {
@@ -23,6 +30,8 @@ enum VPNState: Equatable {
             return "Disconnected"
         case .connecting(let step):
             return step
+        case .reconnecting(let step):
+            return "Reconnecting: \(step)"
         case .connected(let utunName, let remoteIP, let socksPort):
             if let utunName {
                 return "VPN Active (\(utunName)) → \(remoteIP)"
@@ -50,6 +59,17 @@ struct SecretPrompt: Identifiable {
     let continuation: CheckedContinuation<String?, Never>
 }
 
+struct SshTerminalLaunchSpec {
+    let profileId: UUID
+    let displayTarget: String
+    let executable: String
+    let args: [String]
+    let environment: [String]
+    let shellCommandPreview: String
+    let isMultiplexed: Bool
+    let askpassDir: URL?
+}
+
 @MainActor
 final class VPNManager: ObservableObject, VpnSessionDelegate {
     @Published var state: VPNState = .disconnected
@@ -74,9 +94,16 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private var portForwarders: [UUID: LocalPortForwarder] = [:]
     private var tunnelHelper: TunnelHelperClient?
     private var activeProfile: VPNProfile?
+    private var activeRemoteIP: String?
+    private var activeUtunName: String?
+    private var activeOpenSshConfig: ActiveOpenSshConfig?
+    private var isReconnecting = false
+    private var reconnectTask: Task<Void, Never>?
+    private var pathMonitor: NWPathMonitor?
+    private var wakeObserver: NSObjectProtocol?
+    private var lastPathSummary: String = ""
     private var connectionAttemptId = UUID()
     private let probeQueue = DispatchQueue(label: "com.swiftsshvpn.probe", qos: .userInitiated)
-    private let openSshPoolSize = 1
 
     init(store: ProfileStore) {
         self.store = store
@@ -110,6 +137,19 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private struct DirectOpenSshCandidate {
         let keyPath: String?
         let secret: String?
+        let allowPubkeyAgent: Bool
+    }
+
+    private struct ActiveOpenSshConfig {
+        let hostname: String
+        let port: Int
+        let username: String
+        let keyPath: String?
+        let secret: String?
+        let strictHostKeyChecking: Bool
+        let forceIPv4: Bool
+        let allowPubkeyAgent: Bool
+        let poolSize: Int
     }
 
     private func directOpenSshCandidate(for profile: VPNProfile) -> DirectOpenSshCandidate? {
@@ -118,22 +158,36 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         case .password:
             let pw = store.password(for: profile)
             guard !pw.isEmpty else { return nil }
-            return DirectOpenSshCandidate(keyPath: nil, secret: pw)
+            return DirectOpenSshCandidate(keyPath: nil, secret: pw, allowPubkeyAgent: false)
         case .sshKey:
             let passphrase = store.passphrase(for: profile)
-            let keyPath: String
             if !profile.privateKeyPath.isEmpty {
-                keyPath = profile.privateKeyPath
-            } else if let first = SshKeyDiscovery.discoverPrivateKeys().first {
-                keyPath = first
-            } else {
-                return nil
+                let keyPath = profile.privateKeyPath
+                guard FileManager.default.fileExists(atPath: keyPath) else { return nil }
+                if passphrase.isEmpty && SshKeyDiscovery.keyFileRequiresPassphrase(path: keyPath) {
+                    return nil
+                }
+                return DirectOpenSshCandidate(
+                    keyPath: keyPath,
+                    secret: passphrase.isEmpty ? nil : passphrase,
+                    allowPubkeyAgent: false
+                )
             }
-            guard FileManager.default.fileExists(atPath: keyPath) else { return nil }
-            if passphrase.isEmpty && SshKeyDiscovery.keyFileRequiresPassphrase(path: keyPath) {
-                return nil
+            if let first = SshKeyDiscovery.discoverPrivateKeys().first {
+                guard FileManager.default.fileExists(atPath: first) else { return nil }
+                if passphrase.isEmpty && SshKeyDiscovery.keyFileRequiresPassphrase(path: first) {
+                    return nil
+                }
+                return DirectOpenSshCandidate(
+                    keyPath: first,
+                    secret: passphrase.isEmpty ? nil : passphrase,
+                    allowPubkeyAgent: false
+                )
             }
-            return DirectOpenSshCandidate(keyPath: keyPath, secret: passphrase.isEmpty ? nil : passphrase)
+            if let sock = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"], !sock.isEmpty {
+                return DirectOpenSshCandidate(keyPath: nil, secret: nil, allowPubkeyAgent: true)
+            }
+            return nil
         }
     }
 
@@ -146,22 +200,25 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         guard connectionAttemptId == attemptId else { return }
         let remoteIP = resolvedIP ?? cleanHost
         let isIPv4 = Self.isIPv4Address(remoteIP)
+        let cfg = ActiveOpenSshConfig(
+            hostname: cleanHost,
+            port: profile.port,
+            username: cleanUser,
+            keyPath: candidate.keyPath,
+            secret: candidate.secret,
+            strictHostKeyChecking: true,
+            forceIPv4: isIPv4,
+            allowPubkeyAgent: candidate.allowPubkeyAgent,
+            poolSize: max(1, min(4, profile.sshPoolSize))
+        )
 
         do {
-            let procs = try await launchOpenSshPool(
-                hostname: cleanHost,
-                port: profile.port,
-                username: cleanUser,
-                keyPath: candidate.keyPath,
-                secret: candidate.secret,
-                strictHostKeyChecking: true,
-                forceIPv4: isIPv4,
-                attemptId: attemptId
-            )
+            let procs = try await launchOpenSshPool(config: cfg, attemptId: attemptId)
             guard connectionAttemptId == attemptId else {
                 procs.forEach { $0.stop() }
                 return
             }
+            self.activeOpenSshConfig = cfg
             let pool = OpenSshPortPool(ports: procs.map(\.socksPort))
             self.openSshProcesses = procs
             self.openSshPool = pool
@@ -218,6 +275,16 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
     func disconnectSync(nextState: VPNState = .disconnected) {
         connectionAttemptId = UUID()
+        isReconnecting = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        if let wakeObserver {
+            NotificationCenter.default.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+
         tunnelHelper?.stop()
         tunnelHelper = nil
 
@@ -237,6 +304,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
         openSshProcesses.removeAll()
         openSshPool = nil
+        activeOpenSshConfig = nil
         tunnelTransport = nil
 
         if let sess = sshSession {
@@ -246,6 +314,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
         activeConnections = 0
         activeProfile = nil
+        activeRemoteIP = nil
+        activeUtunName = nil
         state = nextState
     }
 
@@ -317,55 +387,58 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
     // MARK: - Proxy + utun bring-up
 
+    private func launchSingleOpenSshWorker(
+        config: ActiveOpenSshConfig,
+        knownHosts: [String],
+        isPrimary: Bool,
+        attemptId: UUID
+    ) async throws -> OpenSshTunnelProcess {
+        let proc = try OpenSshTunnelProcess()
+        proc.onLog = { [weak self] line in
+            if isPrimary || line.localizedCaseInsensitiveContains("error") || line.localizedCaseInsensitiveContains("failed") {
+                Task { @MainActor in self?.appendLog(line) }
+            }
+        }
+        proc.onUnexpectedExit = { [weak self, weak proc] code in
+            Task { @MainActor in
+                guard let self, let proc else { return }
+                self.handleUnexpectedWorkerExit(proc: proc, code: code, attemptId: attemptId)
+            }
+        }
+        try await proc.start(
+            hostname: config.hostname,
+            port: config.port,
+            username: config.username,
+            keyPath: config.keyPath,
+            secret: config.secret,
+            knownHostsFiles: knownHosts,
+            strictHostKeyChecking: config.strictHostKeyChecking,
+            forceIPv4: config.forceIPv4,
+            enableControlMaster: isPrimary,
+            allowPubkeyAgent: config.allowPubkeyAgent
+        )
+        return proc
+    }
+
     private func launchOpenSshPool(
-        hostname: String,
-        port: Int,
-        username: String,
-        keyPath: String?,
-        secret: String?,
-        strictHostKeyChecking: Bool,
-        forceIPv4: Bool,
+        config: ActiveOpenSshConfig,
         attemptId: UUID
     ) async throws -> [OpenSshTunnelProcess] {
         let knownHosts = [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]
-        let poolCount = openSshPoolSize
+        let poolCount = max(1, min(4, config.poolSize))
 
         var started: [OpenSshTunnelProcess] = []
         var lastError: Error?
 
         await withTaskGroup(of: Result<OpenSshTunnelProcess, Error>.self) { group in
             for idx in 0..<poolCount {
-                group.addTask { [weak self] in
+                group.addTask {
                     do {
-                        let proc = try OpenSshTunnelProcess()
-                        proc.onLog = { [weak self] line in
-                            if idx == 0 || line.localizedCaseInsensitiveContains("error") || line.localizedCaseInsensitiveContains("failed") {
-                                Task { @MainActor in self?.appendLog(line) }
-                            }
-                        }
-                        proc.onUnexpectedExit = { [weak self, weak proc] code in
-                            Task { @MainActor in
-                                guard let self, let proc, self.connectionAttemptId == attemptId, self.state.isConnected else { return }
-                                self.openSshProcesses.removeAll { $0 === proc }
-                                self.openSshPool?.remove(port: proc.socksPort)
-                                let remaining = self.openSshPool?.count ?? 0
-                                if remaining == 0 {
-                                    self.appendLog("OpenSSH tunnel pool exited unexpectedly (code \(code))")
-                                    self.disconnectSync(nextState: .error("OpenSSH exited (\(code))"))
-                                } else {
-                                    self.appendLog("[ssh] worker :\(proc.socksPort) exited (code \(code)); \(remaining) active")
-                                }
-                            }
-                        }
-                        try await proc.start(
-                            hostname: hostname,
-                            port: port,
-                            username: username,
-                            keyPath: keyPath,
-                            secret: secret,
-                            knownHostsFiles: knownHosts,
-                            strictHostKeyChecking: strictHostKeyChecking,
-                            forceIPv4: forceIPv4
+                        let proc = try await self.launchSingleOpenSshWorker(
+                            config: config,
+                            knownHosts: knownHosts,
+                            isPrimary: idx == 0,
+                            attemptId: attemptId
                         )
                         return .success(proc)
                     } catch {
@@ -395,6 +468,101 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         return started
     }
 
+    private func handleUnexpectedWorkerExit(proc: OpenSshTunnelProcess, code: Int32, attemptId: UUID) {
+        guard connectionAttemptId == attemptId, state.isConnected || isReconnecting else { return }
+        openSshProcesses.removeAll { $0 === proc }
+        openSshPool?.remove(port: proc.socksPort)
+        let remaining = openSshPool?.count ?? 0
+
+        if remaining > 0 {
+            appendLog("[ssh] worker :\(proc.socksPort) exited (code \(code)); \(remaining) active — respawning replacement")
+            if let cfg = activeOpenSshConfig {
+                respawnWorker(config: cfg, attemptId: attemptId)
+            }
+            return
+        }
+
+        guard activeProfile?.autoReconnect == true, let cfg = activeOpenSshConfig else {
+            appendLog("OpenSSH tunnel pool exited unexpectedly (code \(code))")
+            disconnectSync(nextState: .error("OpenSSH exited (\(code))"))
+            return
+        }
+
+        appendLog("[ssh] all tunnel workers exited (code \(code)); auto-reconnecting (keeping utun active)...")
+        startReconnectLoop(config: cfg, attemptId: attemptId)
+    }
+
+    private func respawnWorker(config: ActiveOpenSshConfig, attemptId: UUID) {
+        let knownHosts = [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]
+        let needsControlMaster = openSshProcesses.allSatisfy { $0.controlSocketPath == nil }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard self.connectionAttemptId == attemptId, (self.state.isConnected || self.isReconnecting) else { return }
+            guard (self.openSshPool?.count ?? 0) < config.poolSize else { return }
+            do {
+                let proc = try await self.launchSingleOpenSshWorker(
+                    config: config,
+                    knownHosts: knownHosts,
+                    isPrimary: needsControlMaster,
+                    attemptId: attemptId
+                )
+                guard self.connectionAttemptId == attemptId, (self.state.isConnected || self.isReconnecting) else {
+                    proc.stop()
+                    return
+                }
+                self.openSshProcesses.append(proc)
+                self.openSshPool?.add(port: proc.socksPort)
+                self.appendLog("[ssh] replacement worker ready on :\(proc.socksPort) (\(self.openSshPool?.count ?? 0) active)")
+            } catch {
+                guard self.connectionAttemptId == attemptId else { return }
+                self.appendLog("[ssh] worker respawn failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func startReconnectLoop(config: ActiveOpenSshConfig, attemptId: UUID) {
+        guard !isReconnecting else { return }
+        isReconnecting = true
+        if activeProfile?.killSwitch == true {
+            socksServer?.setKillSwitchBlocking(true)
+            appendLog("[VPN] Kill switch engaged while reconnecting SSH")
+        }
+        state = .reconnecting("SSH tunnel lost, retrying...")
+
+        reconnectTask?.cancel()
+        reconnectTask = Task { @MainActor in
+            let delays: [UInt64] = [1, 2, 4, 8, 12]
+            var retryIdx = 0
+            while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
+                let waitSec = delays[min(retryIdx, delays.count - 1)]
+                retryIdx += 1
+                self.state = .reconnecting("Attempt #\(retryIdx) in \(waitSec)s...")
+                try? await Task.sleep(nanoseconds: waitSec * 1_000_000_000)
+                guard !Task.isCancelled, self.connectionAttemptId == attemptId, self.isReconnecting else { return }
+
+                self.state = .reconnecting("Connecting SSH workers (attempt #\(retryIdx))...")
+                do {
+                    let procs = try await self.launchOpenSshPool(config: config, attemptId: attemptId)
+                    guard !Task.isCancelled, self.connectionAttemptId == attemptId else {
+                        procs.forEach { $0.stop() }
+                        return
+                    }
+                    self.openSshProcesses = procs
+                    self.openSshPool?.replaceAll(ports: procs.map(\.socksPort))
+                    self.socksServer?.setKillSwitchBlocking(false)
+                    self.isReconnecting = false
+                    let socksPort = Int(self.socksServer?.port ?? UInt16(self.activeProfile?.socksPort ?? 1088))
+                    let remoteIP = self.activeRemoteIP ?? config.hostname
+                    self.state = .connected(utunName: self.activeUtunName, remoteIP: remoteIP, socksPort: socksPort)
+                    self.appendLog("[ssh] Auto-reconnected OpenSSH pool (\(procs.count) workers)")
+                    return
+                } catch {
+                    self.appendLog("[ssh] Reconnect attempt #\(retryIdx) failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
     private func startProxyAndTunnel(session: SocketSession, profile: VPNProfile, remoteIP: String, attemptId: UUID) async {
         // Prefer /usr/bin/ssh -D pool for pipelined multi-channel direct-tcpip multiplexing;
         // keep CSSH as automatic fallback if OpenSSH cannot run (e.g. interactive challenge auth).
@@ -404,17 +572,19 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
         if canLaunchOpenSsh {
             state = .connecting("Starting OpenSSH tunnel pool...")
+            let cfg = ActiveOpenSshConfig(
+                hostname: profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines),
+                port: profile.port,
+                username: profile.username.trimmingCharacters(in: .whitespacesAndNewlines),
+                keyPath: session.authenticatedKeyPath,
+                secret: session.authenticatedSecret,
+                strictHostKeyChecking: false,
+                forceIPv4: Self.isIPv4Address(remoteIP),
+                allowPubkeyAgent: false,
+                poolSize: max(1, min(4, profile.sshPoolSize))
+            )
             do {
-                let procs = try await launchOpenSshPool(
-                    hostname: profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines),
-                    port: profile.port,
-                    username: profile.username.trimmingCharacters(in: .whitespacesAndNewlines),
-                    keyPath: session.authenticatedKeyPath,
-                    secret: session.authenticatedSecret,
-                    strictHostKeyChecking: false,
-                    forceIPv4: Self.isIPv4Address(remoteIP),
-                    attemptId: attemptId
-                )
+                let procs = try await launchOpenSshPool(config: cfg, attemptId: attemptId)
                 guard self.connectionAttemptId == attemptId else {
                     procs.forEach { $0.stop() }
                     return
@@ -424,6 +594,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     self.sshSession = nil
                     session.shutdown()
                 }
+                self.activeOpenSshConfig = cfg
                 let pool = OpenSshPortPool(ports: procs.map(\.socksPort))
                 self.openSshProcesses = procs
                 self.openSshPool = pool
@@ -448,6 +619,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private func finishTunnelBringUp(transport chosenTransport: TunnelTransport, profile: VPNProfile, remoteIP: String, attemptId: UUID) async {
         let port = UInt16(clamping: max(1024, min(65535, profile.socksPort)))
         self.tunnelTransport = chosenTransport
+        self.activeRemoteIP = remoteIP
 
         let server = Socks5Server(port: port, transport: chosenTransport) { [weak self] conns, tx, rx in
             Task { @MainActor in
@@ -470,7 +642,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         syncPortForwards(profile.portForwards)
 
         if !profile.enableFullVPN {
+            self.activeUtunName = nil
             state = .connected(utunName: nil, remoteIP: remoteIP, socksPort: Int(port))
+            startConnectivityObservers(attemptId: attemptId)
             return
         }
 
@@ -483,7 +657,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
         helper.onUnexpectedStop = { [weak self] status in
             Task { @MainActor in
-                guard let self, self.connectionAttemptId == attemptId, self.state.isConnected else { return }
+                guard let self, self.connectionAttemptId == attemptId, (self.state.isConnected || self.isReconnecting) else { return }
                 self.appendLog("Tunnel helper stopped unexpectedly: \(status)")
                 self.disconnectSync(nextState: .error("Tunnel stopped (\(status))"))
             }
@@ -491,19 +665,95 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         self.tunnelHelper = helper
 
         Task {
+            let ipv6Supported = await self.probeIPv6Support(socksPort: port)
+            guard self.connectionAttemptId == attemptId else { return }
+            if !ipv6Supported {
+                self.appendLog("[VPN] VPS IPv6 unreachable; disabling IPv6 TCP listener on utun for instant IPv4 fallback")
+            }
             do {
-                let utunName = try await helper.start(socksPort: port, vpsIP: remoteIP)
+                let utunName = try await helper.start(socksPort: port, vpsIP: remoteIP, ipv6TcpEnabled: ipv6Supported)
                 guard self.connectionAttemptId == attemptId else {
                     helper.stop()
                     return
                 }
+                self.activeUtunName = utunName
                 self.appendLog("System-wide VPN active on \(utunName) (bypassing \(remoteIP))")
                 self.state = .connected(utunName: utunName, remoteIP: remoteIP, socksPort: Int(port))
+                self.startConnectivityObservers(attemptId: attemptId)
             } catch {
                 guard self.connectionAttemptId == attemptId else { return }
                 self.appendLog("Failed to start utun VPN: \(error.localizedDescription)")
                 self.disconnectSync(nextState: .error(error.localizedDescription))
             }
+        }
+    }
+
+    private func startConnectivityObservers(attemptId: UUID) {
+        pathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        lastPathSummary = ""
+        monitor.pathUpdateHandler = { [weak self] path in
+            let ifaces = path.availableInterfaces
+                .filter { !$0.name.hasPrefix("utun") }
+                .map(\.name)
+                .sorted()
+                .joined(separator: ",")
+            let summary = "\(path.status == .satisfied ? "up" : "down"):\(ifaces)"
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionAttemptId == attemptId else { return }
+                if self.lastPathSummary.isEmpty {
+                    self.lastPathSummary = summary
+                    return
+                }
+                guard summary != self.lastPathSummary else { return }
+                self.lastPathSummary = summary
+                self.appendLog("[Network] Path changed (\(summary))")
+                if path.status == .satisfied,
+                   self.activeProfile?.autoReconnect == true,
+                   let cfg = self.activeOpenSshConfig,
+                   (self.openSshPool?.count ?? 0) == 0,
+                   !self.isReconnecting {
+                    self.startReconnectLoop(config: cfg, attemptId: attemptId)
+                }
+            }
+        }
+        monitor.start(queue: probeQueue)
+        self.pathMonitor = monitor
+
+        if let wakeObserver {
+            NotificationCenter.default.removeObserver(wakeObserver)
+        }
+        self.wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionAttemptId == attemptId else { return }
+                self.appendLog("[System] Woke from sleep; verifying SSH tunnel")
+                if self.activeProfile?.autoReconnect == true,
+                   let cfg = self.activeOpenSshConfig,
+                   (self.openSshPool?.count ?? 0) == 0,
+                   !self.isReconnecting {
+                    self.startReconnectLoop(config: cfg, attemptId: attemptId)
+                }
+            }
+        }
+    }
+
+    private func probeIPv6Support(socksPort: UInt16) async -> Bool {
+        do {
+            let (conn, _) = try await Socks5Dialer.openStream(
+                to: "2606:4700:4700::1111",
+                port: 443,
+                viaSocksPort: socksPort,
+                queue: probeQueue,
+                timeoutSeconds: 1.5
+            )
+            conn.cancel()
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -644,6 +894,116 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         } catch {
             return .failure(error as NSError)
         }
+    }
+
+    /// Builds launch arguments for an interactive `/usr/bin/ssh` terminal session.
+    /// When an OpenSSH tunnel with an active ControlMaster socket matches the profile,
+    /// the shell channel multiplexes directly over the already-authenticated SSH connection.
+    func makeSshTerminalLaunchSpec(for profile: VPNProfile) -> SshTerminalLaunchSpec? {
+        let cleanHost = profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = profile.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !cleanUser.isEmpty else { return nil }
+
+        let target = "\(cleanUser)@\(cleanHost)"
+        let displayTarget = "\(target):\(profile.port)"
+        var env = ProcessInfo.processInfo.environment
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        if env["LANG"] == nil {
+            env["LANG"] = "en_US.UTF-8"
+        }
+
+        var previewParts = ["ssh"]
+        if profile.port != 22 {
+            previewParts += ["-p", "\(profile.port)"]
+        }
+        let resolvedKeyPath: String? = {
+            guard profile.authMode == .sshKey else { return nil }
+            if !profile.privateKeyPath.isEmpty { return profile.privateKeyPath }
+            return SshKeyDiscovery.discoverPrivateKeys().first
+        }()
+        if let resolvedKeyPath, !resolvedKeyPath.isEmpty {
+            previewParts += ["-i", shellQuote(resolvedKeyPath)]
+        }
+        previewParts.append(target)
+        let shellCommandPreview = previewParts.joined(separator: " ")
+
+        if state.isConnected,
+           activeProfile?.id == profile.id,
+           let sockPath = openSshProcesses.compactMap(\.controlSocketPath).first(where: {
+               FileManager.default.fileExists(atPath: $0)
+           }) {
+            let args = [
+                "-S", sockPath,
+                "-p", "\(profile.port)",
+                "-t",
+                target
+            ]
+            return SshTerminalLaunchSpec(
+                profileId: profile.id,
+                displayTarget: displayTarget,
+                executable: "/usr/bin/ssh",
+                args: args,
+                environment: env.map { "\($0.key)=\($0.value)" },
+                shellCommandPreview: shellCommandPreview,
+                isMultiplexed: true,
+                askpassDir: nil
+            )
+        }
+
+        var args = [
+            "-t",
+            "-p", "\(profile.port)",
+            "-o", "ControlMaster=no",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "TCPKeepAlive=yes",
+            "-o", "StrictHostKeyChecking=accept-new"
+        ]
+        if let remoteIP = activeRemoteIP, Self.isIPv4Address(remoteIP) {
+            args.insert("-4", at: 0)
+        }
+
+        let knownHosts = [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath].filter { !$0.isEmpty }
+        if !knownHosts.isEmpty {
+            let quoted = knownHosts.map { "\"\($0)\"" }.joined(separator: " ")
+            args += ["-o", "UserKnownHostsFile=\(quoted)"]
+        }
+
+        var secret: String?
+        if let keyPath = resolvedKeyPath, !keyPath.isEmpty, FileManager.default.fileExists(atPath: keyPath) {
+            args += ["-i", keyPath, "-o", "IdentitiesOnly=yes", "-o", "PubkeyAuthentication=yes"]
+            let passphrase = store.passphrase(for: profile)
+            if !passphrase.isEmpty {
+                secret = passphrase
+            }
+        } else {
+            let pw = store.password(for: profile)
+            if !pw.isEmpty {
+                secret = pw
+            }
+        }
+
+        var askpassDir: URL?
+        if let secret, !secret.isEmpty {
+            askpassDir = try? OpenSshTunnelProcess.createAskpassEnv(secret: secret, env: &env)
+        }
+        args.append(target)
+
+        return SshTerminalLaunchSpec(
+            profileId: profile.id,
+            displayTarget: displayTarget,
+            executable: "/usr/bin/ssh",
+            args: args,
+            environment: env.map { "\($0.key)=\($0.value)" },
+            shellCommandPreview: shellCommandPreview,
+            isMultiplexed: false,
+            askpassDir: askpassDir
+        )
+    }
+
+    private func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private static let logTimeFormatter: DateFormatter = {

@@ -25,7 +25,7 @@ final class TunnelHelperClient: @unchecked Sendable {
         return nil
     }
 
-    func start(socksPort: UInt16, vpsIP: String) async throws -> String {
+    func start(socksPort: UInt16, vpsIP: String, ipv6TcpEnabled: Bool = true) async throws -> String {
         guard let hevUrl = TunnelHelperClient.findResource(named: "hev-socks5-tunnel"),
               let helperUrl = TunnelHelperClient.findResource(named: "vpn-helper.sh") else {
             throw NSError(
@@ -48,7 +48,8 @@ final class TunnelHelperClient: @unchecked Sendable {
             "\(socksPort)",
             shellEscape(vpsIP),
             shellEscape(dir.path),
-            "\(pid)"
+            "\(pid)",
+            ipv6TcpEnabled ? "1" : "0"
         ].joined(separator: " ") + " >/dev/null 2>&1 </dev/null &"
 
         let appleScript = "do shell script \"\(appleScriptEscape(cmd))\" with administrator privileges"

@@ -104,7 +104,18 @@ final class Socks5Server: @unchecked Sendable {
     private var traceLogBudget = 30
     private var errorLogBudget = 40
     private var stopped = false
+    private var killSwitchBlocking = false
     private var statsDirty = false
+
+    func setKillSwitchBlocking(_ blocking: Bool) {
+        lock.withLock {
+            killSwitchBlocking = blocking
+        }
+    }
+
+    private func isKillSwitchBlocking() -> Bool {
+        lock.withLock { killSwitchBlocking }
+    }
 
     fileprivate func logTrace(_ message: String) {
         let shouldLog: Bool = lock.withLock {
@@ -483,6 +494,7 @@ final class Socks5Server: @unchecked Sendable {
                 udpRelayPort: udpPort,
                 queue: workerQueue,
                 ipv6Capability: ipv6Capability,
+                isKillSwitchBlocking: { [weak self] in self?.isKillSwitchBlocking() ?? true },
                 onTrace: { [weak self] message in self?.logTrace(message) },
                 onErrorLog: { [weak self] message in self?.logError(message) },
                 onTcpConnectStart: { [weak self] in
@@ -547,10 +559,13 @@ final class Socks5Server: @unchecked Sendable {
 // MARK: - Persistent Pipelined DNS-over-TCP Pool (RFC 7766)
 
 private final class DnsTcpPool: @unchecked Sendable {
+    private static let maxConnectionsPerHost = 2
+    private static let maxInFlightBeforeScale = 4
+
     private let transport: TunnelTransport
     private let onTrace: (String) -> Void
     private let queue = DispatchQueue(label: "com.swiftsshvpn.dns.tcp", qos: .userInitiated)
-    private var connections: [String: DnsTcpConnection] = [:]
+    private var pools: [String: [DnsTcpConnection]] = [:]
     private var stopped = false
 
     init(transport: TunnelTransport, onTrace: @escaping (String) -> Void) {
@@ -562,10 +577,12 @@ private final class DnsTcpPool: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopped = true
-            for (_, conn) in self.connections {
-                conn.close(reason: "stopped")
+            for (_, list) in self.pools {
+                for conn in list {
+                    conn.close(reason: "stopped")
+                }
             }
-            self.connections.removeAll()
+            self.pools.removeAll()
         }
     }
 
@@ -580,24 +597,34 @@ private final class DnsTcpPool: @unchecked Sendable {
                 return
             }
 
+            var list = (self.pools[host] ?? []).filter { conn in
+                if conn.isClosed { return false }
+                if conn.isStaleIdle {
+                    conn.close(reason: "idle refresh")
+                    return false
+                }
+                return true
+            }
+
             let conn: DnsTcpConnection
-            if let existing = self.connections[host], !existing.isClosed {
-                conn = existing
+            if let leastLoaded = list.min(by: { $0.activeQueryCount < $1.activeQueryCount }),
+               leastLoaded.activeQueryCount < Self.maxInFlightBeforeScale || list.count >= Self.maxConnectionsPerHost {
+                conn = leastLoaded
             } else {
-                guard let socksPort = pool.nextPort() else {
+                guard let socksPort = pool.dnsPort() else {
+                    self.pools[host] = list
                     completion(nil)
                     return
                 }
                 let created = DnsTcpConnection(host: host, socksPort: socksPort, queue: self.queue, onTrace: self.onTrace) { [weak self] failed in
                     guard let self else { return }
-                    if self.connections[host] === failed {
-                        self.connections.removeValue(forKey: host)
-                    }
+                    self.pools[host]?.removeAll { $0 === failed }
                 }
-                self.connections[host] = created
                 created.start()
+                list.append(created)
                 conn = created
             }
+            self.pools[host] = list
 
             conn.enqueue(query: query) { [weak self] result in
                 guard let self else {
@@ -608,11 +635,16 @@ private final class DnsTcpPool: @unchecked Sendable {
                 case .success(let response):
                     completion(response)
                 case .failure(let retryable):
-                    if retryable && attempt == 0 && !self.stopped {
-                        if self.connections[host] === conn {
-                            self.connections.removeValue(forKey: host)
-                        }
-                        self.query(host: host, query: query, attempt: 1, completion: completion)
+                    if conn.isClosed {
+                        self.pools[host]?.removeAll { $0 === conn }
+                    }
+                    guard !self.stopped else {
+                        completion(nil)
+                        return
+                    }
+                    if retryable && attempt < 2 {
+                        let fallbackHost = (host == "1.1.1.1") ? "8.8.8.8" : "1.1.1.1"
+                        self.query(host: fallbackHost, query: query, attempt: attempt + 1, completion: completion)
                     } else {
                         completion(nil)
                     }
@@ -657,6 +689,18 @@ private final class DnsTcpConnection: @unchecked Sendable {
     private var rxBuffer: [UInt8] = []
     private var rxOffset = 0
     private var rxScratch = [UInt8](repeating: 0, count: 16384)
+    private var lastActivityNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    private var lastRxNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+
+    var activeQueryCount: Int {
+        pendingBeforeReady.count + inFlight.count
+    }
+
+    var isStaleIdle: Bool {
+        guard ready, activeQueryCount == 0 else { return false }
+        let now = DispatchTime.now().uptimeNanoseconds
+        return (now &- lastActivityNs) >= 20_000_000_000
+    }
 
     init(
         host: String,
@@ -678,7 +722,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
             port: 53,
             viaSocksPort: socksPort,
             queue: queue,
-            timeoutSeconds: 6.0
+            timeoutSeconds: 3.5
         ) { [weak self] result in
             guard let self else { return }
             self.dialStream = nil
@@ -689,6 +733,9 @@ private final class DnsTcpConnection: @unchecked Sendable {
             switch result {
             case .success(let (connected, leftover)):
                 self.ready = true
+                let now = DispatchTime.now().uptimeNanoseconds
+                self.lastActivityNs = now
+                self.lastRxNs = now
                 self.stream = connected
                 connected.onReadable = { [weak self] s in
                     self?.readResponses(from: s)
@@ -709,7 +756,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
 
             case .failure(let err):
                 self.onTrace("[DNS] dial \(self.host):53 failed: \(err.localizedDescription)")
-                self.close(reason: err.localizedDescription, retryable: false)
+                self.close(reason: err.localizedDescription, retryable: true)
             }
         }
     }
@@ -737,6 +784,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
         }
 
         let wireId = allocateWireTxId()
+        lastActivityNs = DispatchTime.now().uptimeNanoseconds
         var frame = Data(capacity: 2 + query.count)
         let len = UInt16(query.count)
         frame.append(UInt8(len >> 8))
@@ -746,12 +794,16 @@ private final class DnsTcpConnection: @unchecked Sendable {
         frame.append(query[2...])
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .seconds(4))
+        timer.schedule(deadline: .now() + .milliseconds(2500))
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            if let item = self.inFlight.removeValue(forKey: wireId) {
-                item.timeoutTimer.cancel()
-                item.completion(.failure(retryable: false))
+            guard let self, let item = self.inFlight.removeValue(forKey: wireId) else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let quietForNs = now &- self.lastRxNs
+            item.completion(.failure(retryable: true))
+            if quietForNs >= 2_500_000_000 {
+                self.close(reason: "DNS TCP stalled (\(quietForNs / 1_000_000)ms without upstream rx)", retryable: true)
+            } else {
+                self.onTrace("[DNS] query \(wireId) on \(self.host):53 timed out after 2500ms (conn active); failing over")
             }
         }
         timer.resume()
@@ -783,6 +835,9 @@ private final class DnsTcpConnection: @unchecked Sendable {
         while !isClosed {
             let n = Darwin.recv(s.fd, &rxScratch, rxScratch.count, 0)
             if n > 0 {
+                let now = DispatchTime.now().uptimeNanoseconds
+                lastActivityNs = now
+                lastRxNs = now
                 rxBuffer.append(contentsOf: rxScratch[0..<n])
                 drainFrames()
             } else if n == 0 {
@@ -859,9 +914,10 @@ private final class DnsTcpConnection: @unchecked Sendable {
 
 // MARK: - DNS Cache & Coalescing
 
-private final class DnsResponseCache: @unchecked Sendable {
+final class DnsResponseCache: @unchecked Sendable {
     private struct Entry {
         let response: Data
+        let storedAt: Date
         let expiresAt: Date
         var lastAccess: Date
     }
@@ -875,10 +931,9 @@ private final class DnsResponseCache: @unchecked Sendable {
         self.defaultTtl = defaultTtlSeconds
     }
 
-    func lookup(query: Data) -> Data? {
+    func lookup(query: Data, now: Date = Date()) -> Data? {
         guard let key = DnsResponseCache.questionKey(from: query), query.count >= 2 else { return nil }
-        let now = Date()
-        let cached = lock.withLock { () -> Data? in
+        let hit = lock.withLock { () -> (Data, Date)? in
             guard var entry = entries[key] else { return nil }
             if entry.expiresAt <= now {
                 entries.removeValue(forKey: key)
@@ -886,24 +941,25 @@ private final class DnsResponseCache: @unchecked Sendable {
             }
             entry.lastAccess = now
             entries[key] = entry
-            return entry.response
+            return (entry.response, entry.storedAt)
         }
-        guard var reply = cached, reply.count >= 2 else { return nil }
+        guard let (cached, storedAt) = hit, cached.count >= 2 else { return nil }
+        let elapsed = UInt32(max(0, Int(now.timeIntervalSince(storedAt))))
+        var reply = DnsResponseCache.withDecrementedTTLs(in: cached, subtractSeconds: elapsed)
         reply[0] = query[0]
         reply[1] = query[1]
         return reply
     }
 
-    func store(query: Data, response: Data) {
+    func store(query: Data, response: Data, now: Date = Date()) {
         let rcode = response.count >= 12 ? Int(response[3] & 0x0f) : 0xff
         guard rcode == 0 || rcode == 3, let key = DnsResponseCache.questionKey(from: query) else { return }
 
-        let now = Date()
         let ttl: TimeInterval
         if rcode == 3 {
-            ttl = 30
+            ttl = 15
         } else if let parsedTtl = DnsResponseCache.minimumAnswerTTL(from: response) {
-            ttl = max(30, min(3600, TimeInterval(parsedTtl)))
+            ttl = max(5, min(3600, TimeInterval(parsedTtl)))
         } else {
             ttl = defaultTtl
         }
@@ -922,8 +978,52 @@ private final class DnsResponseCache: @unchecked Sendable {
                     }
                 }
             }
-            entries[key] = Entry(response: response, expiresAt: now.addingTimeInterval(ttl), lastAccess: now)
+            entries[key] = Entry(response: response, storedAt: now, expiresAt: now.addingTimeInterval(ttl), lastAccess: now)
         }
+    }
+
+    static func withDecrementedTTLs(in response: Data, subtractSeconds age: UInt32) -> Data {
+        guard age > 0, response.count >= 12 else { return response }
+        var out = response
+        let qdCount = Int(out[4]) << 8 | Int(out[5])
+        let anCount = Int(out[6]) << 8 | Int(out[7])
+        let nsCount = Int(out[8]) << 8 | Int(out[9])
+        let arCount = Int(out[10]) << 8 | Int(out[11])
+        let totalRRs = anCount + nsCount + arCount
+        guard totalRRs > 0 else { return out }
+
+        var offset = 12
+        for _ in 0..<qdCount {
+            guard let next = skipDnsName(in: out, startingAt: offset), next + 4 <= out.count else {
+                return out
+            }
+            offset = next + 4
+        }
+
+        for _ in 0..<min(totalRRs, 64) {
+            guard let nameEnd = skipDnsName(in: out, startingAt: offset), nameEnd + 10 <= out.count else {
+                break
+            }
+            let rrType = (UInt16(out[nameEnd]) << 8) | UInt16(out[nameEnd + 1])
+            let rdLength = Int(out[nameEnd + 8]) << 8 | Int(out[nameEnd + 9])
+            let nextRR = nameEnd + 10 + rdLength
+            guard nextRR <= out.count else { break }
+
+            // EDNS0 OPT (type 41) packs flags/extended-RCODE into the 32-bit TTL field.
+            if rrType != 41 {
+                let orig = (UInt32(out[nameEnd + 4]) << 24)
+                    | (UInt32(out[nameEnd + 5]) << 16)
+                    | (UInt32(out[nameEnd + 6]) << 8)
+                    | UInt32(out[nameEnd + 7])
+                let updated: UInt32 = orig > age ? max(1, orig - age) : 1
+                out[nameEnd + 4] = UInt8((updated >> 24) & 0xff)
+                out[nameEnd + 5] = UInt8((updated >> 16) & 0xff)
+                out[nameEnd + 6] = UInt8((updated >> 8) & 0xff)
+                out[nameEnd + 7] = UInt8(updated & 0xff)
+            }
+            offset = nextRR
+        }
+        return out
     }
 
     /// Extracts an ASCII-lowercased DNS question key (QNAME + QTYPE + QCLASS).
@@ -970,7 +1070,7 @@ private final class DnsResponseCache: @unchecked Sendable {
         return nil
     }
 
-    private static func minimumAnswerTTL(from response: Data) -> UInt32? {
+    static func minimumAnswerTTL(from response: Data) -> UInt32? {
         guard response.count >= 12 else { return nil }
         let qdCount = Int(response[4]) << 8 | Int(response[5])
         let anCount = Int(response[6]) << 8 | Int(response[7])
@@ -1080,6 +1180,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private let udpRelayPort: UInt16
     private let queue: DispatchQueue
     private let ipv6Capability: IPv6CapabilityTracker
+    private let isKillSwitchBlocking: () -> Bool
     private let onTrace: (String) -> Void
     private let onErrorLog: (String) -> Void
     private let onTcpConnectStart: () -> Void
@@ -1091,11 +1192,13 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private var countedAsActiveTcp = false
     private var clientReadEOF = false
     private var holdsIPv6Probe = false
+    private var activeFlowPool: (pool: OpenSshPortPool, port: UInt16)?
 
     private var dialStream: PosixStream?
     private var relay: PosixRelay?
     private var channel: Channel?
-    private let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: 262_144)
+    private let scratch: UnsafeMutablePointer<UInt8>
+    private let ownsScratch: Bool
 
     init(
         clientFd: Int32,
@@ -1104,6 +1207,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
         udpRelayPort: UInt16,
         queue: DispatchQueue,
         ipv6Capability: IPv6CapabilityTracker,
+        isKillSwitchBlocking: @escaping () -> Bool,
         onTrace: @escaping (String) -> Void,
         onErrorLog: @escaping (String) -> Void,
         onTcpConnectStart: @escaping () -> Void,
@@ -1116,15 +1220,25 @@ private final class Socks5TcpConnection: @unchecked Sendable {
         self.udpRelayPort = udpRelayPort
         self.queue = queue
         self.ipv6Capability = ipv6Capability
+        self.isKillSwitchBlocking = isKillSwitchBlocking
         self.onTrace = onTrace
         self.onErrorLog = onErrorLog
         self.onTcpConnectStart = onTcpConnectStart
         self.onTraffic = onTraffic
         self.onClose = onClose
+        if let pooled = ProxyWorkerPool.sharedScratch(for: queue) {
+            self.scratch = pooled
+            self.ownsScratch = false
+        } else {
+            self.scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: 262_144)
+            self.ownsScratch = true
+        }
     }
 
     deinit {
-        scratch.deallocate()
+        if ownsScratch {
+            scratch.deallocate()
+        }
     }
 
     func start() {
@@ -1250,6 +1364,11 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     }
 
     private func openTunnel(host: String, port: Int, isIPv6: Bool) {
+        if isKillSwitchBlocking() {
+            onTrace("[SOCKS5] Kill switch active; blocking \(host):\(port)")
+            replyAndClose(code: 5)
+            return
+        }
         onTrace("[SOCKS5] CONNECT \(host):\(port)")
         switch transport {
         case .openSsh(let pool, _):
@@ -1263,7 +1382,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     }
 
     private func dialOpenSshPool(host: String, port: Int, isIPv6: Bool, pool: OpenSshPortPool, attempt: Int) {
-        guard phase == .dialing, let upPort = pool.nextPort() else {
+        guard phase == .dialing, !isKillSwitchBlocking(), let upPort = pool.nextPort() else {
             replyAndClose(code: 5)
             return
         }
@@ -1289,6 +1408,8 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                     self.ipv6Capability.recordSuccess()
                 }
                 self.phase = .relaying
+                pool.beginFlow(on: upPort)
+                self.activeFlowPool = (pool, upPort)
                 var clientHead: [UInt8] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
                 if !leftover.isEmpty {
                     self.onTraffic(0, UInt64(leftover.count))
@@ -1490,6 +1611,10 @@ private final class Socks5TcpConnection: @unchecked Sendable {
             ipv6Capability.releaseProbeIfCancelled()
         }
         rxBuffer.removeAll(keepingCapacity: false)
+        if let activeFlow = activeFlowPool {
+            activeFlowPool = nil
+            activeFlow.pool.endFlow(on: activeFlow.port)
+        }
         dialStream?.close()
         dialStream = nil
         if let relay {

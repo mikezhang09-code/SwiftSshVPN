@@ -10,6 +10,7 @@ enum DetailTab: String, CaseIterable, Identifiable {
 }
 
 struct MainView: View {
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var store: ProfileStore
     @ObservedObject var vpn: VPNManager
 
@@ -181,6 +182,13 @@ struct MainView: View {
             .toggleStyle(.switch)
             .disabled(vpn.state.isConnected || vpn.state.isBusy)
 
+            Button {
+                openWindow(id: "ssh-terminal")
+                NSApp.activate(ignoringOtherApps: true)
+            } label: {
+                Label("SSH Terminal", systemImage: "terminal")
+            }
+
             if vpn.state.isConnected {
                 Button {
                     vpn.runTunnelSelfTest()
@@ -278,7 +286,7 @@ struct MainView: View {
     private var statusColor: Color {
         switch vpn.state {
         case .connected: return .green
-        case .connecting: return .orange
+        case .connecting, .reconnecting: return .orange
         case .error: return .red
         case .disconnected: return .secondary
         }
@@ -343,6 +351,10 @@ struct ProfileEditorSheet: View {
                 Section("VPN & Proxy") {
                     Toggle("Full System VPN (macOS utun + routes + DNS)", isOn: $profile.enableFullVPN)
                     TextField("Local SOCKS5 Port", value: $profile.socksPort, format: .number)
+                    Stepper("SSH Tunnel Workers: \(profile.sshPoolSize)", value: $profile.sshPoolSize, in: 1...4)
+                    Toggle("Auto-reconnect SSH on network drop", isOn: $profile.autoReconnect)
+                    Toggle("Kill switch while reconnecting", isOn: $profile.killSwitch)
+                        .disabled(!profile.autoReconnect)
                 }
             }
             .formStyle(.grouped)
@@ -363,7 +375,7 @@ struct ProfileEditorSheet: View {
             }
             .padding()
         }
-        .frame(width: 480, height: 480)
+        .frame(width: 480, height: 570)
         .onAppear {
             discoveredKeys = SshKeyDiscovery.discoverPrivateKeys()
         }

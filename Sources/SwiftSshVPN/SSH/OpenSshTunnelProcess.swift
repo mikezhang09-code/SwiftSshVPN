@@ -5,6 +5,7 @@ import Darwin
 /// pipelined `direct-tcpip` multiplexing after `CSSH` completes host-key & auth checks.
 final class OpenSshTunnelProcess: @unchecked Sendable {
     let socksPort: UInt16
+    private(set) var controlSocketPath: String?
 
     private var process: Process?
     private var askpassDir: URL?
@@ -31,7 +32,9 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
         secret: String?,
         knownHostsFiles: [String],
         strictHostKeyChecking: Bool = false,
-        forceIPv4: Bool = false
+        forceIPv4: Bool = false,
+        enableControlMaster: Bool = false,
+        allowPubkeyAgent: Bool = false
     ) async throws {
         var env = ProcessInfo.processInfo.environment
         var args: [String] = [
@@ -39,16 +42,27 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
             "-D", "127.0.0.1:\(socksPort)",
             "-p", "\(port)",
             "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=3",
+            "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=2",
             "-o", "TCPKeepAlive=yes",
             "-o", "Compression=no",
             "-o", "IPQoS=throughput",
-            "-c", "aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com",
-            "-o", "ControlMaster=no",
+            "-o", "Ciphers=^aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com",
             "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=\(strictHostKeyChecking ? "yes" : "accept-new")"
         ]
+        if enableControlMaster {
+            let sockPath = "/tmp/sshvpn-cm-\(ProcessInfo.processInfo.processIdentifier)-\(socksPort)"
+            try? FileManager.default.removeItem(atPath: sockPath)
+            self.controlSocketPath = sockPath
+            args += [
+                "-o", "ControlMaster=yes",
+                "-o", "ControlPath=\(sockPath)",
+                "-o", "ControlPersist=no"
+            ]
+        } else {
+            args += ["-o", "ControlMaster=no"]
+        }
         if forceIPv4 {
             args.insert("-4", at: 0)
         }
@@ -69,6 +83,13 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
                 "-o", "PasswordAuthentication=no",
                 "-o", "KbdInteractiveAuthentication=no"
             ]
+        } else if allowPubkeyAgent {
+            args += [
+                "-o", "PubkeyAuthentication=yes",
+                "-o", "PasswordAuthentication=no",
+                "-o", "KbdInteractiveAuthentication=no",
+                "-o", "BatchMode=yes"
+            ]
         } else {
             args += [
                 "-o", "PubkeyAuthentication=no",
@@ -77,20 +98,7 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
         }
 
         if let secret, !secret.isEmpty {
-            let dir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("swiftsshvpn-ap-\(UUID().uuidString.prefix(8))", isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-            let scriptURL = dir.appendingPathComponent("askpass.sh")
-            let script = "#!/bin/sh\nprintf '%s\\n' \"$SWIFTSSHVPN_ASKPASS_SECRET\"\n"
-            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
-            self.askpassDir = dir
-
-            env["DISPLAY"] = "1"
-            env["SSH_ASKPASS"] = scriptURL.path
-            env["SSH_ASKPASS_REQUIRE"] = "force"
-            env["SWIFTSSHVPN_ASKPASS_SECRET"] = secret
+            self.askpassDir = try Self.createAskpassEnv(secret: secret, env: &env)
         } else if keyPath != nil {
             args += ["-o", "BatchMode=yes"]
         }
@@ -146,7 +154,13 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
                     userInfo: [NSLocalizedDescriptionKey: "OpenSSH exited with status \(proc.terminationStatus)"]
                 )
             }
-            if OpenSshTunnelProcess.isLoopbackPortReady(socksPort) {
+            let ready = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    cont.resume(returning: OpenSshTunnelProcess.isLoopbackPortReady(self.socksPort))
+                }
+            }
+            if ready {
+                cleanupAskpass()
                 onLog?("[ssh] OpenSSH -D ready on 127.0.0.1:\(socksPort)")
                 return
             }
@@ -174,7 +188,38 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
         if let proc, proc.isRunning {
             proc.terminate()
         }
+        cleanupControlSocket()
         cleanupAskpass()
+    }
+
+    private func cleanupControlSocket() {
+        if let sockPath = controlSocketPath {
+            controlSocketPath = nil
+            try? FileManager.default.removeItem(atPath: sockPath)
+        }
+    }
+
+    static func createAskpassEnv(secret: String, env: inout [String: String]) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftsshvpn-ap-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
+        let secretURL = dir.appendingPathComponent("secret")
+        try Data((secret + "\n").utf8).write(to: secretURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: secretURL.path)
+
+        let scriptURL = dir.appendingPathComponent("askpass.sh")
+        let script = "#!/bin/sh\nexec /bin/cat \"$SWIFTSSHVPN_ASKPASS_FILE\"\n"
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+
+        env["DISPLAY"] = "1"
+        env["SSH_ASKPASS"] = scriptURL.path
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        env["SWIFTSSHVPN_ASKPASS_FILE"] = secretURL.path
+        env.removeValue(forKey: "SWIFTSSHVPN_ASKPASS_SECRET")
+        return dir
     }
 
     private func cleanupAskpass() {

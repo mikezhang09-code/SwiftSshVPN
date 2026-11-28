@@ -6,6 +6,7 @@ SOCKS_PORT="$2"
 VPS_IP="$3"
 CONTROL_DIR="$4"
 APP_PID="$5"
+IPV6_TCP_ENABLED="${6:-1}"
 
 STATUS_FILE="$CONTROL_DIR/status"
 LOG_FILE="$CONTROL_DIR/helper.log"
@@ -15,88 +16,176 @@ STOP_FILE="$CONTROL_DIR/stop"
 exec >"$LOG_FILE" 2>&1
 
 echo "starting" > "$STATUS_FILE"
-echo "[helper] starting utun for VPS=$VPS_IP socks=127.0.0.1:$SOCKS_PORT app_pid=$APP_PID"
-
-DEFAULT_INFO="$(/sbin/route -n get default 2>/dev/null || true)"
-GATEWAY="$(echo "$DEFAULT_INFO" | awk '/gateway:/{print $2; exit}')"
-IFACE="$(echo "$DEFAULT_INFO" | awk '/interface:/{print $2; exit}')"
-
-# When another tunnel (e.g. Tailscale utun*) holds a default route, resolve the underlying
-# physical interface & gateway so VPS bypass and DNS settings still target the real NIC.
-if [ -z "${IFACE:-}" ] || echo "$IFACE" | grep -qE '^(utun|lo|gif|stf|awdl|llw|ppp|ipsec)' || [ -z "${GATEWAY:-}" ]; then
-    PHYS_PAIR="$(/usr/sbin/netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^(utun|lo|gif|stf|awdl|llw|ppp|ipsec)/ && $2 ~ /^[0-9]+\./ {print $2 " " $4; exit}')"
-    if [ -n "$PHYS_PAIR" ]; then
-        GATEWAY="$(echo "$PHYS_PAIR" | awk '{print $1}')"
-        IFACE="$(echo "$PHYS_PAIR" | awk '{print $2}')"
-        echo "[helper] resolved underlying physical route: iface=$IFACE gateway=$GATEWAY"
-    fi
-fi
-
-if [ -z "$IFACE" ]; then
-    echo "error:No active default network interface found" > "$STATUS_FILE"
-    exit 1
-fi
-
-DEFAULT6_INFO="$(/sbin/route -n get -inet6 default 2>/dev/null || true)"
-GATEWAY6="$(echo "$DEFAULT6_INFO" | awk '/gateway:/{print $2; exit}')"
-
-# Map BSD interface (e.g. en0) to macOS Network Service name (e.g. Wi-Fi)
-SERVICE=""
-while IFS= read -r line; do
-    if echo "$line" | grep -qE '^\([0-9]+\) '; then
-        CANDIDATE="$(echo "$line" | sed -E 's/^\([0-9]+\) //')"
-    elif echo "$line" | grep -q "Device: $IFACE)"; then
-        SERVICE="$CANDIDATE"
-        break
-    fi
-done < <(/usr/sbin/networksetup -listnetworkserviceorder 2>/dev/null)
-
-ORIG_DNS=""
-HAS_ORIG_DNS=0
-if [ -n "$SERVICE" ]; then
-    RAW_DNS="$(/usr/sbin/networksetup -getdnsservers "$SERVICE" 2>/dev/null || true)"
-    if echo "$RAW_DNS" | grep -qi "There aren't any DNS Servers"; then
-        ORIG_DNS="Empty"
-    else
-        ORIG_DNS="$(echo "$RAW_DNS" | tr '\n' ' ' | xargs)"
-        [ -z "$ORIG_DNS" ] && ORIG_DNS="Empty"
-    fi
-    HAS_ORIG_DNS=1
-fi
-
-echo "[helper] iface=$IFACE gateway=${GATEWAY:-none} service=${SERVICE:-none} orig_dns=${ORIG_DNS:-none}"
-
-cat > "$CONFIG_FILE" << EOF
-tunnel:
-  name: utun
-  mtu: 8500
-  multi-queue: false
-  ipv4: 198.18.0.1
-  ipv6: 'fc00::1'
-
-socks5:
-  port: $SOCKS_PORT
-  address: 127.0.0.1
-  udp: 'udp'
-  pipeline: true
-
-misc:
-  task-stack-size: 606208
-  tcp-buffer-size: 524288
-  connect-timeout: 15000
-  read-write-timeout: 120000
-  log-file: $CONTROL_DIR/hev.log
-  log-level: warn
-EOF
+echo "[helper] starting utun for VPS=$VPS_IP socks=127.0.0.1:$SOCKS_PORT app_pid=$APP_PID ipv6_tcp=$IPV6_TCP_ENABLED"
 
 UTUN_IF=""
 HEV_PID=""
+IFACE=""
+GATEWAY=""
+GATEWAY6=""
+SERVICE=""
+ORIG_DNS=""
+HAS_ORIG_DNS=0
 BYPASS_ADDED=0
 BYPASS6_ADDED=0
 ROUTES_ADDED=0
+IFSCOPE_ROUTES_ADDED=0
 DNS_CHANGED=0
 ROUTES6_ADDED=0
+IFSCOPE6_ROUTES_ADDED=0
 CLEANED=0
+
+CUR_IFACE=""
+CUR_GATEWAY=""
+CUR_GATEWAY6=""
+CUR_SERVICE=""
+
+resolve_physical_network() {
+    local default_info gw ifc phys_pair d6_info gw6 ifc6 svc candidate line
+
+    default_info="$(/sbin/route -n get default 2>/dev/null || true)"
+    gw="$(echo "$default_info" | awk '/gateway:/{print $2; exit}')"
+    ifc="$(echo "$default_info" | awk '/interface:/{print $2; exit}')"
+
+    # When another tunnel (e.g. Tailscale utun* or our own split utun) holds default,
+    # resolve the underlying physical interface & gateway so VPS bypass and DNS target the real NIC.
+    if [ -z "${ifc:-}" ] || echo "$ifc" | grep -qE '^(utun|lo|gif|stf|awdl|llw|ppp|ipsec)' || [ -z "${gw:-}" ]; then
+        phys_pair="$(/usr/sbin/netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^(utun|lo|gif|stf|awdl|llw|ppp|ipsec)/ && $2 ~ /^[0-9]+\./ {print $2 " " $4; exit}')"
+        if [ -n "$phys_pair" ]; then
+            gw="$(echo "$phys_pair" | awk '{print $1}')"
+            ifc="$(echo "$phys_pair" | awk '{print $2}')"
+        fi
+    fi
+
+    CUR_IFACE="${ifc:-}"
+    CUR_GATEWAY="${gw:-}"
+    CUR_GATEWAY6=""
+    CUR_SERVICE=""
+
+    if [ -n "$CUR_IFACE" ]; then
+        d6_info="$(/sbin/route -n get -inet6 -ifscope "$CUR_IFACE" default 2>/dev/null || /sbin/route -n get -inet6 default 2>/dev/null || true)"
+        gw6="$(echo "$d6_info" | awk '/gateway:/{print $2; exit}')"
+        ifc6="$(echo "$d6_info" | awk '/interface:/{print $2; exit}')"
+        if [ -n "${ifc6:-}" ] && [ "$ifc6" != "$CUR_IFACE" ]; then
+            gw6="$(/usr/sbin/netstat -rn -f inet6 2>/dev/null | awk -v ifc="$CUR_IFACE" '$1 == "default" && $4 == ifc {print $2; exit}')"
+        fi
+        CUR_GATEWAY6="${gw6:-}"
+
+        svc=""
+        candidate=""
+        while IFS= read -r line; do
+            if echo "$line" | grep -qE '^\([0-9]+\) '; then
+                candidate="$(echo "$line" | sed -E 's/^\([0-9]+\) //')"
+            elif echo "$line" | grep -q "Device: $CUR_IFACE)"; then
+                svc="$candidate"
+                break
+            fi
+        done < <(/usr/sbin/networksetup -listnetworkserviceorder 2>/dev/null)
+        CUR_SERVICE="$svc"
+    fi
+}
+
+apply_physical_bindings() {
+    local raw_dns
+
+    ORIG_DNS=""
+    HAS_ORIG_DNS=0
+    if [ -n "$SERVICE" ]; then
+        raw_dns="$(/usr/sbin/networksetup -getdnsservers "$SERVICE" 2>/dev/null || true)"
+        if echo "$raw_dns" | grep -qi "There aren't any DNS Servers"; then
+            ORIG_DNS="Empty"
+        else
+            ORIG_DNS="$(echo "$raw_dns" | tr '\n' ' ' | xargs)"
+            [ -z "$ORIG_DNS" ] && ORIG_DNS="Empty"
+        fi
+        HAS_ORIG_DNS=1
+    fi
+
+    echo "[helper] iface=$IFACE gateway=${GATEWAY:-none} service=${SERVICE:-none} orig_dns=${ORIG_DNS:-none}"
+
+    # Add VPS bypass host route before redirecting default routes so SSH traffic never loops into utun
+    if echo "$VPS_IP" | grep -q ":"; then
+        if [ -n "$GATEWAY6" ]; then
+            /sbin/route -n add -inet6 -host "$VPS_IP" "$GATEWAY6" && BYPASS6_ADDED=1
+        else
+            /sbin/route -n add -inet6 -host "$VPS_IP" -interface "$IFACE" && BYPASS6_ADDED=1
+        fi
+    else
+        if [ -n "$GATEWAY" ]; then
+            /sbin/route -n add -host "$VPS_IP" "$GATEWAY" && BYPASS_ADDED=1
+        else
+            /sbin/route -n add -host "$VPS_IP" -interface "$IFACE" && BYPASS_ADDED=1
+        fi
+    fi
+
+    # Keep physical-interface scoped split routes intact so apps binding via IP_BOUND_IF
+    # (such as Tailscale NEPacketTunnelProvider) do not hit ENETUNREACH when 0/1 + 128/1 are active.
+    if [ -n "$GATEWAY" ]; then
+        /sbin/route -n add -ifscope "$IFACE" -net 0.0.0.0/1 "$GATEWAY" >/dev/null 2>&1 && \
+        /sbin/route -n add -ifscope "$IFACE" -net 128.0.0.0/1 "$GATEWAY" >/dev/null 2>&1 && \
+        IFSCOPE_ROUTES_ADDED=1
+    else
+        /sbin/route -n add -ifscope "$IFACE" -net 0.0.0.0/1 -interface "$IFACE" >/dev/null 2>&1 && \
+        /sbin/route -n add -ifscope "$IFACE" -net 128.0.0.0/1 -interface "$IFACE" >/dev/null 2>&1 && \
+        IFSCOPE_ROUTES_ADDED=1
+    fi
+
+    if [ -n "$GATEWAY6" ]; then
+        /sbin/route -n add -inet6 -ifscope "$IFACE" -net ::/1 "$GATEWAY6" >/dev/null 2>&1 && \
+        /sbin/route -n add -inet6 -ifscope "$IFACE" -net 8000::/1 "$GATEWAY6" >/dev/null 2>&1 && \
+        IFSCOPE6_ROUTES_ADDED=1
+    fi
+
+    if [ -n "$SERVICE" ]; then
+        /usr/sbin/networksetup -setdnsservers "$SERVICE" 1.1.1.1 8.8.8.8 >/dev/null 2>&1 && DNS_CHANGED=1
+        /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+        /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+    fi
+}
+
+remove_physical_bindings() {
+    if [ "$IFSCOPE_ROUTES_ADDED" -eq 1 ] && [ -n "$IFACE" ]; then
+        /sbin/route -n delete -ifscope "$IFACE" -net 0.0.0.0/1 >/dev/null 2>&1 || true
+        /sbin/route -n delete -ifscope "$IFACE" -net 128.0.0.0/1 >/dev/null 2>&1 || true
+        IFSCOPE_ROUTES_ADDED=0
+    fi
+
+    if [ "$IFSCOPE6_ROUTES_ADDED" -eq 1 ] && [ -n "$IFACE" ]; then
+        /sbin/route -n delete -inet6 -ifscope "$IFACE" -net ::/1 >/dev/null 2>&1 || true
+        /sbin/route -n delete -inet6 -ifscope "$IFACE" -net 8000::/1 >/dev/null 2>&1 || true
+        IFSCOPE6_ROUTES_ADDED=0
+    fi
+
+    if [ "$BYPASS_ADDED" -eq 1 ]; then
+        if [ -n "$GATEWAY" ]; then
+            /sbin/route -n delete -host "$VPS_IP" "$GATEWAY" >/dev/null 2>&1 || true
+        elif [ -n "$IFACE" ]; then
+            /sbin/route -n delete -host "$VPS_IP" -interface "$IFACE" >/dev/null 2>&1 || true
+        fi
+        BYPASS_ADDED=0
+    fi
+
+    if [ "$BYPASS6_ADDED" -eq 1 ]; then
+        if [ -n "$GATEWAY6" ]; then
+            /sbin/route -n delete -inet6 -host "$VPS_IP" "$GATEWAY6" >/dev/null 2>&1 || true
+        elif [ -n "$IFACE" ]; then
+            /sbin/route -n delete -inet6 -host "$VPS_IP" -interface "$IFACE" >/dev/null 2>&1 || true
+        fi
+        BYPASS6_ADDED=0
+    fi
+
+    if [ "$DNS_CHANGED" -eq 1 ] && [ "$HAS_ORIG_DNS" -eq 1 ] && [ -n "$SERVICE" ]; then
+        if [ "$ORIG_DNS" = "Empty" ]; then
+            /usr/sbin/networksetup -setdnsservers "$SERVICE" Empty >/dev/null 2>&1 || true
+        else
+            # shellcheck disable=SC2086
+            /usr/sbin/networksetup -setdnsservers "$SERVICE" $ORIG_DNS >/dev/null 2>&1 || true
+        fi
+        DNS_CHANGED=0
+        /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+        /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+    fi
+}
 
 cleanup() {
     if [ "$CLEANED" -eq 1 ]; then
@@ -115,32 +204,7 @@ cleanup() {
         /sbin/route -n delete -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
     fi
 
-    if [ "$BYPASS_ADDED" -eq 1 ]; then
-        if [ -n "$GATEWAY" ]; then
-            /sbin/route -n delete -host "$VPS_IP" "$GATEWAY" >/dev/null 2>&1 || true
-        else
-            /sbin/route -n delete -host "$VPS_IP" -interface "$IFACE" >/dev/null 2>&1 || true
-        fi
-    fi
-
-    if [ "$BYPASS6_ADDED" -eq 1 ]; then
-        if [ -n "$GATEWAY6" ]; then
-            /sbin/route -n delete -inet6 -host "$VPS_IP" "$GATEWAY6" >/dev/null 2>&1 || true
-        else
-            /sbin/route -n delete -inet6 -host "$VPS_IP" -interface "$IFACE" >/dev/null 2>&1 || true
-        fi
-    fi
-
-    if [ "$DNS_CHANGED" -eq 1 ] && [ "$HAS_ORIG_DNS" -eq 1 ] && [ -n "$SERVICE" ]; then
-        if [ "$ORIG_DNS" = "Empty" ]; then
-            /usr/sbin/networksetup -setdnsservers "$SERVICE" Empty >/dev/null 2>&1 || true
-        else
-            # shellcheck disable=SC2086
-            /usr/sbin/networksetup -setdnsservers "$SERVICE" $ORIG_DNS >/dev/null 2>&1 || true
-        fi
-        /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
-        /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
-    fi
+    remove_physical_bindings
 
     if [ -n "$HEV_PID" ] && kill -0 "$HEV_PID" 2>/dev/null; then
         kill -TERM "$HEV_PID" 2>/dev/null || true
@@ -153,6 +217,47 @@ cleanup() {
 }
 
 trap cleanup EXIT INT TERM
+
+resolve_physical_network
+IFACE="$CUR_IFACE"
+GATEWAY="$CUR_GATEWAY"
+GATEWAY6="$CUR_GATEWAY6"
+SERVICE="$CUR_SERVICE"
+
+if [ -z "$IFACE" ]; then
+    echo "error:No active default network interface found" > "$STATUS_FILE"
+    exit 1
+fi
+
+if [ "$IPV6_TCP_ENABLED" = "1" ] || [ "$IPV6_TCP_ENABLED" = "true" ]; then
+    IPV6_TCP_YAML="true"
+else
+    IPV6_TCP_YAML="false"
+fi
+
+cat > "$CONFIG_FILE" << EOF
+tunnel:
+  name: utun
+  mtu: 8500
+  multi-queue: false
+  ipv4: 198.18.0.1
+  ipv6: 'fc00::1'
+  ipv6-tcp: $IPV6_TCP_YAML
+
+socks5:
+  port: $SOCKS_PORT
+  address: 127.0.0.1
+  udp: 'udp'
+  pipeline: true
+
+misc:
+  task-stack-size: 606208
+  tcp-buffer-size: 524288
+  connect-timeout: 15000
+  read-write-timeout: 120000
+  log-file: $CONTROL_DIR/hev.log
+  log-level: warn
+EOF
 
 "$HEV_BIN" "$CONFIG_FILE" &
 HEV_PID=$!
@@ -177,40 +282,25 @@ fi
 
 echo "[helper] utun interface up: $UTUN_IF"
 
-# Add VPS bypass route before redirecting default routes so SSH traffic never loops into utun
-if echo "$VPS_IP" | grep -q ":"; then
-    if [ -n "$GATEWAY6" ]; then
-        /sbin/route -n add -inet6 -host "$VPS_IP" "$GATEWAY6" && BYPASS6_ADDED=1
-    else
-        /sbin/route -n add -inet6 -host "$VPS_IP" -interface "$IFACE" && BYPASS6_ADDED=1
-    fi
-else
-    if [ -n "$GATEWAY" ]; then
-        /sbin/route -n add -host "$VPS_IP" "$GATEWAY" && BYPASS_ADDED=1
-    else
-        /sbin/route -n add -host "$VPS_IP" -interface "$IFACE" && BYPASS_ADDED=1
-    fi
-fi
+apply_physical_bindings
 
 # Split default routes (0/1 + 128/1) keep the underlying default route intact as a safety net
-/sbin/route -n add -net 0.0.0.0/1 -interface "$UTUN_IF"
-/sbin/route -n add -net 128.0.0.0/1 -interface "$UTUN_IF"
-ROUTES_ADDED=1
+if /sbin/route -n add -net 0.0.0.0/1 -interface "$UTUN_IF" && \
+   /sbin/route -n add -net 128.0.0.0/1 -interface "$UTUN_IF"; then
+    ROUTES_ADDED=1
+else
+    echo "error:Failed to add utun split routes for $UTUN_IF" > "$STATUS_FILE"
+    exit 1
+fi
 
 /sbin/route -n add -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
 /sbin/route -n add -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
 
-if [ -n "$SERVICE" ]; then
-    /usr/sbin/networksetup -setdnsservers "$SERVICE" 1.1.1.1 8.8.8.8 >/dev/null 2>&1 && DNS_CHANGED=1
-    /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
-    /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
-fi
-
-echo "utun:$UTUN_IF" > "$STATUS_FILE"
 echo "running:$UTUN_IF" > "$STATUS_FILE"
 echo "[helper] VPN active on $UTUN_IF"
 
-# Watchdog: exit cleanly if user requests stop, GUI app dies, or hev exits
+# Watchdog: exit cleanly on stop/app exit/hev exit, and refresh bypass/DNS on network switches
+NET_CHECK_TICKS=0
 while true; do
     if [ -f "$STOP_FILE" ]; then
         echo "[helper] stop requested"
@@ -224,5 +314,22 @@ while true; do
         echo "[helper] hev-socks5-tunnel exited"
         break
     fi
+
+    NET_CHECK_TICKS=$((NET_CHECK_TICKS + 1))
+    if [ "$NET_CHECK_TICKS" -ge 8 ]; then
+        NET_CHECK_TICKS=0
+        resolve_physical_network
+        if [ -n "$CUR_IFACE" ] && [ -n "$CUR_GATEWAY" ] && \
+           { [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ]; }; then
+            echo "[helper] network changed ($IFACE/$GATEWAY -> $CUR_IFACE/$CUR_GATEWAY); refreshing bypass & DNS"
+            remove_physical_bindings
+            IFACE="$CUR_IFACE"
+            GATEWAY="$CUR_GATEWAY"
+            GATEWAY6="$CUR_GATEWAY6"
+            SERVICE="$CUR_SERVICE"
+            apply_physical_bindings
+        fi
+    fi
+
     sleep 0.25
 done

@@ -34,6 +34,11 @@ struct SwiftSshVPNApp: App {
         }
         .defaultSize(width: 780, height: 540)
 
+        Window("SSH Terminal", id: "ssh-terminal") {
+            SshTerminalWindowView(store: store, vpn: vpn)
+        }
+        .defaultSize(width: 820, height: 520)
+
         MenuBarExtra {
             MenuBarView(store: store, vpn: vpn)
         } label: {

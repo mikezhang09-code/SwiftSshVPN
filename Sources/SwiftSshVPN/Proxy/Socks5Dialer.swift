@@ -8,10 +8,14 @@ import Darwin
 final class OpenSshPortPool: @unchecked Sendable {
     private let lock = NSLock()
     private var ports: [UInt16]
+    private var activeFlows: [UInt16: Int] = [:]
     private var nextIndex = 0
 
     init(ports: [UInt16]) {
         self.ports = ports
+        for p in ports {
+            activeFlows[p] = 0
+        }
     }
 
     var count: Int {
@@ -25,20 +29,77 @@ final class OpenSshPortPool: @unchecked Sendable {
     func nextPort() -> UInt16? {
         lock.withLock {
             guard !ports.isEmpty else { return nil }
-            let port = ports[nextIndex % ports.count]
-            nextIndex = (nextIndex &+ 1) % ports.count
-            return port
+            let count = ports.count
+            let start = nextIndex % count
+            var bestPort = ports[start]
+            var bestLoad = activeFlows[bestPort, default: 0]
+            for offset in 1..<count {
+                let candidate = ports[(start + offset) % count]
+                let load = activeFlows[candidate, default: 0]
+                if load < bestLoad {
+                    bestLoad = load
+                    bestPort = candidate
+                }
+            }
+            nextIndex = (start &+ 1) % count
+            return bestPort
+        }
+    }
+
+    /// Prefers a secondary worker for DNS queries when multiple SSH tunnels exist so bulk transfers
+    /// on the primary worker do not introduce head-of-line delay for DNS lookups.
+    func dnsPort() -> UInt16? {
+        lock.withLock {
+            guard !ports.isEmpty else { return nil }
+            if ports.count == 1 {
+                return ports[0]
+            }
+            return ports.dropFirst().min { activeFlows[$0, default: 0] < activeFlows[$1, default: 0] }
+        }
+    }
+
+    func add(port: UInt16) {
+        lock.withLock {
+            guard !ports.contains(port) else { return }
+            ports.append(port)
+            activeFlows[port] = 0
         }
     }
 
     func remove(port: UInt16) {
         lock.withLock {
             ports.removeAll { $0 == port }
+            activeFlows.removeValue(forKey: port)
             if ports.isEmpty {
                 nextIndex = 0
             } else {
                 nextIndex %= ports.count
             }
+        }
+    }
+
+    func replaceAll(ports newPorts: [UInt16]) {
+        lock.withLock {
+            self.ports = newPorts
+            var updated: [UInt16: Int] = [:]
+            for p in newPorts {
+                updated[p] = activeFlows[p, default: 0]
+            }
+            self.activeFlows = updated
+            self.nextIndex = 0
+        }
+    }
+
+    func beginFlow(on port: UInt16) {
+        lock.withLock {
+            activeFlows[port, default: 0] += 1
+        }
+    }
+
+    func endFlow(on port: UInt16) {
+        lock.withLock {
+            let cur = activeFlows[port, default: 0]
+            activeFlows[port] = max(0, cur - 1)
         }
     }
 }
@@ -62,10 +123,27 @@ enum TunnelTransport: @unchecked Sendable {
 /// Pool of serial I/O queues sharded across CPU cores so independent proxy flows
 /// never contend on a single serial DispatchQueue.
 enum ProxyWorkerPool {
+    private final class ScratchBox {
+        let ptr: UnsafeMutablePointer<UInt8>
+
+        init(capacity: Int) {
+            ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+        }
+
+        deinit {
+            ptr.deallocate()
+        }
+    }
+
+    private static let scratchKey = DispatchSpecificKey<ScratchBox>()
+    static let scratchCapacity = 262_144
+
     private static let queues: [DispatchQueue] = {
         let count = max(4, min(12, ProcessInfo.processInfo.activeProcessorCount))
         return (0..<count).map { idx in
-            DispatchQueue(label: "com.swiftsshvpn.proxy.io.\(idx)", qos: .userInitiated)
+            let q = DispatchQueue(label: "com.swiftsshvpn.proxy.io.\(idx)", qos: .userInitiated)
+            q.setSpecific(key: scratchKey, value: ScratchBox(capacity: scratchCapacity))
+            return q
         }
     }()
     private static let lock = NSLock()
@@ -78,6 +156,10 @@ enum ProxyWorkerPool {
             return current
         }
         return queues[idx]
+    }
+
+    static func sharedScratch(for queue: DispatchQueue) -> UnsafeMutablePointer<UInt8>? {
+        queue.getSpecific(key: scratchKey)?.ptr
     }
 }
 
@@ -349,6 +431,7 @@ final class PosixRelay: @unchecked Sendable {
     private let onBytes: (Int, Int) -> Void
     private let onClose: () -> Void
     private let scratch: UnsafeMutablePointer<UInt8>
+    private let ownsScratch: Bool
 
     private var clientEOF = false
     private var upstreamEOF = false
@@ -364,11 +447,19 @@ final class PosixRelay: @unchecked Sendable {
         self.upstream = upstream
         self.onBytes = onBytes
         self.onClose = onClose
-        self.scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: PosixRelay.readBufferSize)
+        if let pooled = ProxyWorkerPool.sharedScratch(for: client.queue) {
+            self.scratch = pooled
+            self.ownsScratch = false
+        } else {
+            self.scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: PosixRelay.readBufferSize)
+            self.ownsScratch = true
+        }
     }
 
     deinit {
-        scratch.deallocate()
+        if ownsScratch {
+            scratch.deallocate()
+        }
     }
 
     func start() {

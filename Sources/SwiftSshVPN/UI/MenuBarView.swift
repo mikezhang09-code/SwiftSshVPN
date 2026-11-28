@@ -64,6 +64,12 @@ struct MenuBarView: View {
 
                 Spacer()
 
+                Button("SSH Terminal") {
+                    openWindow(id: "ssh-terminal")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                .disabled(store.selectedProfile == nil)
+
                 Button("Open Window") {
                     openWindow(id: "main")
                     NSApp.activate(ignoringOtherApps: true)
@@ -79,6 +85,6 @@ struct MenuBarView: View {
             .foregroundColor(.secondary)
         }
         .padding(12)
-        .frame(width: 280)
+        .frame(width: 315)
     }
 }

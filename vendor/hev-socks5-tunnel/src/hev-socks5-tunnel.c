@@ -392,7 +392,7 @@ gateway_init (void)
     netif_set_default (&netif);
     netif_set_flags (&netif, NETIF_FLAG_PRETEND_TCP);
 
-    tcp = tcp_new_ip_type (IPADDR_TYPE_ANY);
+    tcp = tcp_new_ip_type (hev_config_get_tunnel_ipv6_tcp () ? IPADDR_TYPE_ANY : IPADDR_TYPE_V4);
     tcp_bind_netif (tcp, &netif);
     tcp_bind (tcp, NULL, 0);
     tcp = tcp_listen (tcp);
