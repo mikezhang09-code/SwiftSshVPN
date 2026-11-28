@@ -56,7 +56,14 @@ struct MenuBarView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
                 } else if let selected = store.selectedProfile {
-                    Button("Connect \(selected.name)") {
+                    let prefix: String = {
+                        switch selected.proxyMode {
+                        case .fullVPN: return "Connect VPN"
+                        case .systemProxy: return "Connect SysProxy"
+                        case .localOnly: return "Connect Proxy"
+                        }
+                    }()
+                    Button("\(prefix) · \(selected.name)") {
                         vpn.connect(profile: selected)
                     }
                     .buttonStyle(.borderedProminent)

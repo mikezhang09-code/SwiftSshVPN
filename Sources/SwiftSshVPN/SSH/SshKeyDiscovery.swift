@@ -9,6 +9,45 @@ enum SshKeyDiscovery {
         sshDirectory.appendingPathComponent("known_hosts").path
     }
 
+    static var onePasswordAgentSocketPath: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock")
+            .path
+    }
+
+    /// Returns a usable SSH agent socket from `SSH_AUTH_SOCK` or 1Password SSH Agent if present.
+    static func detectedAgentSocket() -> String? {
+        if let envSock = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"],
+           !envSock.isEmpty,
+           FileManager.default.fileExists(atPath: envSock) {
+            return envSock
+        }
+        let op = onePasswordAgentSocketPath
+        if FileManager.default.fileExists(atPath: op) {
+            return op
+        }
+        return nil
+    }
+
+    /// Returns true for FIDO2 security-key backed OpenSSH keys (`sk-ssh-ed25519`, `sk-ecdsa`, etc.).
+    static func isSecurityKeyFile(path: String) -> Bool {
+        let name = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+        if name.contains("_sk") {
+            return true
+        }
+        if let pubPath = publicKeyPath(forPrivateKeyPath: path),
+           let pub = try? String(contentsOfFile: pubPath, encoding: .utf8),
+           pub.contains("sk-ssh-") || pub.contains("sk-ecdsa-") {
+            return true
+        }
+        if let data = FileManager.default.contents(atPath: path),
+           let text = String(data: data.prefix(256), encoding: .utf8),
+           text.contains("sk-ssh-") || text.contains("sk-ecdsa-") {
+            return true
+        }
+        return false
+    }
+
     /// Discovers standard and custom private key files inside ~/.ssh.
     static func discoverPrivateKeys() -> [String] {
         let fm = FileManager.default

@@ -156,7 +156,102 @@ final class SwiftSshVPNTests: XCTestCase {
         """
         let profile = try JSONDecoder().decode(VPNProfile.self, from: Data(legacyJSON.utf8))
         XCTAssertEqual(profile.sshPoolSize, 2)
+        XCTAssertEqual(profile.proxyMode, .fullVPN)
+        XCTAssertEqual(profile.httpProxyPort, 1089)
         XCTAssertTrue(profile.autoReconnect)
+        XCTAssertTrue(profile.bypassLAN)
+        XCTAssertFalse(profile.bypassChinaIPs)
         XCTAssertFalse(profile.killSwitch)
+
+        let legacyLocalOnlyJSON = """
+        {
+          "name": "Local",
+          "hostname": "1.2.3.4",
+          "username": "ubuntu",
+          "enableFullVPN": false
+        }
+        """
+        let localProfile = try JSONDecoder().decode(VPNProfile.self, from: Data(legacyLocalOnlyJSON.utf8))
+        XCTAssertEqual(localProfile.proxyMode, .localOnly)
+    }
+
+    func testSplitTunnelCIDRValidationAndChinaList() {
+        XCTAssertEqual(SplitTunnelCIDR.normalize("192.168.1.42/24"), "192.168.1.0/24")
+        XCTAssertEqual(SplitTunnelCIDR.normalize("1.2.3.4"), "1.2.3.4/32")
+        XCTAssertEqual(SplitTunnelCIDR.normalize("2001:db8::/32"), "2001:db8::/32")
+        XCTAssertNil(SplitTunnelCIDR.normalize("1.2.3.4/33"))
+        XCTAssertNil(SplitTunnelCIDR.normalize("1.2.3.4; rm -rf /"))
+
+        let parsed = SplitTunnelCIDR.parseList("10.0.0.1, 10.0.0.2/32; invalid $(whoami)\n172.16.0.5/12")
+        XCTAssertEqual(parsed, ["10.0.0.1/32", "10.0.0.2/32", "172.16.0.0/12"])
+
+        let china = SplitTunnelCIDR.loadBundledChinaIPv4CIDRs()
+        XCTAssertGreaterThan(china.count, 4000)
+        XCTAssertFalse(china.contains("1.1.1.1/32"))
+        XCTAssertFalse(china.contains("8.8.8.8/32"))
+    }
+
+    func testSshConfigParser() {
+        let cfg = """
+        # Global defaults
+        Host *
+            User ops
+            IdentityAgent "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
+
+        Host prod-edge *.ignored
+            HostName 203.0.113.10
+            Port 2222
+            ProxyJump bastion@198.51.100.1:22
+            IdentityFile ~/.ssh/id_ed25519_sk
+
+        Host db-tunnel
+            HostName 198.51.100.55
+            User ubuntu
+        """
+        let home = URL(fileURLWithPath: "/Users/testuser")
+        let entries = SshConfigParser.parse(contents: cfg, homeDirectory: home)
+        XCTAssertEqual(entries.count, 2)
+
+        let edge = entries[0]
+        XCTAssertEqual(edge.alias, "prod-edge")
+        XCTAssertEqual(edge.hostname, "203.0.113.10")
+        XCTAssertEqual(edge.port, 2222)
+        XCTAssertEqual(edge.username, "ops")
+        XCTAssertEqual(edge.proxyJump, "bastion@198.51.100.1:22")
+        XCTAssertEqual(edge.identityFile, "/Users/testuser/.ssh/id_ed25519_sk")
+        XCTAssertEqual(edge.identityAgent, "/Users/testuser/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock")
+
+        let db = entries[1]
+        XCTAssertEqual(db.alias, "db-tunnel")
+        XCTAssertEqual(db.port, 22)
+        XCTAssertEqual(db.username, "ubuntu")
+    }
+
+    func testHttpProxyParserAndPac() {
+        let connectReq = Data("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\nhello".utf8)
+        XCTAssertEqual(
+            HttpProxyServer.parseRequestHeader(connectReq),
+            .connect(host: "example.com", port: 443, leftover: Data("hello".utf8))
+        )
+
+        let pacReq = Data("GET /proxy.pac HTTP/1.1\r\nHost: 127.0.0.1:1089\r\n\r\n".utf8)
+        XCTAssertEqual(HttpProxyServer.parseRequestHeader(pacReq), .pac)
+
+        let forwardReq = Data("GET http://example.org/test?a=1 HTTP/1.1\r\nHost: example.org\r\nProxy-Connection: keep-alive\r\n\r\n".utf8)
+        if case .forward(let host, let port, let header, _) = HttpProxyServer.parseRequestHeader(forwardReq) {
+            XCTAssertEqual(host, "example.org")
+            XCTAssertEqual(port, 80)
+            let headerStr = String(data: header, encoding: .utf8) ?? ""
+            XCTAssertTrue(headerStr.hasPrefix("GET /test?a=1 HTTP/1.1\r\n"))
+            XCTAssertTrue(headerStr.contains("Connection: keep-alive"))
+            XCTAssertFalse(headerStr.contains("Proxy-Connection:"))
+        } else {
+            XCTFail("Expected .forward request")
+        }
+
+        let pac = HttpProxyServer.generatePacScript(socksPort: 1088, httpPort: 1089, bypassLAN: true, customBypassCIDRs: ["198.51.100.0/24"])
+        XCTAssertTrue(pac.contains("SOCKS5 127.0.0.1:1088; PROXY 127.0.0.1:1089; DIRECT"))
+        XCTAssertTrue(pac.contains("192.168.0.0"))
+        XCTAssertTrue(pac.contains("198.51.100.0', '255.255.255.0'"))
     }
 }

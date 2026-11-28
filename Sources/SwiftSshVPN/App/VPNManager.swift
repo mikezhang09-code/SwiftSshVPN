@@ -83,6 +83,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     @Published var activeForwardIds: Set<UUID> = []
     @Published var isTestingTunnel = false
     @Published var tunnelTestResult: String?
+    @Published var activeHttpPort: Int?
+    @Published var systemProxyActive = false
+    @Published var helperStatus: PrivilegedHelperStatus = TunnelHelperClient.daemonStatus()
+    @Published var isUpdatingHelper = false
 
     let store: ProfileStore
 
@@ -91,6 +95,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private var openSshPool: OpenSshPortPool?
     private var tunnelTransport: TunnelTransport?
     private var socksServer: Socks5Server?
+    private var httpProxyServer: HttpProxyServer?
+    private let systemProxyManager = SystemProxyManager()
     private var portForwarders: [UUID: LocalPortForwarder] = [:]
     private var tunnelHelper: TunnelHelperClient?
     private var activeProfile: VPNProfile?
@@ -123,7 +129,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         bytesSent = 0
         bytesReceived = 0
         activeConnections = 0
-        appendLog("Starting \(profile.enableFullVPN ? "Full VPN" : "SOCKS5 Proxy") for \(profile.username)@\(profile.hostname):\(profile.port)")
+        appendLog("Starting \(profile.proxyMode.rawValue) for \(profile.username)@\(profile.hostname):\(profile.port)")
 
         if let direct = directOpenSshCandidate(for: profile) {
             Task { @MainActor in
@@ -134,10 +140,49 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
     }
 
+    func refreshHelperStatus() {
+        helperStatus = TunnelHelperClient.daemonStatus()
+    }
+
+    func installPrivilegedHelper() {
+        guard !isUpdatingHelper else { return }
+        isUpdatingHelper = true
+        Task { @MainActor in
+            defer {
+                self.isUpdatingHelper = false
+                self.refreshHelperStatus()
+            }
+            do {
+                try await TunnelHelperClient.installOrUpdateDaemon()
+                self.appendLog("[helper] Privileged LaunchDaemon installed (future Full VPN connects require no password)")
+            } catch {
+                self.appendLog("[helper] Privileged helper install failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func uninstallPrivilegedHelper() {
+        guard !isUpdatingHelper else { return }
+        isUpdatingHelper = true
+        Task { @MainActor in
+            defer {
+                self.isUpdatingHelper = false
+                self.refreshHelperStatus()
+            }
+            do {
+                try await TunnelHelperClient.uninstallDaemon()
+                self.appendLog("[helper] Privileged LaunchDaemon uninstalled")
+            } catch {
+                self.appendLog("[helper] Privileged helper uninstall failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
     private struct DirectOpenSshCandidate {
         let keyPath: String?
         let secret: String?
         let allowPubkeyAgent: Bool
+        let strictHostKeyChecking: Bool
     }
 
     private struct ActiveOpenSshConfig {
@@ -150,42 +195,69 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let forceIPv4: Bool
         let allowPubkeyAgent: Bool
         let poolSize: Int
+        let proxyJump: String
+        let identityAgent: String
     }
 
     private func directOpenSshCandidate(for profile: VPNProfile) -> DirectOpenSshCandidate? {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/ssh") else { return nil }
+        let hasJump = !profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasAgent = !profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
         switch profile.authMode {
         case .password:
             let pw = store.password(for: profile)
             guard !pw.isEmpty else { return nil }
-            return DirectOpenSshCandidate(keyPath: nil, secret: pw, allowPubkeyAgent: false)
+            return DirectOpenSshCandidate(
+                keyPath: nil,
+                secret: pw,
+                allowPubkeyAgent: false,
+                strictHostKeyChecking: !hasJump
+            )
         case .sshKey:
             let passphrase = store.passphrase(for: profile)
             if !profile.privateKeyPath.isEmpty {
-                let keyPath = profile.privateKeyPath
-                guard FileManager.default.fileExists(atPath: keyPath) else { return nil }
-                if passphrase.isEmpty && SshKeyDiscovery.keyFileRequiresPassphrase(path: keyPath) {
+                let keyPath = SshConfigParser.expandPath(profile.privateKeyPath)
+                guard FileManager.default.fileExists(atPath: keyPath) else {
+                    if hasAgent || hasJump {
+                        return DirectOpenSshCandidate(keyPath: nil, secret: nil, allowPubkeyAgent: true, strictHostKeyChecking: false)
+                    }
+                    return nil
+                }
+                let isSk = SshKeyDiscovery.isSecurityKeyFile(path: keyPath)
+                if passphrase.isEmpty && !isSk && SshKeyDiscovery.keyFileRequiresPassphrase(path: keyPath) && !hasAgent && SshKeyDiscovery.detectedAgentSocket() == nil {
                     return nil
                 }
                 return DirectOpenSshCandidate(
                     keyPath: keyPath,
                     secret: passphrase.isEmpty ? nil : passphrase,
-                    allowPubkeyAgent: false
+                    allowPubkeyAgent: hasAgent,
+                    strictHostKeyChecking: !hasJump && !hasAgent && !isSk
+                )
+            }
+            if hasAgent || SshKeyDiscovery.detectedAgentSocket() != nil {
+                return DirectOpenSshCandidate(
+                    keyPath: nil,
+                    secret: nil,
+                    allowPubkeyAgent: true,
+                    strictHostKeyChecking: !hasJump && !hasAgent
                 )
             }
             if let first = SshKeyDiscovery.discoverPrivateKeys().first {
                 guard FileManager.default.fileExists(atPath: first) else { return nil }
-                if passphrase.isEmpty && SshKeyDiscovery.keyFileRequiresPassphrase(path: first) {
+                let isSk = SshKeyDiscovery.isSecurityKeyFile(path: first)
+                if passphrase.isEmpty && !isSk && SshKeyDiscovery.keyFileRequiresPassphrase(path: first) {
                     return nil
                 }
                 return DirectOpenSshCandidate(
                     keyPath: first,
                     secret: passphrase.isEmpty ? nil : passphrase,
-                    allowPubkeyAgent: false
+                    allowPubkeyAgent: false,
+                    strictHostKeyChecking: !hasJump && !isSk
                 )
             }
-            if let sock = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"], !sock.isEmpty {
-                return DirectOpenSshCandidate(keyPath: nil, secret: nil, allowPubkeyAgent: true)
+            if hasJump {
+                return DirectOpenSshCandidate(keyPath: nil, secret: nil, allowPubkeyAgent: true, strictHostKeyChecking: false)
             }
             return nil
         }
@@ -206,10 +278,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             username: cleanUser,
             keyPath: candidate.keyPath,
             secret: candidate.secret,
-            strictHostKeyChecking: true,
+            strictHostKeyChecking: candidate.strictHostKeyChecking,
             forceIPv4: isIPv4,
             allowPubkeyAgent: candidate.allowPubkeyAgent,
-            poolSize: max(1, min(4, profile.sshPoolSize))
+            poolSize: max(1, min(4, profile.sshPoolSize)),
+            proxyJump: profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines),
+            identityAgent: profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines)
         )
 
         do {
@@ -285,8 +359,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             self.wakeObserver = nil
         }
 
+        systemProxyManager.restore()
+        systemProxyActive = false
+
         tunnelHelper?.stop()
         tunnelHelper = nil
+
+        httpProxyServer?.stop()
+        httpProxyServer = nil
+        activeHttpPort = nil
 
         socksServer?.stop()
         socksServer = nil
@@ -415,7 +496,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             strictHostKeyChecking: config.strictHostKeyChecking,
             forceIPv4: config.forceIPv4,
             enableControlMaster: isPrimary,
-            allowPubkeyAgent: config.allowPubkeyAgent
+            allowPubkeyAgent: config.allowPubkeyAgent,
+            proxyJump: config.proxyJump,
+            identityAgent: config.identityAgent
         )
         return proc
     }
@@ -525,6 +608,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         isReconnecting = true
         if activeProfile?.killSwitch == true {
             socksServer?.setKillSwitchBlocking(true)
+            httpProxyServer?.setKillSwitchBlocking(true)
             appendLog("[VPN] Kill switch engaged while reconnecting SSH")
         }
         state = .reconnecting("SSH tunnel lost, retrying...")
@@ -550,6 +634,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     self.openSshProcesses = procs
                     self.openSshPool?.replaceAll(ports: procs.map(\.socksPort))
                     self.socksServer?.setKillSwitchBlocking(false)
+                    self.httpProxyServer?.setKillSwitchBlocking(false)
                     self.isReconnecting = false
                     let socksPort = Int(self.socksServer?.port ?? UInt16(self.activeProfile?.socksPort ?? 1088))
                     let remoteIP = self.activeRemoteIP ?? config.hostname
@@ -581,7 +666,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 strictHostKeyChecking: false,
                 forceIPv4: Self.isIPv4Address(remoteIP),
                 allowPubkeyAgent: false,
-                poolSize: max(1, min(4, profile.sshPoolSize))
+                poolSize: max(1, min(4, profile.sshPoolSize)),
+                proxyJump: profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines),
+                identityAgent: profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines)
             )
             do {
                 let procs = try await launchOpenSshPool(config: cfg, attemptId: attemptId)
@@ -639,16 +726,60 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             return
         }
 
+        let desiredHttpPort = UInt16(clamping: max(1024, min(65535, profile.httpProxyPort)))
+        let resolvedHttpPort = desiredHttpPort == port ? UInt16(port == 65535 ? 65534 : port + 1) : desiredHttpPort
+        let httpServer = HttpProxyServer(
+            port: resolvedHttpPort,
+            socksPort: port,
+            transport: chosenTransport,
+            pacBypassLAN: profile.bypassLAN,
+            pacBypassCIDRs: profile.customBypassCIDRs,
+            onTraffic: { [weak server] sent, received in
+                server?.addTraffic(sent: sent, received: received)
+            }
+        )
+        do {
+            try httpServer.start()
+            self.httpProxyServer = httpServer
+            self.activeHttpPort = Int(resolvedHttpPort)
+            appendLog("[HTTP] Proxy + PAC ready on 127.0.0.1:\(resolvedHttpPort) (/proxy.pac)")
+        } catch {
+            appendLog("[HTTP] Proxy disabled: \(error.localizedDescription)")
+        }
+
         syncPortForwards(profile.portForwards)
 
-        if !profile.enableFullVPN {
+        switch profile.proxyMode {
+        case .localOnly:
             self.activeUtunName = nil
             state = .connected(utunName: nil, remoteIP: remoteIP, socksPort: Int(port))
             startConnectivityObservers(attemptId: attemptId)
             return
+
+        case .systemProxy:
+            self.activeUtunName = nil
+            do {
+                try systemProxyManager.enable(
+                    socksPort: port,
+                    httpPort: resolvedHttpPort,
+                    bypassLAN: profile.bypassLAN,
+                    customBypassCIDRs: profile.customBypassCIDRs
+                )
+                self.systemProxyActive = true
+                appendLog("[System Proxy] Configured macOS proxies on \(systemProxyManager.appliedServicesDescription)")
+                state = .connected(utunName: nil, remoteIP: remoteIP, socksPort: Int(port))
+                startConnectivityObservers(attemptId: attemptId)
+            } catch {
+                appendLog("Failed to configure System Proxy: \(error.localizedDescription)")
+                disconnectSync(nextState: .error(error.localizedDescription))
+            }
+            return
+
+        case .fullVPN:
+            break
         }
 
-        state = .connecting("Starting macOS utun VPN (authorization required)...")
+        state = .connecting(helperStatus.isReady ? "Starting macOS utun VPN..." : "Installing Privileged Helper (one-time prompt)...")
         let helper = TunnelHelperClient()
         helper.onLog = { [weak self] line in
             Task { @MainActor in
@@ -664,6 +795,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
         self.tunnelHelper = helper
 
+        let bypassCidrs = SplitTunnelCIDR.effectiveBypassCIDRs(
+            bypassLAN: profile.bypassLAN,
+            bypassChinaIPs: profile.bypassChinaIPs,
+            customBypassCIDRs: profile.customBypassCIDRs
+        )
+        let proxyCidrs = profile.customProxyCIDRs.compactMap(SplitTunnelCIDR.normalize)
+
         Task {
             let ipv6Supported = await self.probeIPv6Support(socksPort: port)
             guard self.connectionAttemptId == attemptId else { return }
@@ -671,17 +809,25 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 self.appendLog("[VPN] VPS IPv6 unreachable; disabling IPv6 TCP listener on utun for instant IPv4 fallback")
             }
             do {
-                let utunName = try await helper.start(socksPort: port, vpsIP: remoteIP, ipv6TcpEnabled: ipv6Supported)
+                let utunName = try await helper.start(
+                    socksPort: port,
+                    vpsIP: remoteIP,
+                    ipv6TcpEnabled: ipv6Supported,
+                    bypassCidrs: bypassCidrs,
+                    proxyCidrs: proxyCidrs
+                )
                 guard self.connectionAttemptId == attemptId else {
                     helper.stop()
                     return
                 }
+                self.refreshHelperStatus()
                 self.activeUtunName = utunName
                 self.appendLog("System-wide VPN active on \(utunName) (bypassing \(remoteIP))")
                 self.state = .connected(utunName: utunName, remoteIP: remoteIP, socksPort: Int(port))
                 self.startConnectivityObservers(attemptId: attemptId)
             } catch {
                 guard self.connectionAttemptId == attemptId else { return }
+                self.refreshHelperStatus()
                 self.appendLog("Failed to start utun VPN: \(error.localizedDescription)")
                 self.disconnectSync(nextState: .error(error.localizedDescription))
             }
@@ -928,11 +1074,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         previewParts.append(target)
         let shellCommandPreview = previewParts.joined(separator: " ")
 
-        if state.isConnected,
-           activeProfile?.id == profile.id,
-           let sockPath = openSshProcesses.compactMap(\.controlSocketPath).first(where: {
-               FileManager.default.fileExists(atPath: $0)
-           }) {
+        let sockPath: String? = (state.isConnected && activeProfile?.id == profile.id)
+            ? openSshProcesses.compactMap(\.controlSocketPath).first(where: { FileManager.default.fileExists(atPath: $0) })
+            : nil
+
+        if let sockPath {
             let args = [
                 "-S", sockPath,
                 "-p", "\(profile.port)",
@@ -960,6 +1106,20 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             "-o", "TCPKeepAlive=yes",
             "-o", "StrictHostKeyChecking=accept-new"
         ]
+        let cleanJump = profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanJump.isEmpty {
+            args += ["-J", cleanJump]
+        }
+        let cleanAgent = SshConfigParser.expandPath(profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines))
+        if !cleanAgent.isEmpty {
+            args += ["-o", "IdentityAgent=\(cleanAgent)"]
+            if cleanAgent != "none" && env["SSH_AUTH_SOCK"] == nil {
+                env["SSH_AUTH_SOCK"] = cleanAgent
+            }
+        } else if env["SSH_AUTH_SOCK"] == nil, let detected = SshKeyDiscovery.detectedAgentSocket() {
+            args += ["-o", "IdentityAgent=\(detected)"]
+            env["SSH_AUTH_SOCK"] = detected
+        }
         if let remoteIP = activeRemoteIP, Self.isIPv4Address(remoteIP) {
             args.insert("-4", at: 0)
         }

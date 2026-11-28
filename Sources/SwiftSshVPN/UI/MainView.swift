@@ -15,6 +15,7 @@ struct MainView: View {
     @ObservedObject var vpn: VPNManager
 
     @State private var editingProfile: VPNProfile?
+    @State private var showingSshImport = false
     @State private var secretInput = ""
     @State private var detailTab: DetailTab = .logs
 
@@ -56,6 +57,13 @@ struct MainView: View {
                     } label: {
                         Label("Add VPS", systemImage: "plus")
                     }
+                    Button {
+                        showingSshImport = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.down")
+                    }
+                    .help("Import from ~/.ssh/config")
+                    .disabled(vpn.state.isConnected || vpn.state.isBusy)
                     Spacer()
                     if let current = store.selectedProfile {
                         Button {
@@ -123,6 +131,9 @@ struct MainView: View {
         .sheet(item: $editingProfile) { profile in
             ProfileEditorSheet(store: store, profile: profile)
         }
+        .sheet(isPresented: $showingSshImport) {
+            SshConfigImportSheet(store: store)
+        }
         .sheet(item: $vpn.hostKeyPrompt) { prompt in
             HostKeyVerifySheet(prompt: prompt) { accepted in
                 vpn.resolveHostKeyPrompt(accepted: accepted)
@@ -149,11 +160,44 @@ struct MainView: View {
                     Text("Connections: \(vpn.activeConnections)")
                     Text("TX: \(formatBytes(vpn.bytesSent))")
                     Text("RX: \(formatBytes(vpn.bytesReceived))")
+                    if let httpPort = vpn.activeHttpPort {
+                        Text("HTTP: :\(String(httpPort))")
+                    }
+                    if vpn.systemProxyActive {
+                        Text("SysProxy ON")
+                            .foregroundColor(.green)
+                    }
                 }
                 .font(.caption)
                 .foregroundColor(.secondary)
             }
             Spacer()
+
+            VStack(alignment: .trailing, spacing: 4) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(vpn.helperStatus.isReady ? Color.green : Color.orange)
+                        .frame(width: 7, height: 7)
+                    Text(vpn.helperStatus.isReady ? "Helper Ready" : "Helper Not Ready")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                if vpn.helperStatus.isReady {
+                    Button("Uninstall Helper") {
+                        vpn.uninstallPrivilegedHelper()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                    .disabled(vpn.isUpdatingHelper || vpn.state.isConnected)
+                } else {
+                    Button(vpn.isUpdatingHelper ? "Installing…" : "Install Helper") {
+                        vpn.installPrivilegedHelper()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption2)
+                    .disabled(vpn.isUpdatingHelper)
+                }
+            }
         }
         .padding()
         .background(Color(NSColor.controlBackgroundColor))
@@ -165,21 +209,26 @@ struct MainView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(profile.name)
                     .font(.title3.bold())
-                Text("\(profile.username)@\(profile.hostname):\(String(profile.port)) · \(profile.authMode.rawValue) · SOCKS5 :\(String(profile.socksPort))")
+                Text("\(profile.username)@\(profile.hostname):\(String(profile.port)) · SOCKS :\(String(profile.socksPort)) · HTTP :\(String(profile.httpProxyPort))")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
             Spacer()
 
-            Toggle("Full VPN (utun)", isOn: Binding(
-                get: { profile.enableFullVPN },
-                set: { newVal in
+            Picker("", selection: Binding(
+                get: { profile.proxyMode },
+                set: { newMode in
                     var updated = profile
-                    updated.enableFullVPN = newVal
+                    updated.proxyMode = newMode
                     store.upsert(updated)
                 }
-            ))
-            .toggleStyle(.switch)
+            )) {
+                ForEach(ProxyMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 175)
             .disabled(vpn.state.isConnected || vpn.state.isBusy)
 
             Button {
@@ -198,7 +247,8 @@ struct MainView: View {
                 .disabled(vpn.isTestingTunnel)
 
                 Button {
-                    let cmd = "export ALL_PROXY=socks5h://127.0.0.1:\(profile.socksPort)"
+                    let httpPort = vpn.activeHttpPort ?? profile.httpProxyPort
+                    let cmd = "export ALL_PROXY=socks5h://127.0.0.1:\(profile.socksPort) HTTP_PROXY=http://127.0.0.1:\(httpPort) HTTPS_PROXY=http://127.0.0.1:\(httpPort)"
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(cmd, forType: .string)
                 } label: {
@@ -217,7 +267,14 @@ struct MainView: View {
                     vpn.disconnect()
                 }
             } else {
-                Button(profile.enableFullVPN ? "Connect VPN" : "Connect SOCKS5") {
+                let connectLabel: String = {
+                    switch profile.proxyMode {
+                    case .fullVPN: return "Connect VPN"
+                    case .systemProxy: return "Connect SysProxy"
+                    case .localOnly: return "Connect Proxy"
+                    }
+                }()
+                Button(connectLabel) {
                     vpn.connect(profile: profile)
                 }
                 .buttonStyle(.borderedProminent)
@@ -304,6 +361,8 @@ struct ProfileEditorSheet: View {
     @State private var profile: VPNProfile
     @State private var password: String
     @State private var passphrase: String
+    @State private var customBypassText: String
+    @State private var customProxyText: String
     @State private var discoveredKeys: [String] = []
 
     init(store: ProfileStore, profile: VPNProfile) {
@@ -311,6 +370,8 @@ struct ProfileEditorSheet: View {
         self._profile = State(initialValue: profile)
         self._password = State(initialValue: store.password(for: profile))
         self._passphrase = State(initialValue: store.passphrase(for: profile))
+        self._customBypassText = State(initialValue: profile.customBypassCIDRs.joined(separator: ", "))
+        self._customProxyText = State(initialValue: profile.customProxyCIDRs.joined(separator: ", "))
     }
 
     var body: some View {
@@ -321,6 +382,7 @@ struct ProfileEditorSheet: View {
                     TextField("Hostname / IP", text: $profile.hostname)
                     TextField("Port", value: $profile.port, format: .number)
                     TextField("Username", text: $profile.username)
+                    TextField("ProxyJump (-J, optional)", text: $profile.proxyJump)
                 }
 
                 Section("Authentication") {
@@ -331,15 +393,23 @@ struct ProfileEditorSheet: View {
                     }
                     if profile.authMode == .sshKey {
                         Picker("Private Key", selection: $profile.privateKeyPath) {
-                            Text("Auto-detect (~/.ssh/id_*)").tag("")
+                            Text("Auto-detect / SSH Agent").tag("")
                             ForEach(discoveredKeys, id: \.self) { path in
                                 Text(URL(fileURLWithPath: path).lastPathComponent).tag(path)
                             }
                         }
                         HStack {
-                            TextField("Custom key path (optional)", text: $profile.privateKeyPath)
+                            TextField("Custom key path (supports _sk FIDO)", text: $profile.privateKeyPath)
                             Button("Browse…") {
                                 pickKeyFile()
+                            }
+                        }
+                        HStack {
+                            TextField("IdentityAgent socket (optional)", text: $profile.identityAgent)
+                            if FileManager.default.fileExists(atPath: SshKeyDiscovery.onePasswordAgentSocketPath) {
+                                Button("1Password") {
+                                    profile.identityAgent = SshKeyDiscovery.onePasswordAgentSocketPath
+                                }
                             }
                         }
                         SecureField("Key Passphrase (optional)", text: $passphrase)
@@ -349,12 +419,24 @@ struct ProfileEditorSheet: View {
                 }
 
                 Section("VPN & Proxy") {
-                    Toggle("Full System VPN (macOS utun + routes + DNS)", isOn: $profile.enableFullVPN)
+                    Picker("Mode", selection: $profile.proxyMode) {
+                        ForEach(ProxyMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
                     TextField("Local SOCKS5 Port", value: $profile.socksPort, format: .number)
+                    TextField("Local HTTP Proxy Port (+ PAC)", value: $profile.httpProxyPort, format: .number)
                     Stepper("SSH Tunnel Workers: \(profile.sshPoolSize)", value: $profile.sshPoolSize, in: 1...4)
                     Toggle("Auto-reconnect SSH on network drop", isOn: $profile.autoReconnect)
                     Toggle("Kill switch while reconnecting", isOn: $profile.killSwitch)
                         .disabled(!profile.autoReconnect)
+                }
+
+                Section("Split Tunneling (CIDR)") {
+                    Toggle("Bypass LAN & Private IPs (RFC1918 / Link-Local)", isOn: $profile.bypassLAN)
+                    Toggle("Bypass Mainland China IPs (APNIC CN)", isOn: $profile.bypassChinaIPs)
+                    TextField("Bypass CIDRs (comma/space separated)", text: $customBypassText)
+                    TextField("Force-Proxy CIDRs via utun (optional)", text: $customProxyText)
                 }
             }
             .formStyle(.grouped)
@@ -364,6 +446,8 @@ struct ProfileEditorSheet: View {
                 Button("Cancel") { dismiss() }
                 Spacer()
                 Button("Save") {
+                    profile.customBypassCIDRs = SplitTunnelCIDR.parseList(customBypassText)
+                    profile.customProxyCIDRs = SplitTunnelCIDR.parseList(customProxyText)
                     store.upsert(profile)
                     store.setPassword(password, for: profile)
                     store.setPassphrase(passphrase, for: profile)
@@ -375,7 +459,7 @@ struct ProfileEditorSheet: View {
             }
             .padding()
         }
-        .frame(width: 480, height: 570)
+        .frame(width: 510, height: 670)
         .onAppear {
             discoveredKeys = SshKeyDiscovery.discoverPrivateKeys()
         }
@@ -569,5 +653,75 @@ struct SecretPromptSheet: View {
         }
         .padding(20)
         .frame(width: 380)
+    }
+}
+
+struct SshConfigImportSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var store: ProfileStore
+
+    @State private var entries: [SshConfigHostEntry] = []
+    @State private var selectedIds: Set<UUID> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Import Hosts from ~/.ssh/config")
+                .font(.headline)
+
+            if entries.isEmpty {
+                VStack(spacing: 8) {
+                    Text("No importable host entries found")
+                        .font(.subheadline.bold())
+                    Text("Expected non-wildcard `Host` blocks in ~/.ssh/config.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 180)
+            } else {
+                List(entries) { entry in
+                    HStack {
+                        Toggle("", isOn: Binding(
+                            get: { selectedIds.contains(entry.id) },
+                            set: { checked in
+                                if checked { selectedIds.insert(entry.id) }
+                                else { selectedIds.remove(entry.id) }
+                            }
+                        ))
+                        .labelsHidden()
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.alias)
+                                .fontWeight(.medium)
+                            let jumpSuffix = entry.proxyJump.isEmpty ? "" : " · via \(entry.proxyJump)"
+                            Text("\(entry.username)@\(entry.hostname):\(entry.port)\(jumpSuffix)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                    }
+                }
+                .frame(minHeight: 220)
+            }
+
+            HStack {
+                Button("Cancel", role: .cancel) { dismiss() }
+                Spacer()
+                Button("Import Selected (\(selectedIds.count))") {
+                    for entry in entries where selectedIds.contains(entry.id) {
+                        let profile = entry.toVPNProfile()
+                        store.upsert(profile)
+                        store.selectedProfileId = profile.id
+                    }
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(selectedIds.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 480, height: 360)
+        .onAppear {
+            entries = SshConfigParser.parseDefaultConfig()
+        }
     }
 }

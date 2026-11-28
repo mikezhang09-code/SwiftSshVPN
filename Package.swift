@@ -8,7 +8,8 @@ let package = Package(
         .macOS(.v13)
     ],
     products: [
-        .executable(name: "SwiftSshVPN", targets: ["SwiftSshVPN"])
+        .executable(name: "SwiftSshVPN", targets: ["SwiftSshVPN"]),
+        .executable(name: "SwiftSshVPNHelper", targets: ["SwiftSshVPNHelper"])
     ],
     dependencies: [
         .package(url: "https://github.com/DimaRU/Libssh2Prebuild", exact: "1.11.0-OpenSSL-1-1-1w"),
@@ -24,8 +25,13 @@ let package = Package(
             resources: [
                 .copy("Resources/hev-socks5-tunnel"),
                 .copy("Resources/vpn-helper.sh"),
-                .copy("Resources/AppIcon.icns")
+                .copy("Resources/AppIcon.icns"),
+                .copy("Resources/china_ipv4.txt")
             ]
+        ),
+        .executableTarget(
+            name: "SwiftSshVPNHelper",
+            path: "Sources/SwiftSshVPNHelper"
         ),
         .testTarget(
             name: "SwiftSshVPNTests",

@@ -1,6 +1,14 @@
 import Foundation
 import Security
 
+enum ProxyMode: String, Codable, CaseIterable, Identifiable {
+    case fullVPN = "Full VPN (utun)"
+    case systemProxy = "System Proxy (No Root)"
+    case localOnly = "Local Proxy Only"
+
+    var id: String { rawValue }
+}
+
 struct PortForwardRule: Codable, Identifiable, Equatable, Hashable {
     var id = UUID()
     var localPort: Int = 18080
@@ -18,14 +26,36 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
     var authMode: AuthMode = .sshKey
     var privateKeyPath: String = ""
     var socksPort: Int = 1088
-    var enableFullVPN: Bool = true
+    var httpProxyPort: Int = 1089
+    var proxyMode: ProxyMode = .fullVPN
     var sshPoolSize: Int = 2
     var autoReconnect: Bool = true
     var killSwitch: Bool = false
+    var bypassLAN: Bool = true
+    var bypassChinaIPs: Bool = false
+    var customBypassCIDRs: [String] = []
+    var customProxyCIDRs: [String] = []
+    var proxyJump: String = ""
+    var identityAgent: String = ""
     var portForwards: [PortForwardRule] = []
 
+    var enableFullVPN: Bool {
+        get { proxyMode == .fullVPN }
+        set {
+            if newValue {
+                proxyMode = .fullVPN
+            } else if proxyMode == .fullVPN {
+                proxyMode = .localOnly
+            }
+        }
+    }
+
     enum CodingKeys: String, CodingKey {
-        case id, name, hostname, port, username, authMode, privateKeyPath, socksPort, enableFullVPN, sshPoolSize, autoReconnect, killSwitch, portForwards
+        case id, name, hostname, port, username, authMode, privateKeyPath
+        case socksPort, httpProxyPort, proxyMode, enableFullVPN
+        case sshPoolSize, autoReconnect, killSwitch
+        case bypassLAN, bypassChinaIPs, customBypassCIDRs, customProxyCIDRs
+        case proxyJump, identityAgent, portForwards
     }
 
     init() {}
@@ -39,13 +69,51 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         username = try c.decodeIfPresent(String.self, forKey: .username) ?? "root"
         authMode = try c.decodeIfPresent(AuthMode.self, forKey: .authMode) ?? .sshKey
         privateKeyPath = try c.decodeIfPresent(String.self, forKey: .privateKeyPath) ?? ""
-        socksPort = try c.decodeIfPresent(Int.self, forKey: .socksPort) ?? 1088
-        enableFullVPN = try c.decodeIfPresent(Bool.self, forKey: .enableFullVPN) ?? true
+        let decodedSocks = try c.decodeIfPresent(Int.self, forKey: .socksPort) ?? 1088
+        socksPort = decodedSocks
+        httpProxyPort = try c.decodeIfPresent(Int.self, forKey: .httpProxyPort) ?? (decodedSocks == 1089 ? 1090 : 1089)
+        if let mode = try c.decodeIfPresent(ProxyMode.self, forKey: .proxyMode) {
+            proxyMode = mode
+        } else {
+            let legacyFull = try c.decodeIfPresent(Bool.self, forKey: .enableFullVPN) ?? true
+            proxyMode = legacyFull ? .fullVPN : .localOnly
+        }
         let decodedPool = try c.decodeIfPresent(Int.self, forKey: .sshPoolSize) ?? 2
         sshPoolSize = max(1, min(4, decodedPool))
         autoReconnect = try c.decodeIfPresent(Bool.self, forKey: .autoReconnect) ?? true
         killSwitch = try c.decodeIfPresent(Bool.self, forKey: .killSwitch) ?? false
+        bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
+        bypassChinaIPs = try c.decodeIfPresent(Bool.self, forKey: .bypassChinaIPs) ?? false
+        customBypassCIDRs = try c.decodeIfPresent([String].self, forKey: .customBypassCIDRs) ?? []
+        customProxyCIDRs = try c.decodeIfPresent([String].self, forKey: .customProxyCIDRs) ?? []
+        proxyJump = try c.decodeIfPresent(String.self, forKey: .proxyJump) ?? ""
+        identityAgent = try c.decodeIfPresent(String.self, forKey: .identityAgent) ?? ""
         portForwards = try c.decodeIfPresent([PortForwardRule].self, forKey: .portForwards) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(hostname, forKey: .hostname)
+        try c.encode(port, forKey: .port)
+        try c.encode(username, forKey: .username)
+        try c.encode(authMode, forKey: .authMode)
+        try c.encode(privateKeyPath, forKey: .privateKeyPath)
+        try c.encode(socksPort, forKey: .socksPort)
+        try c.encode(httpProxyPort, forKey: .httpProxyPort)
+        try c.encode(proxyMode, forKey: .proxyMode)
+        try c.encode(proxyMode == .fullVPN, forKey: .enableFullVPN)
+        try c.encode(sshPoolSize, forKey: .sshPoolSize)
+        try c.encode(autoReconnect, forKey: .autoReconnect)
+        try c.encode(killSwitch, forKey: .killSwitch)
+        try c.encode(bypassLAN, forKey: .bypassLAN)
+        try c.encode(bypassChinaIPs, forKey: .bypassChinaIPs)
+        try c.encode(customBypassCIDRs, forKey: .customBypassCIDRs)
+        try c.encode(customProxyCIDRs, forKey: .customProxyCIDRs)
+        try c.encode(proxyJump, forKey: .proxyJump)
+        try c.encode(identityAgent, forKey: .identityAgent)
+        try c.encode(portForwards, forKey: .portForwards)
     }
 }
 

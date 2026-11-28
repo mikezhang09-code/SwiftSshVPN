@@ -34,7 +34,9 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
         strictHostKeyChecking: Bool = false,
         forceIPv4: Bool = false,
         enableControlMaster: Bool = false,
-        allowPubkeyAgent: Bool = false
+        allowPubkeyAgent: Bool = false,
+        proxyJump: String = "",
+        identityAgent: String = ""
     ) async throws {
         var env = ProcessInfo.processInfo.environment
         var args: [String] = [
@@ -51,6 +53,20 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
             "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=\(strictHostKeyChecking ? "yes" : "accept-new")"
         ]
+        let cleanJump = proxyJump.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanJump.isEmpty {
+            args += ["-J", cleanJump]
+        }
+        let cleanAgent = SshConfigParser.expandPath(identityAgent.trimmingCharacters(in: .whitespacesAndNewlines))
+        if !cleanAgent.isEmpty {
+            args += ["-o", "IdentityAgent=\(cleanAgent)"]
+            if cleanAgent != "none" && env["SSH_AUTH_SOCK"] == nil {
+                env["SSH_AUTH_SOCK"] = cleanAgent
+            }
+        } else if allowPubkeyAgent, env["SSH_AUTH_SOCK"] == nil, let detected = SshKeyDiscovery.detectedAgentSocket() {
+            args += ["-o", "IdentityAgent=\(detected)"]
+            env["SSH_AUTH_SOCK"] = detected
+        }
         if enableControlMaster {
             let sockPath = "/tmp/sshvpn-cm-\(ProcessInfo.processInfo.processIdentifier)-\(socksPort)"
             try? FileManager.default.removeItem(atPath: sockPath)
@@ -76,6 +92,7 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
         }
 
         if let keyPath, !keyPath.isEmpty {
+            let isFidoKey = SshKeyDiscovery.isSecurityKeyFile(path: keyPath)
             args += [
                 "-i", keyPath,
                 "-o", "IdentitiesOnly=yes",
@@ -83,7 +100,10 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
                 "-o", "PasswordAuthentication=no",
                 "-o", "KbdInteractiveAuthentication=no"
             ]
-        } else if allowPubkeyAgent {
+            if !isFidoKey && (secret ?? "").isEmpty && !allowPubkeyAgent && cleanAgent.isEmpty {
+                args += ["-o", "BatchMode=yes"]
+            }
+        } else if allowPubkeyAgent || !cleanAgent.isEmpty {
             args += [
                 "-o", "PubkeyAuthentication=yes",
                 "-o", "PasswordAuthentication=no",
@@ -99,8 +119,6 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
 
         if let secret, !secret.isEmpty {
             self.askpassDir = try Self.createAskpassEnv(secret: secret, env: &env)
-        } else if keyPath != nil {
-            args += ["-o", "BatchMode=yes"]
         }
 
         args.append("\(username)@\(hostname)")

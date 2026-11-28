@@ -7,6 +7,8 @@ VPS_IP="$3"
 CONTROL_DIR="$4"
 APP_PID="$5"
 IPV6_TCP_ENABLED="${6:-1}"
+BYPASS_CIDR_FILE="${7:-}"
+PROXY_CIDR_FILE="${8:-}"
 
 STATUS_FILE="$CONTROL_DIR/status"
 LOG_FILE="$CONTROL_DIR/helper.log"
@@ -37,6 +39,10 @@ CLEANED=0
 TAILSCALE_BIN=""
 TAILSCALE_UID="$(/bin/ps -o uid= -p "$APP_PID" 2>/dev/null | /usr/bin/tr -d ' ' || true)"
 TAILSCALE_DNS_MANAGED=0
+ACTIVE_BYPASS4_FILE="$CONTROL_DIR/active_bypass4"
+ACTIVE_BYPASS6_FILE="$CONTROL_DIR/active_bypass6"
+BYPASS_CIDRS_APPLIED=0
+PROXY_CIDRS_APPLIED=0
 
 CUR_IFACE=""
 CUR_GATEWAY=""
@@ -226,10 +232,104 @@ apply_physical_bindings() {
         /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
         /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
     fi
+
+    apply_bypass_cidrs
+}
+
+apply_bypass_cidrs() {
+    : > "$ACTIVE_BYPASS4_FILE"
+    : > "$ACTIVE_BYPASS6_FILE"
+    BYPASS_CIDRS_APPLIED=0
+    [ -n "$BYPASS_CIDR_FILE" ] && [ -s "$BYPASS_CIDR_FILE" ] || return 0
+
+    local cidr count4=0 count6=0
+    while IFS= read -r cidr || [ -n "$cidr" ]; do
+        [ -n "$cidr" ] || continue
+        case "$cidr" in
+            \#*) continue ;;
+            *:*)
+                [ -n "$GATEWAY6" ] && printf '%s\n' "$cidr" >> "$ACTIVE_BYPASS6_FILE" && count6=$((count6 + 1))
+                ;;
+            *)
+                printf '%s\n' "$cidr" >> "$ACTIVE_BYPASS4_FILE" && count4=$((count4 + 1))
+                ;;
+        esac
+    done < "$BYPASS_CIDR_FILE"
+
+    if [ "$count4" -gt 0 ]; then
+        if [ -n "$GATEWAY" ]; then
+            /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n add -net {} "$GATEWAY" < "$ACTIVE_BYPASS4_FILE" >/dev/null 2>&1 || true
+        else
+            /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n add -net {} -interface "$IFACE" < "$ACTIVE_BYPASS4_FILE" >/dev/null 2>&1 || true
+        fi
+        BYPASS_CIDRS_APPLIED=1
+    fi
+
+    if [ "$count6" -gt 0 ] && [ -n "$GATEWAY6" ]; then
+        /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n add -inet6 -net {} "$GATEWAY6" < "$ACTIVE_BYPASS6_FILE" >/dev/null 2>&1 || true
+        BYPASS_CIDRS_APPLIED=1
+    fi
+
+    if [ "$BYPASS_CIDRS_APPLIED" -eq 1 ]; then
+        echo "[helper] applied split-tunnel bypass routes (v4=$count4, v6=$count6)"
+    fi
+}
+
+remove_bypass_cidrs() {
+    if [ "$BYPASS_CIDRS_APPLIED" -ne 1 ]; then
+        return 0
+    fi
+    if [ -s "$ACTIVE_BYPASS4_FILE" ]; then
+        /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n delete -net {} < "$ACTIVE_BYPASS4_FILE" >/dev/null 2>&1 || true
+    fi
+    if [ -s "$ACTIVE_BYPASS6_FILE" ]; then
+        /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n delete -inet6 -net {} < "$ACTIVE_BYPASS6_FILE" >/dev/null 2>&1 || true
+    fi
+    : > "$ACTIVE_BYPASS4_FILE"
+    : > "$ACTIVE_BYPASS6_FILE"
+    BYPASS_CIDRS_APPLIED=0
+}
+
+apply_proxy_cidrs() {
+    [ -n "$PROXY_CIDR_FILE" ] && [ -s "$PROXY_CIDR_FILE" ] && [ -n "$UTUN_IF" ] || return 0
+    local cidr count=0
+    while IFS= read -r cidr || [ -n "$cidr" ]; do
+        [ -n "$cidr" ] || continue
+        case "$cidr" in
+            \#*) continue ;;
+            *:*)
+                /sbin/route -n add -inet6 -net "$cidr" -interface "$UTUN_IF" >/dev/null 2>&1 && count=$((count + 1)) || true
+                ;;
+            *)
+                /sbin/route -n add -net "$cidr" -interface "$UTUN_IF" >/dev/null 2>&1 && count=$((count + 1)) || true
+                ;;
+        esac
+    done < "$PROXY_CIDR_FILE"
+    if [ "$count" -gt 0 ]; then
+        PROXY_CIDRS_APPLIED=1
+        echo "[helper] applied $count explicit proxy CIDR route(s) via $UTUN_IF"
+    fi
+}
+
+remove_proxy_cidrs() {
+    if [ "$PROXY_CIDRS_APPLIED" -ne 1 ] || [ -z "$PROXY_CIDR_FILE" ] || [ ! -s "$PROXY_CIDR_FILE" ]; then
+        return 0
+    fi
+    local cidr
+    while IFS= read -r cidr || [ -n "$cidr" ]; do
+        [ -n "$cidr" ] || continue
+        case "$cidr" in
+            \#*) continue ;;
+            *:*) /sbin/route -n delete -inet6 -net "$cidr" >/dev/null 2>&1 || true ;;
+            *)   /sbin/route -n delete -net "$cidr" >/dev/null 2>&1 || true ;;
+        esac
+    done < "$PROXY_CIDR_FILE"
+    PROXY_CIDRS_APPLIED=0
 }
 
 remove_physical_bindings() {
     local dns_ip
+    remove_bypass_cidrs
     if [ -n "$IFACE" ]; then
         for dns_ip in 1.1.1.1 8.8.8.8 1.0.0.1 8.8.4.4; do
             /sbin/route -n delete -ifscope "$IFACE" -host "$dns_ip" >/dev/null 2>&1 || true
@@ -297,6 +397,7 @@ cleanup() {
     fi
 
     if [ -n "$UTUN_IF" ]; then
+        remove_proxy_cidrs
         /sbin/route -n delete -host 1.1.1.1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
         /sbin/route -n delete -host 8.8.8.8 -interface "$UTUN_IF" >/dev/null 2>&1 || true
     fi
@@ -397,6 +498,7 @@ fi
 
 /sbin/route -n add -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
 /sbin/route -n add -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
+apply_proxy_cidrs
 
 echo "running:$UTUN_IF" > "$STATUS_FILE"
 echo "[helper] VPN active on $UTUN_IF"

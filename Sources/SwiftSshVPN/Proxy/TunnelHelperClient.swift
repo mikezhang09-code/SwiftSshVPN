@@ -1,16 +1,68 @@
 import Foundation
+import Darwin
+import CryptoKit
 
-/// Launches and supervises the root `vpn-helper.sh` process that manages the macOS
-/// `utun` interface, split default routes, VPS bypass route, and DNS settings.
+enum PrivilegedHelperStatus: Equatable {
+    case installedAndCurrent
+    case needsUpdate(String)
+    case notInstalled
+
+    var label: String {
+        switch self {
+        case .installedAndCurrent:
+            return "Privileged Helper Ready (No Password Prompts)"
+        case .needsUpdate(let reason):
+            return "Helper Update Needed (\(reason))"
+        case .notInstalled:
+            return "Privileged Helper Not Installed"
+        }
+    }
+
+    var isReady: Bool {
+        if case .installedAndCurrent = self { return true }
+        return false
+    }
+}
+
+/// Manages full-VPN privilege execution through the one-time installed root LaunchDaemon
+/// (`com.swiftsshvpn.helper`) over a root-owned Unix socket (`/var/run/com.swiftsshvpn.helper.sock`),
+/// eliminating repeated admin password prompts and isolating root configs from user-writable dirs.
 final class TunnelHelperClient: @unchecked Sendable {
-    private var controlDir: URL?
+    static let daemonLabel = "com.swiftsshvpn.helper"
+    static let socketPath = "/var/run/com.swiftsshvpn.helper.sock"
+    static let installDir = "/Library/PrivilegedHelperTools/com.swiftsshvpn.helper"
+    static let plistPath = "/Library/LaunchDaemons/com.swiftsshvpn.helper.plist"
+    static let expectedVersion = "1"
+
+    private struct DaemonRequest: Encodable {
+        let cmd: String
+        var socksPort: Int? = nil
+        var vpsIP: String? = nil
+        var ipv6TcpEnabled: Bool? = nil
+        var bypassCidrs: [String]? = nil
+        var proxyCidrs: [String]? = nil
+        var offset: UInt64? = nil
+    }
+
+    private struct DaemonResponse: Decodable {
+        let ok: Bool
+        let error: String?
+        let version: String?
+        let hevSha256: String?
+        let helperShSha256: String?
+        let runDir: String?
+        let status: String?
+        let logDelta: String?
+        let nextOffset: UInt64?
+    }
+
     private var monitorTask: Task<Void, Never>?
     private var stopping = false
 
     var onLog: ((String) -> Void)?
     var onUnexpectedStop: ((String) -> Void)?
 
-    private static func findResource(named name: String) -> URL? {
+    static func findResource(named name: String) -> URL? {
         if let url = Bundle.main.url(forResource: name, withExtension: nil) {
             return url
         }
@@ -25,45 +77,159 @@ final class TunnelHelperClient: @unchecked Sendable {
         return nil
     }
 
-    func start(socksPort: UInt16, vpsIP: String, ipv6TcpEnabled: Bool = true) async throws -> String {
-        guard let hevUrl = TunnelHelperClient.findResource(named: "hev-socks5-tunnel"),
-              let helperUrl = TunnelHelperClient.findResource(named: "vpn-helper.sh") else {
+    private static func sha256Hex(of url: URL) -> String {
+        guard let data = try? Data(contentsOf: url) else { return "" }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func daemonStatus() -> PrivilegedHelperStatus {
+        guard FileManager.default.fileExists(atPath: socketPath),
+              let info = try? sendSocketRequest(DaemonRequest(cmd: "info")),
+              info.ok else {
+            return FileManager.default.fileExists(atPath: plistPath)
+                ? .needsUpdate("daemon not running")
+                : .notInstalled
+        }
+        guard info.version == expectedVersion else {
+            return .needsUpdate("protocol mismatch")
+        }
+        if let hevUrl = findResource(named: "hev-socks5-tunnel"),
+           info.hevSha256 != sha256Hex(of: hevUrl) {
+            return .needsUpdate("tunnel binary updated")
+        }
+        if let shUrl = findResource(named: "vpn-helper.sh"),
+           info.helperShSha256 != sha256Hex(of: shUrl) {
+            return .needsUpdate("helper script updated")
+        }
+        return .installedAndCurrent
+    }
+
+    static func installOrUpdateDaemon() async throws {
+        guard let helperExe = findResource(named: "SwiftSshVPNHelper"),
+              let hevBin = findResource(named: "hev-socks5-tunnel"),
+              let helperSh = findResource(named: "vpn-helper.sh") else {
             throw NSError(
                 domain: "TunnelHelperClient",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Bundled hev-socks5-tunnel or vpn-helper.sh resource not found"]
+                userInfo: [NSLocalizedDescriptionKey: "Bundled SwiftSshVPNHelper, hev-socks5-tunnel, or vpn-helper.sh not found"]
             )
         }
 
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("swiftsshvpn-\(getuid())-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.controlDir = dir
+        let plistContent = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>\(daemonLabel)</string>
+            <key>ProgramArguments</key>
+            <array>
+                <string>\(installDir)/SwiftSshVPNHelper</string>
+                <string>--daemon</string>
+            </array>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>KeepAlive</key>
+            <true/>
+            <key>StandardOutPath</key>
+            <string>/var/log/swiftsshvpn-helper.log</string>
+            <key>StandardErrorPath</key>
+            <string>/var/log/swiftsshvpn-helper.log</string>
+        </dict>
+        </plist>
+        """
 
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let cmd = [
-            "/bin/bash",
-            shellEscape(helperUrl.path),
-            shellEscape(hevUrl.path),
-            "\(socksPort)",
-            shellEscape(vpsIP),
-            shellEscape(dir.path),
-            "\(pid)",
-            ipv6TcpEnabled ? "1" : "0"
-        ].joined(separator: " ") + " >/dev/null 2>&1 </dev/null &"
+        let tmpPlist = FileManager.default.temporaryDirectory
+            .appendingPathComponent("com.swiftsshvpn.helper.\(UUID().uuidString.prefix(6)).plist")
+        try plistContent.write(to: tmpPlist, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tmpPlist) }
 
-        let appleScript = "do shell script \"\(appleScriptEscape(cmd))\" with administrator privileges"
+        let shellCmd = """
+        /bin/launchctl bootout system/\(daemonLabel) >/dev/null 2>&1 || true; \
+        /bin/mkdir -p \(shellEscape(installDir)) && \
+        /bin/chmod 755 \(shellEscape(installDir)) && \
+        /usr/sbin/chown root:wheel \(shellEscape(installDir)) && \
+        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(helperExe.path)) \(shellEscape("\(installDir)/SwiftSshVPNHelper")) && \
+        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(hevBin.path)) \(shellEscape("\(installDir)/hev-socks5-tunnel")) && \
+        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(helperSh.path)) \(shellEscape("\(installDir)/vpn-helper.sh")) && \
+        /usr/bin/install -m 644 -o root -g wheel \(shellEscape(tmpPlist.path)) \(shellEscape(plistPath)) && \
+        /bin/launchctl bootstrap system \(shellEscape(plistPath)) && \
+        /bin/launchctl kickstart -k system/\(daemonLabel)
+        """
+
+        let appleScript = "do shell script \"\(appleScriptEscape(shellCmd))\" with administrator privileges"
         try await runOsascript(appleScript)
 
-        // Wait for helper to write `running:<utunN>` or `error:<reason>`
-        let statusFile = dir.appendingPathComponent("status")
+        let deadline = Date().addingTimeInterval(5.0)
+        while Date() < deadline {
+            if daemonStatus().isReady {
+                return
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        throw NSError(
+            domain: "TunnelHelperClient",
+            code: 5,
+            userInfo: [NSLocalizedDescriptionKey: "Privileged helper installed but did not respond on socket"]
+        )
+    }
+
+    static func uninstallDaemon() async throws {
+        let shellCmd = """
+        /bin/launchctl bootout system/\(daemonLabel) >/dev/null 2>&1 || true; \
+        /bin/rm -f \(shellEscape(plistPath)) \(shellEscape(socketPath)); \
+        /bin/rm -rf \(shellEscape(installDir)) /var/run/swiftsshvpn
+        """
+        let appleScript = "do shell script \"\(appleScriptEscape(shellCmd))\" with administrator privileges"
+        try await runOsascript(appleScript)
+    }
+
+    func start(
+        socksPort: UInt16,
+        vpsIP: String,
+        ipv6TcpEnabled: Bool = true,
+        bypassCidrs: [String] = [],
+        proxyCidrs: [String] = []
+    ) async throws -> String {
+        stopping = false
+        if !Self.daemonStatus().isReady {
+            onLog?("[helper] Installing/updating privileged LaunchDaemon helper (one-time admin prompt)...")
+            try await Self.installOrUpdateDaemon()
+        }
+
+        let startResp = try Self.sendSocketRequest(
+            DaemonRequest(
+                cmd: "start",
+                socksPort: Int(socksPort),
+                vpsIP: vpsIP,
+                ipv6TcpEnabled: ipv6TcpEnabled,
+                bypassCidrs: bypassCidrs,
+                proxyCidrs: proxyCidrs
+            )
+        )
+        guard startResp.ok else {
+            throw NSError(
+                domain: "TunnelHelperClient",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: startResp.error ?? "Failed to start privileged helper"]
+            )
+        }
+
+        var logOffset: UInt64 = 0
         let deadline = Date().addingTimeInterval(15)
         while Date() < deadline {
-            if let text = try? String(contentsOf: statusFile, encoding: .utf8)
-                .trimmingCharacters(in: .whitespacesAndNewlines) {
+            let poll = try Self.sendSocketRequest(DaemonRequest(cmd: "poll", offset: logOffset))
+            if let delta = poll.logDelta, !delta.isEmpty {
+                for line in delta.split(separator: "\n") {
+                    onLog?(String(line))
+                }
+            }
+            logOffset = poll.nextOffset ?? logOffset
+
+            if let text = poll.status?.trimmingCharacters(in: .whitespacesAndNewlines) {
                 if text.hasPrefix("running:") {
                     let iface = String(text.dropFirst("running:".count))
-                    startMonitor(dir: dir)
+                    startMonitor(initialOffset: logOffset)
                     return iface
                 }
                 if text.hasPrefix("error:") {
@@ -87,58 +253,29 @@ final class TunnelHelperClient: @unchecked Sendable {
         stopping = true
         monitorTask?.cancel()
         monitorTask = nil
-        guard let dir = controlDir else { return }
-        let stopFile = dir.appendingPathComponent("stop")
-        FileManager.default.createFile(atPath: stopFile.path, contents: Data())
-
-        let statusFile = dir.appendingPathComponent("status")
-        Task.detached { [weak self] in
-            let deadline = Date().addingTimeInterval(3.0)
-            while Date() < deadline {
-                let status = (try? String(contentsOf: statusFile, encoding: .utf8))?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if status == "stopped" || status == nil {
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-            try? FileManager.default.removeItem(at: dir)
-            self?.controlDir = nil
-        }
+        _ = try? Self.sendSocketRequest(DaemonRequest(cmd: "stop"))
     }
 
-    private func startMonitor(dir: URL) {
+    private func startMonitor(initialOffset: UInt64) {
         monitorTask?.cancel()
-        let statusFile = dir.appendingPathComponent("status")
-        let logFile = dir.appendingPathComponent("helper.log")
-        var lastLogOffset: UInt64 = 0
+        var lastOffset = initialOffset
 
         monitorTask = Task.detached { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 guard let self, !Task.isCancelled else { return }
 
-                if let handle = try? FileHandle(forReadingFrom: logFile) {
-                    let fileSize = (try? handle.seekToEnd()) ?? 0
-                    if fileSize < lastLogOffset {
-                        lastLogOffset = 0
-                    }
-                    if fileSize > lastLogOffset {
-                        try? handle.seek(toOffset: lastLogOffset)
-                        if let deltaData = try? handle.readToEnd(), !deltaData.isEmpty,
-                           let delta = String(data: deltaData, encoding: .utf8) {
-                            lastLogOffset += UInt64(deltaData.count)
-                            for line in delta.split(separator: "\n") {
-                                self.onLog?(String(line))
-                            }
+                if let poll = try? Self.sendSocketRequest(DaemonRequest(cmd: "poll", offset: lastOffset)) {
+                    if let delta = poll.logDelta, !delta.isEmpty {
+                        for line in delta.split(separator: "\n") {
+                            self.onLog?(String(line))
                         }
                     }
-                    try? handle.close()
-                }
+                    lastOffset = poll.nextOffset ?? lastOffset
 
-                if let status = try? String(contentsOf: statusFile, encoding: .utf8)
-                    .trimmingCharacters(in: .whitespacesAndNewlines) {
-                    if !self.stopping && (status == "stopped" || status.hasPrefix("error:")) {
+                    if let status = poll.status?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !self.stopping,
+                       (status == "stopped" || status.hasPrefix("error:")) {
                         self.onUnexpectedStop?(status)
                         return
                     }
@@ -147,7 +284,66 @@ final class TunnelHelperClient: @unchecked Sendable {
         }
     }
 
-    private func runOsascript(_ script: String) async throws {
+    private static func sendSocketRequest(_ req: DaemonRequest) throws -> DaemonResponse {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "TunnelHelperClient", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Unix socket creation failed"])
+        }
+        defer { Darwin.close(fd) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        _ = socketPath.withCString { cstr in
+            withUnsafeMutablePointer(to: &addr.sun_path.0) { dst in
+                strncpy(dst, cstr, maxLen - 1)
+            }
+        }
+
+        let connRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connRes == 0 else {
+            throw NSError(domain: "TunnelHelperClient", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Helper daemon unavailable (errno \(errno))"])
+        }
+
+        var encoded = try JSONEncoder().encode(req)
+        encoded.append(0x0a)
+        var sent = 0
+        encoded.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            while sent < encoded.count {
+                let w = Darwin.write(fd, base.advanced(by: sent), encoded.count - sent)
+                if w > 0 { sent += w }
+                else if errno == EINTR { continue }
+                else { break }
+            }
+        }
+
+        var responseData = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if n > 0 {
+                responseData.append(contentsOf: buf[..<n])
+                if responseData.contains(0x0a) { break }
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        if let nl = responseData.firstIndex(of: 0x0a) {
+            responseData = responseData[..<nl]
+        }
+        return try JSONDecoder().decode(DaemonResponse.self, from: responseData)
+    }
+
+    private static func runOsascript(_ script: String) async throws {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             DispatchQueue.global(qos: .userInitiated).async {
                 let proc = Process()
@@ -173,11 +369,11 @@ final class TunnelHelperClient: @unchecked Sendable {
         }
     }
 
-    private func shellEscape(_ s: String) -> String {
+    private static func shellEscape(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    private func appleScriptEscape(_ s: String) -> String {
+    private static func appleScriptEscape(_ s: String) -> String {
         s.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
