@@ -34,6 +34,9 @@ DNS_CHANGED=0
 ROUTES6_ADDED=0
 IFSCOPE6_ROUTES_ADDED=0
 CLEANED=0
+TAILSCALE_BIN=""
+TAILSCALE_UID="$(/bin/ps -o uid= -p "$APP_PID" 2>/dev/null | /usr/bin/tr -d ' ' || true)"
+TAILSCALE_DNS_MANAGED=0
 
 CUR_IFACE=""
 CUR_GATEWAY=""
@@ -82,6 +85,80 @@ resolve_physical_network() {
             fi
         done < <(/usr/sbin/networksetup -listnetworkserviceorder 2>/dev/null)
         CUR_SERVICE="$svc"
+    fi
+}
+
+find_tailscale_bin() {
+    local candidate
+    for candidate in \
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale" \
+        "/usr/local/bin/tailscale" \
+        "/opt/homebrew/bin/tailscale"; do
+        if [ -x "$candidate" ]; then
+            TAILSCALE_BIN="$candidate"
+            return 0
+        fi
+    done
+    candidate="$(PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" command -v tailscale 2>/dev/null || true)"
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+        TAILSCALE_BIN="$candidate"
+        return 0
+    fi
+    return 1
+}
+
+run_tailscale() {
+    local out=""
+    [ -n "$TAILSCALE_BIN" ] || return 1
+    if out="$("$TAILSCALE_BIN" "$@" 2>/dev/null)"; then
+        [ -n "$out" ] && printf '%s\n' "$out"
+        return 0
+    fi
+    if [ -n "$TAILSCALE_UID" ] && [ "$TAILSCALE_UID" != "0" ]; then
+        if out="$(/bin/launchctl asuser "$TAILSCALE_UID" "$TAILSCALE_BIN" "$@" 2>/dev/null)"; then
+            [ -n "$out" ] && printf '%s\n' "$out"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+disable_tailscale_magicdns_if_active() {
+    local status_json prefs_json
+    if ! /usr/bin/pgrep -qf '[Tt]ailscale|io\.tailscale\.ipn'; then
+        return 0
+    fi
+    if ! find_tailscale_bin; then
+        return 0
+    fi
+    status_json="$(run_tailscale status --json || true)"
+    if ! printf '%s\n' "$status_json" | /usr/bin/grep -qE '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
+        return 0
+    fi
+    prefs_json="$(run_tailscale debug prefs || true)"
+    if printf '%s\n' "$prefs_json" | /usr/bin/grep -qE '^[[:space:]]*"CorpDNS"[[:space:]]*:[[:space:]]*true([[:space:]]*,|[[:space:]]*$)'; then
+        if run_tailscale set --accept-dns=false >/dev/null; then
+            TAILSCALE_DNS_MANAGED=1
+            echo "[helper] Temporarily disabled Tailscale MagicDNS (--accept-dns=false) to prevent en0 DNS poisoning; will restore on disconnect"
+        else
+            echo "[helper] Warning: detected active Tailscale MagicDNS but failed to set --accept-dns=false"
+        fi
+    else
+        echo "[helper] Tailscale MagicDNS already disabled; leaving unchanged"
+    fi
+}
+
+restore_tailscale_magicdns() {
+    if [ "$TAILSCALE_DNS_MANAGED" -ne 1 ]; then
+        return 0
+    fi
+    TAILSCALE_DNS_MANAGED=0
+    if run_tailscale set --accept-dns=true >/dev/null; then
+        /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+        /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+        echo "[helper] Restored Tailscale MagicDNS (--accept-dns=true)"
+    else
+        echo "[helper] Warning: failed to restore Tailscale MagicDNS (--accept-dns=true)"
     fi
 }
 
@@ -136,6 +213,14 @@ apply_physical_bindings() {
         IFSCOPE6_ROUTES_ADDED=1
     fi
 
+    # Prevent mDNSResponder (scoped en0 queries) or any IP_BOUND_IF($IFACE) socket from sending
+    # plaintext UDP/53 to public DNS over the physical NIC, which causes GFW DNS poisoning.
+    local dns_ip
+    for dns_ip in 1.1.1.1 8.8.8.8 1.0.0.1 8.8.4.4; do
+        /sbin/route -n add -ifscope "$IFACE" -host "$dns_ip" -interface "$IFACE" -reject >/dev/null 2>&1 || \
+        /sbin/route -n add -ifscope "$IFACE" -host "$dns_ip" 127.0.0.1 -reject >/dev/null 2>&1 || true
+    done
+
     if [ -n "$SERVICE" ]; then
         /usr/sbin/networksetup -setdnsservers "$SERVICE" 1.1.1.1 8.8.8.8 >/dev/null 2>&1 && DNS_CHANGED=1
         /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
@@ -144,6 +229,13 @@ apply_physical_bindings() {
 }
 
 remove_physical_bindings() {
+    local dns_ip
+    if [ -n "$IFACE" ]; then
+        for dns_ip in 1.1.1.1 8.8.8.8 1.0.0.1 8.8.4.4; do
+            /sbin/route -n delete -ifscope "$IFACE" -host "$dns_ip" >/dev/null 2>&1 || true
+        done
+    fi
+
     if [ "$IFSCOPE_ROUTES_ADDED" -eq 1 ] && [ -n "$IFACE" ]; then
         /sbin/route -n delete -ifscope "$IFACE" -net 0.0.0.0/1 >/dev/null 2>&1 || true
         /sbin/route -n delete -ifscope "$IFACE" -net 128.0.0.0/1 >/dev/null 2>&1 || true
@@ -204,7 +296,13 @@ cleanup() {
         /sbin/route -n delete -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
     fi
 
+    if [ -n "$UTUN_IF" ]; then
+        /sbin/route -n delete -host 1.1.1.1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
+        /sbin/route -n delete -host 8.8.8.8 -interface "$UTUN_IF" >/dev/null 2>&1 || true
+    fi
+
     remove_physical_bindings
+    restore_tailscale_magicdns
 
     if [ -n "$HEV_PID" ] && kill -0 "$HEV_PID" 2>/dev/null; then
         kill -TERM "$HEV_PID" 2>/dev/null || true
@@ -282,6 +380,7 @@ fi
 
 echo "[helper] utun interface up: $UTUN_IF"
 
+disable_tailscale_magicdns_if_active
 apply_physical_bindings
 
 # Split default routes (0/1 + 128/1) keep the underlying default route intact as a safety net
@@ -292,6 +391,9 @@ else
     echo "error:Failed to add utun split routes for $UTUN_IF" > "$STATUS_FILE"
     exit 1
 fi
+
+/sbin/route -n add -host 1.1.1.1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
+/sbin/route -n add -host 8.8.8.8 -interface "$UTUN_IF" >/dev/null 2>&1 || true
 
 /sbin/route -n add -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
 /sbin/route -n add -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1

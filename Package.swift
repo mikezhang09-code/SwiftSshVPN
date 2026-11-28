@@ -23,7 +23,8 @@ let package = Package(
             ],
             resources: [
                 .copy("Resources/hev-socks5-tunnel"),
-                .copy("Resources/vpn-helper.sh")
+                .copy("Resources/vpn-helper.sh"),
+                .copy("Resources/AppIcon.icns")
             ]
         ),
         .testTarget(

@@ -26,6 +26,7 @@ if [ -d "$BUNDLE_PATH" ]; then
 fi
 cp "$ROOT_DIR/Sources/SwiftSshVPN/Resources/hev-socks5-tunnel" "$RESOURCES_DIR/hev-socks5-tunnel"
 cp "$ROOT_DIR/Sources/SwiftSshVPN/Resources/vpn-helper.sh" "$RESOURCES_DIR/vpn-helper.sh"
+cp "$ROOT_DIR/Sources/SwiftSshVPN/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 chmod +x "$RESOURCES_DIR/hev-socks5-tunnel" "$RESOURCES_DIR/vpn-helper.sh"
 
 cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
@@ -37,6 +38,8 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>SwiftSshVPN</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.swiftsshvpn.macos</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -60,5 +63,6 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 EOF
 
 codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true
 
 echo "Built app at: $APP_DIR"

@@ -4,10 +4,76 @@ import AppKit
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var vpnManager: VPNManager?
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns")
+            ?? Bundle.module.url(forResource: "AppIcon", withExtension: "icns"),
+           let icon = NSImage(contentsOf: iconURL) {
+            NSApplication.shared.applicationIconImage = icon
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
             vpnManager?.disconnectSync()
         }
+    }
+}
+
+private enum MenuBarIcon {
+    static let disconnected = makeIcon(connected: false)
+    static let connected = makeIcon(connected: true)
+
+    private static func makeIcon(connected: Bool) -> NSImage {
+        let img = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { _ in
+            NSColor.black.set()
+
+            // Sharp Swift-wing ">" chevron matching the AppIcon emblem
+            let wing = NSBezierPath()
+            wing.move(to: NSPoint(x: 2.0, y: 3.6))
+            wing.line(to: NSPoint(x: 6.8, y: 5.5))
+            wing.line(to: NSPoint(x: 9.8, y: 8.7))
+            wing.line(to: NSPoint(x: 3.2, y: 14.3))
+            wing.line(to: NSPoint(x: 7.0, y: 8.8))
+            wing.line(to: NSPoint(x: 3.5, y: 7.2))
+            wing.line(to: NSPoint(x: 5.2, y: 6.9))
+            wing.close()
+            if connected {
+                wing.fill()
+            } else {
+                wing.lineWidth = 1.25
+                wing.lineJoinStyle = .round
+                wing.stroke()
+            }
+
+            // Slanted tunnel beam "_" matching the AppIcon cyan underscore
+            let beam = NSBezierPath()
+            beam.move(to: NSPoint(x: 9.2, y: 12.1))
+            beam.line(to: NSPoint(x: 16.0, y: 12.1))
+            beam.line(to: NSPoint(x: 14.9, y: 14.1))
+            beam.line(to: NSPoint(x: 8.1, y: 14.1))
+            beam.close()
+            if connected {
+                beam.fill()
+                let pulse = NSBezierPath()
+                pulse.lineWidth = 1.4
+                pulse.lineCapStyle = .round
+                pulse.appendArc(
+                    withCenter: NSPoint(x: 9.0, y: 9.0),
+                    radius: 6.6,
+                    startAngle: -68,
+                    endAngle: 12,
+                    clockwise: false
+                )
+                pulse.stroke()
+            } else {
+                beam.lineWidth = 1.15
+                beam.lineJoinStyle = .round
+                beam.stroke()
+            }
+            return true
+        }
+        img.isTemplate = true
+        return img
     }
 }
 
@@ -42,7 +108,7 @@ struct SwiftSshVPNApp: App {
         MenuBarExtra {
             MenuBarView(store: store, vpn: vpn)
         } label: {
-            Image(systemName: vpn.state.isConnected ? "lock.shield.fill" : "shield")
+            Image(nsImage: vpn.state.isConnected ? MenuBarIcon.connected : MenuBarIcon.disconnected)
         }
         .menuBarExtraStyle(.window)
     }
