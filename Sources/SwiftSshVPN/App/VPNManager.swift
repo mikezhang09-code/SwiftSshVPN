@@ -233,7 +233,18 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let keyPath: String?
         let secret: String?
         let allowPubkeyAgent: Bool
-        let strictHostKeyChecking: Bool
+        let hostKeyChecking: HostKeyChecking
+        /// Read the host key and get the user's approval before OpenSSH connects.
+        let needsHostKeyApproval: Bool
+    }
+
+    /// Credentials usable for a direct OpenSSH connection, plus whether the libssh2/CSSH
+    /// fallback could authenticate with the same inputs (it cannot use agent or FIDO keys).
+    private struct DirectCredentials {
+        let keyPath: String?
+        let secret: String?
+        let allowPubkeyAgent: Bool
+        let fallbackCanAuthenticate: Bool
     }
 
     private struct ActiveOpenSshConfig {
@@ -242,7 +253,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let username: String
         let keyPath: String?
         let secret: String?
-        let strictHostKeyChecking: Bool
+        let hostKeyChecking: HostKeyChecking
         let forceIPv4: Bool
         let allowPubkeyAgent: Bool
         let poolSize: Int
@@ -250,87 +261,158 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let identityAgent: String
     }
 
+    /// Resolves which credentials a direct OpenSSH connection would use, independent of host-key
+    /// trust. Returns nil when no credential can authenticate non-interactively.
+    private func directCredentials(for profile: VPNProfile, hasJump: Bool, hasAgent: Bool) -> DirectCredentials? {
+        switch profile.authMode {
+        case .password:
+            let pw = store.password(for: profile)
+            guard !pw.isEmpty else { return nil }
+            return DirectCredentials(keyPath: nil, secret: pw, allowPubkeyAgent: false, fallbackCanAuthenticate: true)
+
+        case .sshKey:
+            let passphrase = store.passphrase(for: profile)
+
+            if !profile.privateKeyPath.isEmpty {
+                let keyPath = SshConfigParser.expandPath(profile.privateKeyPath)
+                guard FileManager.default.fileExists(atPath: keyPath) else {
+                    // Configured key is gone; an agent or the jump host may still carry the auth.
+                    guard hasAgent || hasJump else { return nil }
+                    return DirectCredentials(keyPath: nil, secret: nil, allowPubkeyAgent: true, fallbackCanAuthenticate: false)
+                }
+                let isSk = SshKeyDiscovery.isSecurityKeyFile(path: keyPath)
+                let needsPassphrase = SshKeyDiscovery.keyFileRequiresPassphrase(path: keyPath)
+                let agentAvailable = hasAgent || SshKeyDiscovery.detectedAgentSocket() != nil
+                // A locked key with neither a stored passphrase nor an agent cannot be used here.
+                if !isSk && !hasJump && passphrase.isEmpty && needsPassphrase && !agentAvailable {
+                    return nil
+                }
+                return DirectCredentials(
+                    keyPath: keyPath,
+                    secret: passphrase.isEmpty ? nil : passphrase,
+                    allowPubkeyAgent: hasAgent,
+                    fallbackCanAuthenticate: !isSk && (!needsPassphrase || !passphrase.isEmpty)
+                )
+            }
+
+            if hasAgent || SshKeyDiscovery.detectedAgentSocket() != nil {
+                return DirectCredentials(keyPath: nil, secret: nil, allowPubkeyAgent: true, fallbackCanAuthenticate: false)
+            }
+
+            if let first = SshKeyDiscovery.discoverPrivateKeys().first {
+                guard FileManager.default.fileExists(atPath: first) else { return nil }
+                let isSk = SshKeyDiscovery.isSecurityKeyFile(path: first)
+                let needsPassphrase = SshKeyDiscovery.keyFileRequiresPassphrase(path: first)
+                if !isSk && !hasJump && passphrase.isEmpty && needsPassphrase {
+                    return nil
+                }
+                return DirectCredentials(
+                    keyPath: first,
+                    secret: passphrase.isEmpty ? nil : passphrase,
+                    allowPubkeyAgent: false,
+                    fallbackCanAuthenticate: !isSk && (!needsPassphrase || !passphrase.isEmpty)
+                )
+            }
+
+            if hasJump {
+                return DirectCredentials(keyPath: nil, secret: nil, allowPubkeyAgent: true, fallbackCanAuthenticate: false)
+            }
+            return nil
+        }
+    }
+
     private func directOpenSshCandidate(for profile: VPNProfile) -> DirectOpenSshCandidate? {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/ssh") else { return nil }
         let hasJump = !profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasAgent = !profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-        let knownHosts = [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]
+        guard let creds = directCredentials(for: profile, hasJump: hasJump, hasAgent: hasAgent) else { return nil }
+
         let isKnown = SshKeyDiscovery.isHostKnown(
             hostname: profile.hostname,
             port: profile.port,
-            knownHostsFiles: knownHosts
+            knownHostsFiles: [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]
         )
 
-        switch profile.authMode {
-        case .password:
-            let pw = store.password(for: profile)
-            guard !pw.isEmpty else { return nil }
-            if !hasJump && !isKnown { return nil }
-            return DirectOpenSshCandidate(
-                keyPath: nil,
-                secret: pw,
-                allowPubkeyAgent: false,
-                strictHostKeyChecking: !hasJump
-            )
-        case .sshKey:
-            let passphrase = store.passphrase(for: profile)
-            if !profile.privateKeyPath.isEmpty {
-                let keyPath = SshConfigParser.expandPath(profile.privateKeyPath)
-                guard FileManager.default.fileExists(atPath: keyPath) else {
-                    if hasAgent || hasJump {
-                        return DirectOpenSshCandidate(keyPath: nil, secret: nil, allowPubkeyAgent: true, strictHostKeyChecking: false)
-                    }
-                    return nil
-                }
-                let isSk = SshKeyDiscovery.isSecurityKeyFile(path: keyPath)
-                if !hasJump && !hasAgent && !isSk {
-                    if !isKnown { return nil }
-                    if passphrase.isEmpty && SshKeyDiscovery.keyFileRequiresPassphrase(path: keyPath) && SshKeyDiscovery.detectedAgentSocket() == nil {
-                        return nil
-                    }
-                }
-                return DirectOpenSshCandidate(
-                    keyPath: keyPath,
-                    secret: passphrase.isEmpty ? nil : passphrase,
-                    allowPubkeyAgent: hasAgent,
-                    strictHostKeyChecking: !hasJump && !hasAgent && !isSk
-                )
-            }
-            if hasAgent || SshKeyDiscovery.detectedAgentSocket() != nil {
-                return DirectOpenSshCandidate(
-                    keyPath: nil,
-                    secret: nil,
-                    allowPubkeyAgent: true,
-                    strictHostKeyChecking: !hasJump && !hasAgent
-                )
-            }
-            if let first = SshKeyDiscovery.discoverPrivateKeys().first {
-                guard FileManager.default.fileExists(atPath: first) else { return nil }
-                let isSk = SshKeyDiscovery.isSecurityKeyFile(path: first)
-                if !hasJump && !isSk {
-                    if !isKnown { return nil }
-                    if passphrase.isEmpty && SshKeyDiscovery.keyFileRequiresPassphrase(path: first) {
-                        return nil
-                    }
-                }
-                return DirectOpenSshCandidate(
-                    keyPath: first,
-                    secret: passphrase.isEmpty ? nil : passphrase,
-                    allowPubkeyAgent: false,
-                    strictHostKeyChecking: !hasJump && !isSk
-                )
-            }
-            if hasJump {
-                return DirectOpenSshCandidate(keyPath: nil, secret: nil, allowPubkeyAgent: true, strictHostKeyChecking: false)
-            }
+        // One trust decision for every authentication path, so agent and FIDO profiles no longer
+        // record an unknown host key without showing the user its fingerprint.
+        switch HostKeyPolicy.decide(
+            isTargetKnown: isKnown,
+            hasProxyJump: hasJump,
+            fallbackCanAuthenticate: creds.fallbackCanAuthenticate,
+            alreadyVerifiedThisSession: false
+        ) {
+        case .deferToFallbackPrompt:
             return nil
+
+        case .start(let checking):
+            if checking == .acceptNew {
+                appendLog("[ssh] WARNING: \(profile.hostname) is not in known_hosts and its key cannot be read through the jump host; OpenSSH will record it on first use")
+            }
+            return DirectOpenSshCandidate(
+                keyPath: creds.keyPath,
+                secret: creds.secret,
+                allowPubkeyAgent: creds.allowPubkeyAgent,
+                hostKeyChecking: checking,
+                needsHostKeyApproval: false
+            )
+
+        case .scanAndApprove:
+            return DirectOpenSshCandidate(
+                keyPath: creds.keyPath,
+                secret: creds.secret,
+                allowPubkeyAgent: creds.allowPubkeyAgent,
+                hostKeyChecking: .strict,
+                needsHostKeyApproval: true
+            )
+        }
+    }
+
+    /// Reads the target's host key with `ssh-keyscan` and asks the user to approve its fingerprint
+    /// before OpenSSH connects. Returns the checking mode to use, or nil if the user declined.
+    private func approveScannedHostKey(hostname: String, port: Int) async -> HostKeyChecking? {
+        guard let scanned = await HostKeyScanner.scan(hostname: hostname, port: port) else {
+            appendLog("[ssh] WARNING: could not read the host key for \(hostname):\(port) with ssh-keyscan; OpenSSH will record it on first use")
+            return .acceptNew
+        }
+
+        appendLog("[ssh] \(hostname):\(port) offered \(scanned.keyType) key \(scanned.fingerprint)")
+        let approved = await verifyHostKey(
+            hostname: hostname,
+            port: port,
+            fingerprint: scanned.fingerprint,
+            mismatch: false
+        )
+        guard approved else {
+            appendLog("[ssh] Host key for \(hostname):\(port) was rejected")
+            return nil
+        }
+
+        do {
+            try HostKeyScanner.persist(knownHostsLine: scanned.knownHostsLine, to: store.knownHostsPath)
+            appendLog("[ssh] Host key approved and saved to \(store.knownHostsPath)")
+            return .strict
+        } catch {
+            appendLog("[ssh] Host key approved but could not be saved (\(error.localizedDescription)); trusting it for this session only")
+            return .acceptNew
         }
     }
 
     private func connectDirectOpenSsh(profile: VPNProfile, candidate: DirectOpenSshCandidate, attemptId: UUID) async {
         let cleanHost = profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanUser = profile.username.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var hostKeyChecking = candidate.hostKeyChecking
+        if candidate.needsHostKeyApproval {
+            state = .connecting("Verifying host key for \(cleanHost)...")
+            guard let approved = await approveScannedHostKey(hostname: cleanHost, port: profile.port) else {
+                guard connectionAttemptId == attemptId else { return }
+                disconnectSync(nextState: .error("Host key for \(cleanHost) was not approved"))
+                return
+            }
+            guard connectionAttemptId == attemptId else { return }
+            hostKeyChecking = approved
+        }
 
         state = .connecting("Starting OpenSSH tunnel pool...")
         let resolvedIP = await resolveRemoteIP(hostname: cleanHost)
@@ -343,7 +425,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             username: cleanUser,
             keyPath: candidate.keyPath,
             secret: candidate.secret,
-            strictHostKeyChecking: candidate.strictHostKeyChecking,
+            hostKeyChecking: hostKeyChecking,
             forceIPv4: isIPv4,
             allowPubkeyAgent: candidate.allowPubkeyAgent,
             poolSize: max(1, min(4, profile.sshPoolSize)),
@@ -566,7 +648,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             keyPath: config.keyPath,
             secret: config.secret,
             knownHostsFiles: knownHosts,
-            strictHostKeyChecking: config.strictHostKeyChecking,
+            hostKeyChecking: config.hostKeyChecking,
             forceIPv4: config.forceIPv4,
             enableControlMaster: isPrimary,
             allowPubkeyAgent: config.allowPubkeyAgent,
@@ -866,7 +948,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 username: profile.username.trimmingCharacters(in: .whitespacesAndNewlines),
                 keyPath: session.authenticatedKeyPath,
                 secret: session.authenticatedSecret,
-                strictHostKeyChecking: false,
+                // CSSH has already verified this host's key and persisted it (HostKeyPolicy's
+                // `alreadyVerifiedThisSession` case), so OpenSSH must require that key rather
+                // than silently recording whatever it is offered now.
+                hostKeyChecking: .strict,
                 forceIPv4: Self.isIPv4Address(remoteIP),
                 allowPubkeyAgent: false,
                 poolSize: max(1, min(4, profile.sshPoolSize)),
@@ -1069,6 +1154,24 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 guard snapshot != previous else { return }
                 self.lastPathSnapshot = snapshot
                 self.appendLog("[Network] Path changed (\(snapshot.summary))")
+
+                // System Proxy mode configures per-service settings, so a newly joined or
+                // newly primary service would otherwise carry no proxy and egress directly.
+                if self.systemProxyActive, snapshot.isUp,
+                   let profile = self.activeProfile,
+                   let socksPort = self.socksServer?.port,
+                   let httpPort = self.activeHttpPort {
+                    let added = self.systemProxyManager.reapplyToNewServices(
+                        socksPort: socksPort,
+                        httpPort: UInt16(clamping: httpPort),
+                        bypassLAN: profile.bypassLAN,
+                        customBypassCIDRs: profile.customBypassCIDRs
+                    )
+                    if !added.isEmpty {
+                        self.appendLog("[System Proxy] Extended proxy settings to \(added.joined(separator: ", "))")
+                    }
+                }
+
                 guard snapshot.isUp,
                       self.activeProfile?.autoReconnect == true,
                       let cfg = self.activeOpenSshConfig,

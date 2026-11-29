@@ -273,9 +273,11 @@ final class UdpgwRelayClient: @unchecked Sendable {
                 }
                 switch result {
                 case .success(let (connectedStream, leftover)):
+                    pool.recordDialSuccess(on: socksPort)
                     self.flowLease = pool.beginFlow(on: socksPort)
                     self.activatePosixStream(connectedStream, leftover: leftover, logActivation: isInitialProbe)
                 case .failure:
+                    pool.recordDialFailure(on: socksPort)
                     if isInitialProbe {
                         self.transport.log("[UDP] No udpgw relay on 127.0.0.1:\(self.udpgwPort); using DNS-only UDP (TCP fallback active)")
                     }

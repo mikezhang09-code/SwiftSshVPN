@@ -206,55 +206,29 @@ private func ensureRootRunDirectory() throws -> String {
 private func handleClient(fd: Int32, state: HelperDaemonState) {
     defer { Darwin.close(fd) }
 
+    // Must precede any read: without kernel I/O timeouts a peer that connects and stays silent
+    // blocks in `read` forever and holds this handler's thread.
+    HelperSocket.applyIoTimeouts(fd: fd)
+
     guard let creds = peerCredentials(fd: fd) else {
         let err = HelperResponse(ok: false, error: "Unauthorized socket peer")
         if let data = try? JSONEncoder().encode(err) {
-            var line = data
-            line.append(0x0a)
-            _ = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, line.count) }
+            HelperSocket.writeResponseLine(fd: fd, payload: data)
         }
         return
     }
 
-    var reqData = Data()
-    var buf = [UInt8](repeating: 0, count: 8192)
-    let readDeadline = Date().addingTimeInterval(2.0)
-    while Date() < readDeadline && reqData.count < 2_097_152 {
-        let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
-        if n > 0 {
-            reqData.append(contentsOf: buf[..<n])
-            if reqData.contains(0x0a) { break }
-        } else if n == 0 {
-            break
-        } else if errno == EINTR {
-            continue
-        } else {
-            break
-        }
-    }
-
-    if let nl = reqData.firstIndex(of: 0x0a) {
-        reqData = reqData[..<nl]
+    guard let reqData = HelperSocket.readRequestLine(
+        fd: fd,
+        deadline: Date().addingTimeInterval(HelperSocket.requestDeadlineSeconds)
+    ) else {
+        fputs("[helper] dropped stalled or oversized request from uid=\(creds.uid) pid=\(creds.pid)\n", stderr)
+        return
     }
 
     let resp = dispatch(requestData: reqData, peer: creds, state: state)
     if let encoded = try? JSONEncoder().encode(resp) {
-        var out = encoded
-        out.append(0x0a)
-        var sent = 0
-        out.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            while sent < out.count {
-                let w = Darwin.write(fd, base.advanced(by: sent), out.count - sent)
-                if w > 0 {
-                    sent += w
-                } else if errno == EINTR {
-                    continue
-                } else {
-                    break
-                }
-            }
-        }
+        HelperSocket.writeResponseLine(fd: fd, payload: encoded)
     }
 }
 
@@ -418,6 +392,10 @@ private func runDaemon() -> Never {
         exit(1)
     }
 
+    // Bounds in-flight handlers so a burst of connections cannot exhaust the global thread pool
+    // and starve legitimate `stop`/`poll` requests.
+    let clientSlots = DispatchSemaphore(value: HelperSocket.maxConcurrentClients)
+
     while true {
         let clientFd = Darwin.accept(fd, nil, nil)
         if clientFd < 0 {
@@ -425,7 +403,13 @@ private func runDaemon() -> Never {
             usleep(10_000)
             continue
         }
+        guard clientSlots.wait(timeout: .now() + .milliseconds(250)) == .success else {
+            fputs("[helper] shedding connection: \(HelperSocket.maxConcurrentClients) handlers already in flight\n", stderr)
+            Darwin.close(clientFd)
+            continue
+        }
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { clientSlots.signal() }
             handleClient(fd: clientFd, state: state)
         }
     }

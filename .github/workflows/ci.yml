@@ -8,12 +8,94 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: swift --version
       - name: Check helper script syntax
         run: bash -n Sources/SwiftSshVPN/Resources/vpn-helper.sh
       - name: Build package
         run: swift build
       - name: Run unit tests
         run: swift test
+      - name: Build release configuration
+        run: swift build -c release
+
+  validate-resources:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bundled resources exist and are executable
+        run: |
+          set -euo pipefail
+          for f in \
+            Sources/SwiftSshVPN/Resources/hev-socks5-tunnel \
+            Sources/SwiftSshVPN/Resources/vpn-helper.sh \
+            Sources/SwiftSshVPN/Resources/AppIcon.icns \
+            Sources/SwiftSshVPN/Resources/china_ipv4.txt
+          do
+            test -f "$f" || { echo "missing resource: $f"; exit 1; }
+          done
+          for f in \
+            Sources/SwiftSshVPN/Resources/hev-socks5-tunnel \
+            Sources/SwiftSshVPN/Resources/vpn-helper.sh
+          do
+            test -x "$f" || { echo "resource not executable: $f"; exit 1; }
+          done
+      - name: Bundled hev tunnel is a universal arm64 + x86_64 binary
+        run: |
+          set -euo pipefail
+          lipo -info Sources/SwiftSshVPN/Resources/hev-socks5-tunnel
+          lipo -info Sources/SwiftSshVPN/Resources/hev-socks5-tunnel | grep -q arm64
+          lipo -info Sources/SwiftSshVPN/Resources/hev-socks5-tunnel | grep -q x86_64
+
+  app-bundle:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release binaries
+        run: swift build -c release
+      - name: Assemble app bundle
+        run: |
+          set -euo pipefail
+          BIN_DIR="$(swift build -c release --show-bin-path)"
+          APP="build/SwiftSshVPN.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "$BIN_DIR/SwiftSshVPN" "$APP/Contents/MacOS/SwiftSshVPN"
+          cp "$BIN_DIR/SwiftSshVPNHelper" "$APP/Contents/Resources/SwiftSshVPNHelper"
+          cp Sources/SwiftSshVPN/Resources/hev-socks5-tunnel \
+             Sources/SwiftSshVPN/Resources/vpn-helper.sh \
+             Sources/SwiftSshVPN/Resources/AppIcon.icns \
+             Sources/SwiftSshVPN/Resources/china_ipv4.txt \
+             "$APP/Contents/Resources/"
+          if [ -d "$BIN_DIR/SwiftSshVPN_SwiftSshVPN.bundle" ]; then
+            cp -R "$BIN_DIR/SwiftSshVPN_SwiftSshVPN.bundle" "$APP/Contents/Resources/"
+          fi
+          cat > "$APP/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleExecutable</key>
+              <string>SwiftSshVPN</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.swiftsshvpn.macos</string>
+              <key>CFBundleName</key>
+              <string>SwiftSshVPN</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>13.0</string>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$APP/Contents/Info.plist"
+      - name: Ad-hoc sign and verify the bundle
+        run: |
+          set -euo pipefail
+          APP="build/SwiftSshVPN.app"
+          # The helper's authorization record is keyed on the app's cdhash, so the shipped
+          # bundle must carry a signature that codesign accepts.
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"

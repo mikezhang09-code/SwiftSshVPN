@@ -117,6 +117,103 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertEqual(pool.dnsPort(), 10010)
     }
 
+    func testPoolExcludesASpecificWorkerForRetries() {
+        let pool = OpenSshPortPool(ports: [10001, 10002])
+        // A retry after 10001 failed must land on a different worker.
+        XCTAssertEqual(pool.nextPort(excluding: 10001), 10002)
+        XCTAssertEqual(pool.nextPort(excluding: 10002), 10001)
+
+        // With a single worker there is nowhere to retry.
+        let single = OpenSshPortPool(ports: [10001])
+        XCTAssertNil(single.nextPort(excluding: 10001))
+        XCTAssertEqual(single.nextPort(excluding: 10002), 10001)
+    }
+
+    func testPoolQuarantinesWorkerAfterConsecutiveDialFailures() {
+        let pool = OpenSshPortPool(ports: [10001, 10002])
+        let t0 = Date(timeIntervalSince1970: 2_000_000)
+
+        // An idle-but-broken worker is the least loaded, so load alone would keep selecting it.
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            pool.recordDialFailure(on: 10001, now: t0)
+        }
+        XCTAssertTrue(pool.isQuarantined(10001, now: t0))
+        XCTAssertFalse(pool.isQuarantined(10002, now: t0))
+
+        let busy = pool.beginFlow(on: 10002)
+        defer { busy.end() }
+        XCTAssertEqual(
+            pool.nextPort(now: t0),
+            10002,
+            "a quarantined worker must not be picked merely because it carries no flows"
+        )
+
+        // Quarantine lapses on its own so a recovered worker is retried.
+        let later = t0.addingTimeInterval(OpenSshPortPool.quarantineSeconds + 1)
+        XCTAssertFalse(pool.isQuarantined(10001, now: later))
+        XCTAssertEqual(pool.nextPort(now: later), 10001)
+    }
+
+    func testPoolQuarantineClearsOnSuccessAndNeedsConsecutiveFailures() {
+        let pool = OpenSshPortPool(ports: [10001])
+        let t0 = Date(timeIntervalSince1970: 2_000_000)
+
+        pool.recordDialFailure(on: 10001, now: t0)
+        pool.recordDialFailure(on: 10001, now: t0)
+        XCTAssertFalse(pool.isQuarantined(10001, now: t0), "below the threshold must not quarantine")
+
+        pool.recordDialSuccess(on: 10001)
+        XCTAssertEqual(pool.workerHealth(on: 10001)?.consecutiveFailures, 0)
+        pool.recordDialFailure(on: 10001, now: t0)
+        XCTAssertFalse(pool.isQuarantined(10001, now: t0), "a success must reset the streak")
+
+        // Three failures and one success were recorded.
+        let health = pool.workerHealth(on: 10001)
+        XCTAssertEqual(health?.dials, 4)
+        XCTAssertEqual(health?.failures, 3)
+    }
+
+    func testEntirelyUnhealthyPoolStillServesTraffic() {
+        let pool = OpenSshPortPool(ports: [10001, 10002])
+        let t0 = Date(timeIntervalSince1970: 2_000_000)
+        for port in [UInt16(10001), UInt16(10002)] {
+            for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+                pool.recordDialFailure(on: port, now: t0)
+            }
+        }
+        XCTAssertNotNil(
+            pool.nextPort(now: t0),
+            "failing closed when every worker is quarantined would break all traffic"
+        )
+    }
+
+    func testWorkerHealthResetsForReplacementWorkers() {
+        let pool = OpenSshPortPool(ports: [10001, 10002])
+        let t0 = Date(timeIntervalSince1970: 2_000_000)
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            pool.recordDialFailure(on: 10001, now: t0)
+        }
+        XCTAssertTrue(pool.isQuarantined(10001, now: t0))
+
+        // The worker is replaced and its successor happens to reuse the port number.
+        pool.remove(port: 10001)
+        pool.add(port: 10001)
+        XCTAssertFalse(pool.isQuarantined(10001, now: t0), "a fresh worker must not inherit a quarantine")
+        XCTAssertEqual(pool.workerHealth(on: 10001), OpenSshPortPool.WorkerHealth())
+
+        // Likewise after a full pool refresh.
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            pool.recordDialFailure(on: 10002, now: t0)
+        }
+        pool.replaceAll(ports: [10002])
+        XCTAssertFalse(pool.isQuarantined(10002, now: t0))
+
+        // Recording against an unknown port is harmless.
+        pool.recordDialFailure(on: 9999, now: t0)
+        pool.recordDialSuccess(on: 9999)
+        XCTAssertNil(pool.workerHealth(on: 9999))
+    }
+
     func testPoolFlowLeaseEndsOnceAndOnDeinit() {
         let pool = OpenSshPortPool(ports: [10001])
         let lease = pool.beginFlow(on: 10001)

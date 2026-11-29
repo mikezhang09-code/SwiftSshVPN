@@ -151,7 +151,10 @@ private final class ForwardConnection: @unchecked Sendable {
     private var flowLease: PoolFlowLease?
     private var closed = false
     private var clientReadEOF = false
-    private let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: 262_144)
+    /// Only the libssh2 pump needs its own staging buffer; the OpenSSH path relays through
+    /// `PosixRelay`, which carries its own. Allocating eagerly cost every forwarded connection
+    /// 256 KB it never touched.
+    private var scratch: UnsafeMutablePointer<UInt8>?
 
     init(
         clientFd: Int32,
@@ -174,7 +177,7 @@ private final class ForwardConnection: @unchecked Sendable {
     }
 
     deinit {
-        scratch.deallocate()
+        scratch?.deallocate()
     }
 
     func start() {
@@ -186,55 +189,72 @@ private final class ForwardConnection: @unchecked Sendable {
 
         switch transport {
         case .openSsh(let pool, _):
-            guard let upPort = pool.nextPort() else {
-                closeOnQueue()
-                return
-            }
-            dialStream = Socks5Dialer.dialPosix(
-                to: remoteHost,
-                port: remotePort,
-                viaSocksPort: upPort,
-                queue: queue
-            ) { [weak self] result in
-                guard let self else { return }
-                self.dialStream = nil
-                guard !self.closed else {
-                    if case .success(let (up, _)) = result { up.close() }
-                    return
-                }
-                switch result {
-                case .success(let (upstream, leftover)):
-                    self.flowLease = pool.beginFlow(on: upPort)
-                    if !leftover.isEmpty {
-                        self.onTraffic(0, UInt64(leftover.count))
-                        guard self.clientStream.writeData(leftover) else {
-                            upstream.close()
-                            self.closeOnQueue()
-                            return
-                        }
-                    }
-                    let posixRelay = PosixRelay(
-                        client: self.clientStream,
-                        upstream: upstream,
-                        onBytes: { [weak self] tx, rx in
-                            self?.onTraffic(UInt64(tx), UInt64(rx))
-                        },
-                        onClose: { [weak self] in
-                            self?.closeOnQueue()
-                        }
-                    )
-                    self.relay = posixRelay
-                    posixRelay.start()
-
-                case .failure(let err):
-                    self.transport.log("[PF -L :\(self.localPort)] failed: \(err.localizedDescription)")
-                    self.closeOnQueue()
-                }
-            }
+            dialThroughPool(pool: pool, excluding: nil, isRetry: false)
 
         case .libssh2(let session):
             Task { [weak self] in
                 await self?.openLibsshChannel(session: session)
+            }
+        }
+    }
+
+    /// Dials the forward's target through a pool worker, retrying once on a different worker when
+    /// the first cannot establish the upstream connection. No flow lease is taken until the dial
+    /// succeeds, so failure paths cannot leak worker load.
+    private func dialThroughPool(pool: OpenSshPortPool, excluding: UInt16?, isRetry: Bool) {
+        guard !closed else { return }
+        guard let upPort = pool.nextPort(excluding: excluding) else {
+            transport.log("[PF -L :\(localPort)] no tunnel worker available")
+            closeOnQueue()
+            return
+        }
+
+        dialStream = Socks5Dialer.dialPosix(
+            to: remoteHost,
+            port: remotePort,
+            viaSocksPort: upPort,
+            queue: queue
+        ) { [weak self] result in
+            guard let self else { return }
+            self.dialStream = nil
+            guard !self.closed else {
+                if case .success(let (up, _)) = result { up.close() }
+                return
+            }
+            switch result {
+            case .success(let (upstream, leftover)):
+                pool.recordDialSuccess(on: upPort)
+                self.flowLease = pool.beginFlow(on: upPort)
+                if !leftover.isEmpty {
+                    self.onTraffic(0, UInt64(leftover.count))
+                    guard self.clientStream.writeData(leftover) else {
+                        upstream.close()
+                        self.closeOnQueue()
+                        return
+                    }
+                }
+                let posixRelay = PosixRelay(
+                    client: self.clientStream,
+                    upstream: upstream,
+                    onBytes: { [weak self] tx, rx in
+                        self?.onTraffic(UInt64(tx), UInt64(rx))
+                    },
+                    onClose: { [weak self] in
+                        self?.closeOnQueue()
+                    }
+                )
+                self.relay = posixRelay
+                posixRelay.start()
+
+            case .failure(let err):
+                pool.recordDialFailure(on: upPort)
+                if !isRetry, pool.count > 1 {
+                    self.transport.log("[PF -L :\(self.localPort)] worker :\(upPort) failed (\(err.localizedDescription)); retrying on another worker")
+                    self.dialThroughPool(pool: pool, excluding: upPort, isRetry: true)
+                    return
+                }
+                self.transport.log("[PF -L :\(self.localPort)] worker :\(upPort) failed: \(err.localizedDescription)")
+                self.closeOnQueue()
             }
         }
     }
@@ -288,12 +308,15 @@ private final class ForwardConnection: @unchecked Sendable {
     }
 
     private func startLibsshPump(channel: Channel) {
+        if scratch == nil {
+            scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: 262_144)
+        }
         clientStream.onReadable = { [weak self] stream in
-            guard let self, !self.closed else { return }
-            let n = Darwin.read(stream.fd, self.scratch, 262_144)
+            guard let self, !self.closed, let scratch = self.scratch else { return }
+            let n = Darwin.read(stream.fd, scratch, 262_144)
             if n > 0 {
                 stream.setReadingEnabled(false)
-                let payload = Data(bytes: self.scratch, count: n)
+                let payload = Data(bytes: scratch, count: n)
                 self.onTraffic(UInt64(n), 0)
                 Task { [weak self] in
                     await channel.send(payload) { sent in
