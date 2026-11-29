@@ -1,0 +1,252 @@
+import Foundation
+
+/// Shared control protocol contract and policy models between `SwiftSshVPN`,
+/// `SwiftSshVPNHelper`, and the unit test suite.
+public enum HelperProtocol {
+    public static let version = "5"
+
+    /// Validates that a decoded request carries the expected protocol version.
+    /// Read-only `info` requests bypass version checking so an older or mismatched app
+    /// can detect that it needs to reinstall/update the daemon.
+    public static func validateVersion(_ version: String?, cmd: String) -> String? {
+        guard cmd != "info" else { return nil }
+        guard version == Self.version else {
+            return "Unsupported helper protocol version '\(version ?? "missing")' (expected '\(Self.version)')"
+        }
+        return nil
+    }
+}
+
+/// Experimental / tunable parameters passed to `hev-socks5-tunnel`.
+/// Defaults preserve the validated baseline until benchmark evidence justifies changes.
+public struct HevTunnelConfig: Codable, Equatable, Hashable, Sendable {
+    public static let `default` = HevTunnelConfig()
+
+    public var mtu: Int
+    public var multiQueue: Bool
+    public var taskStackSize: Int
+    public var tcpBufferSize: Int
+    public var connectTimeoutMs: Int
+    public var readWriteTimeoutMs: Int
+
+    public init(
+        mtu: Int = 8500,
+        multiQueue: Bool = false,
+        taskStackSize: Int = 606_208,
+        tcpBufferSize: Int = 524_288,
+        connectTimeoutMs: Int = 15_000,
+        readWriteTimeoutMs: Int = 120_000
+    ) {
+        self.mtu = max(576, min(9000, mtu))
+        self.multiQueue = multiQueue
+        self.taskStackSize = max(65_536, min(2_097_152, taskStackSize))
+        self.tcpBufferSize = max(65_536, min(4_194_304, tcpBufferSize))
+        self.connectTimeoutMs = max(1_000, min(60_000, connectTimeoutMs))
+        self.readWriteTimeoutMs = max(5_000, min(600_000, readWriteTimeoutMs))
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case mtu
+        case multiQueue
+        case taskStackSize
+        case tcpBufferSize
+        case connectTimeoutMs
+        case readWriteTimeoutMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            mtu: try c.decodeIfPresent(Int.self, forKey: .mtu) ?? 8500,
+            multiQueue: try c.decodeIfPresent(Bool.self, forKey: .multiQueue) ?? false,
+            taskStackSize: try c.decodeIfPresent(Int.self, forKey: .taskStackSize) ?? 606_208,
+            tcpBufferSize: try c.decodeIfPresent(Int.self, forKey: .tcpBufferSize) ?? 524_288,
+            connectTimeoutMs: try c.decodeIfPresent(Int.self, forKey: .connectTimeoutMs) ?? 15_000,
+            readWriteTimeoutMs: try c.decodeIfPresent(Int.self, forKey: .readWriteTimeoutMs) ?? 120_000
+        )
+    }
+}
+
+public struct HelperControlRequest: Codable, Equatable, Sendable {
+    public var version: String?
+    public var cmd: String
+    public var runId: String?
+    public var socksPort: Int?
+    public var vpsIP: String?
+    public var sshPort: Int?
+    public var ipv6TcpEnabled: Bool?
+    public var bypassCidrs: [String]?
+    public var proxyCidrs: [String]?
+    public var dnsServers: [String]?
+    public var offset: UInt64?
+    public var hevConfig: HevTunnelConfig?
+    public var enableSystemKillSwitch: Bool?
+    public var block: Bool?
+
+    public init(
+        version: String? = HelperProtocol.version,
+        cmd: String,
+        runId: String? = nil,
+        socksPort: Int? = nil,
+        vpsIP: String? = nil,
+        sshPort: Int? = nil,
+        ipv6TcpEnabled: Bool? = nil,
+        bypassCidrs: [String]? = nil,
+        proxyCidrs: [String]? = nil,
+        dnsServers: [String]? = nil,
+        offset: UInt64? = nil,
+        hevConfig: HevTunnelConfig? = nil,
+        enableSystemKillSwitch: Bool? = nil,
+        block: Bool? = nil
+    ) {
+        self.version = version
+        self.cmd = cmd
+        self.runId = runId
+        self.socksPort = socksPort
+        self.vpsIP = vpsIP
+        self.sshPort = sshPort
+        self.ipv6TcpEnabled = ipv6TcpEnabled
+        self.bypassCidrs = bypassCidrs
+        self.proxyCidrs = proxyCidrs
+        self.dnsServers = dnsServers
+        self.offset = offset
+        self.hevConfig = hevConfig
+        self.enableSystemKillSwitch = enableSystemKillSwitch
+        self.block = block
+    }
+}
+
+public struct HelperControlResponse: Codable, Equatable, Sendable {
+    public var ok: Bool
+    public var error: String?
+    public var version: String?
+    public var hevSha256: String?
+    public var helperShSha256: String?
+    public var runDir: String?
+    public var runId: String?
+    public var status: String?
+    public var logDelta: String?
+    public var nextOffset: UInt64?
+    public var authorized: Bool?
+
+    public init(
+        ok: Bool,
+        error: String? = nil,
+        version: String? = nil,
+        hevSha256: String? = nil,
+        helperShSha256: String? = nil,
+        runDir: String? = nil,
+        runId: String? = nil,
+        status: String? = nil,
+        logDelta: String? = nil,
+        nextOffset: UInt64? = nil,
+        authorized: Bool? = nil
+    ) {
+        self.ok = ok
+        self.error = error
+        self.version = version
+        self.hevSha256 = hevSha256
+        self.helperShSha256 = helperShSha256
+        self.runDir = runDir
+        self.runId = runId
+        self.status = status
+        self.logDelta = logDelta
+        self.nextOffset = nextOffset
+        self.authorized = authorized
+    }
+}
+
+public enum HelperStopOutcome: Equatable, Sendable {
+    case stopped
+    case alreadyStopped
+    case stopTimedOut(String)
+}
+
+/// Manages active helper run-ID matching and validates `poll` / `stop` requests so a late
+/// stop or poll from a superseded run cannot tear down or read state from a newer run.
+public enum HelperRunOwnership {
+    public static func pollMatches(requestedRunId: String?, activeRunId: String?) -> Bool {
+        guard let activeRunId else { return false }
+        guard let requestedRunId, !requestedRunId.isEmpty else { return true }
+        return requestedRunId == activeRunId
+    }
+
+    public static func stopShouldProceed(requestedRunId: String?, activeRunId: String?) -> Bool {
+        guard let activeRunId else { return false }
+        guard let requestedRunId, !requestedRunId.isEmpty else { return true }
+        return requestedRunId == activeRunId
+    }
+}
+
+/// Pure generator for macOS `pf` anchor rules implementing the helper-managed system kill switch.
+public enum PfKillSwitchPolicy {
+    /// Nested under macOS `/etc/pf.conf`'s built-in `anchor "com.apple/*"` so rules enforce
+    /// atomically via `pfctl -a` + `pfctl -E`/`-X` without modifying `/etc/pf.conf`.
+    public static let anchorName = "com.apple/swiftsshvpn.killswitch"
+
+    /// Generates PF rules that allow loopback, DHCP, SSH transport to `vpsIP:sshPort`,
+    /// configured bypass CIDRs, and `utun` tunnel traffic (when `utunInterface` is present),
+    /// while dropping all other outbound IPv4/IPv6 packets when blocking is engaged.
+    public static func renderAnchorRules(
+        vpsIP: String,
+        sshPort: Int = 22,
+        utunInterface: String? = nil,
+        bypassCidrs: [String] = []
+    ) -> String? {
+        let cleanVps = vpsIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidAddressOrCIDR(cleanVps), (1...65535).contains(sshPort) else {
+            return nil
+        }
+
+        var lines: [String] = [
+            "# Managed by SwiftSshVPN privileged helper",
+            "pass quick on lo0 all",
+            "pass in quick proto udp from any port { 67, 68 } to any port { 67, 68 }",
+            "pass out quick proto udp from any port { 67, 68 } to any port { 67, 68 }",
+            "pass out quick proto tcp from any to \(cleanVps) port \(sshPort)"
+        ]
+
+        if let utun = utunInterface?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !utun.isEmpty,
+           utun.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+            lines.append("pass out quick on \(utun) all")
+        }
+
+        for raw in bypassCidrs {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isValidAddressOrCIDR(trimmed) {
+                lines.append("pass out quick from any to \(trimmed)")
+            }
+        }
+
+        // Permit link-local IPv6 NDP/multicast on local links so Wi-Fi/Ethernet remain viable.
+        lines.append("pass quick inet6 proto ipv6-icmp from fe80::/10 to ff02::/16")
+        lines.append("block drop out all")
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func isValidAddressOrCIDR(_ value: String) -> Bool {
+        guard !value.isEmpty,
+              value.allSatisfy({ $0.isASCII && ($0.isHexDigit || $0 == "." || $0 == ":" || $0 == "/") }) else {
+            return false
+        }
+        let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return false }
+        let ip = String(parts[0])
+        var v4 = in_addr()
+        if inet_pton(AF_INET, ip, &v4) == 1 {
+            if parts.count == 2 {
+                guard let p = Int(parts[1]), (0...32).contains(p) else { return false }
+            }
+            return true
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, ip, &v6) == 1 {
+            if parts.count == 2 {
+                guard let p = Int(parts[1]), (0...128).contains(p) else { return false }
+            }
+            return true
+        }
+        return false
+    }
+}

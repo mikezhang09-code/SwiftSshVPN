@@ -13,6 +13,7 @@ final class LocalPortForwarder: @unchecked Sendable {
     private var connections: [ObjectIdentifier: ForwardConnection] = [:]
     private let lock = NSLock()
     private var stopped = false
+    private var killSwitchBlocking = false
     private var pendingTx: UInt64 = 0
     private var pendingRx: UInt64 = 0
     private let onTraffic: (UInt64, UInt64) -> Void
@@ -21,6 +22,17 @@ final class LocalPortForwarder: @unchecked Sendable {
         self.rule = rule
         self.transport = transport
         self.onTraffic = onTraffic
+    }
+
+    func setKillSwitchBlocking(_ blocking: Bool, closeActiveFlows: Bool = true) {
+        let toClose: [ForwardConnection] = lock.withLock {
+            killSwitchBlocking = blocking
+            guard blocking, closeActiveFlows else { return [] }
+            let list = Array(connections.values)
+            connections.removeAll()
+            return list
+        }
+        toClose.forEach { $0.close() }
     }
 
     func start() throws {
@@ -120,7 +132,7 @@ final class LocalPortForwarder: @unchecked Sendable {
                 }
             )
             let shouldStart: Bool = lock.withLock {
-                if stopped { return false }
+                if stopped || killSwitchBlocking { return false }
                 connections[ObjectIdentifier(conn)] = conn
                 return true
             }
@@ -148,6 +160,7 @@ private final class ForwardConnection: @unchecked Sendable {
     private var relay: PosixRelay?
     private var dialStream: PosixStream?
     private var channel: Channel?
+    private var channelSession: SocketSession?
     private var flowLease: PoolFlowLease?
     private var closed = false
     private var clientReadEOF = false
@@ -191,7 +204,8 @@ private final class ForwardConnection: @unchecked Sendable {
         case .openSsh(let pool, _):
             dialThroughPool(pool: pool, excluding: nil, isRetry: false)
 
-        case .libssh2(let session):
+        case .libssh2(let box):
+            let session = box.current
             Task { [weak self] in
                 await self?.openLibsshChannel(session: session)
             }
@@ -302,6 +316,7 @@ private final class ForwardConnection: @unchecked Sendable {
                 return
             }
             self.channel = ch
+            self.channelSession = session
             session.activate(channel: ch)
             self.startLibsshPump(channel: ch)
         }
@@ -359,11 +374,13 @@ private final class ForwardConnection: @unchecked Sendable {
         } else {
             clientStream.close()
         }
-        if let ch = channel, case .libssh2(let session) = transport {
+        if let ch = channel {
+            let owningSession = channelSession
             channel = nil
+            channelSession = nil
             Task {
                 await ch.close()
-                session.unregister(channel: ch)
+                owningSession?.unregister(channel: ch)
             }
         }
         onClose(self)

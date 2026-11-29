@@ -3,6 +3,7 @@ import AppKit
 
 enum DetailTab: String, CaseIterable, Identifiable {
     case logs = "Logs"
+    case diagnostics = "Diagnostics"
     case browser = "Browser"
     case forwards = "Port Forwards (-L)"
 
@@ -128,6 +129,10 @@ struct MainView: View {
                         .opacity(detailTab == .logs ? 1 : 0)
                         .allowsHitTesting(detailTab == .logs)
 
+                    diagnosticsPanel
+                        .opacity(detailTab == .diagnostics ? 1 : 0)
+                        .allowsHitTesting(detailTab == .diagnostics)
+
                     SocksBrowserView(
                         vpn: vpn,
                         socksPort: store.selectedProfile?.socksPort ?? 1088
@@ -188,6 +193,14 @@ struct MainView: View {
                     if vpn.systemProxyActive {
                         Text("SysProxy ON")
                             .foregroundColor(.green)
+                    }
+                    if vpn.state.isConnected,
+                       let configured = store.selectedProfile?.sshPoolSize,
+                       configured > 0,
+                       !vpn.runtimeMetrics.workers.isEmpty {
+                        let readyCount = vpn.runtimeMetrics.workers.filter { $0.lifecycle == "ready" }.count
+                        Text("Pool: \(readyCount)/\(configured)")
+                            .foregroundColor(readyCount < configured ? .orange : .green)
                     }
                 }
                 .font(.caption)
@@ -430,6 +443,130 @@ struct MainView: View {
         }
     }
 
+    private var diagnosticsPanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                let m = vpn.runtimeMetrics
+                HStack {
+                    Text("Runtime Metrics & Worker Health")
+                        .font(.subheadline.bold())
+                    Spacer()
+                    Button("Export Support Bundle…") {
+                        exportSupportBundle()
+                    }
+                    .font(.caption)
+                }
+
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), spacing: 8)], alignment: .leading, spacing: 8) {
+                    metricTile("Reconnects / Recoveries", "\(m.reconnectAttempts) / \(m.successfulRecoveries)")
+                    metricTile("DNS Queries / Hits", "\(m.dnsQueries) / \(m.dnsCacheHits)")
+                    metricTile("DNS Timeouts / Retries", "\(m.dnsTimeouts) / \(m.dnsRetries)")
+                    metricTile("Pool Retries / Quarantines", "\(m.crossWorkerRetries) / \(m.workerQuarantines)")
+                    metricTile("Stale Callbacks Ignored", "\(m.staleCallbacksIgnored)")
+                    metricTile("UDP TX / RX", "\(formatBytes(m.udpBytesSent)) / \(formatBytes(m.udpBytesReceived))")
+                }
+
+                if !m.workers.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("SSH Pool Workers")
+                            .font(.caption.bold())
+                            .foregroundColor(.secondary)
+                        ForEach(m.workers) { w in
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(w.quarantined ? Color.orange : (w.lifecycle == "ready" ? Color.green : Color.red))
+                                    .frame(width: 7, height: 7)
+                                Text(":\(String(w.port))\(w.isPrimary ? " (primary)" : "")")
+                                    .font(.system(.caption, design: .monospaced))
+                                Text("flows=\(w.activeFlows)")
+                                    .font(.caption)
+                                Text("dials=\(w.dials) fail=\(w.failures)")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                if w.quarantined {
+                                    Text("Quarantined")
+                                        .font(.caption2)
+                                        .foregroundColor(.orange)
+                                }
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .background(Color(NSColor.textBackgroundColor))
+                    .cornerRadius(8)
+                }
+
+                if !m.dnsResolvers.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("DNS Resolvers")
+                            .font(.caption.bold())
+                            .foregroundColor(.secondary)
+                        ForEach(m.dnsResolvers) { r in
+                            HStack(spacing: 10) {
+                                Text(r.server)
+                                    .font(.system(.caption, design: .monospaced))
+                                Text("queries=\(r.queries) fail=\(r.failures)")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                Text(String(format: "%.1f ms", r.ewmaLatencyMs))
+                                    .font(.system(.caption, design: .monospaced))
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .background(Color(NSColor.textBackgroundColor))
+                    .cornerRadius(8)
+                }
+
+                if !vpn.diagnosticEvents.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Recent Connection Events")
+                            .font(.caption.bold())
+                            .foregroundColor(.secondary)
+                        ForEach(vpn.diagnosticEvents.suffix(25).reversed()) { ev in
+                            Text("[\(ev.category.rawValue)] \(ev.eventName): \(ev.reasonCode)\(ev.detail.isEmpty ? "" : " — \(ev.detail)")")
+                                .font(.system(.caption2, design: .monospaced))
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(Color(NSColor.textBackgroundColor))
+                    .cornerRadius(8)
+                }
+            }
+            .padding(8)
+        }
+        .background(Color(NSColor.controlBackgroundColor))
+        .cornerRadius(8)
+    }
+
+    private func metricTile(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.system(.caption, design: .monospaced).bold())
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Color(NSColor.textBackgroundColor))
+        .cornerRadius(6)
+    }
+
+    private func exportSupportBundle() {
+        guard let data = try? vpn.exportSupportBundleData() else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "SwiftSshVPN-support.json"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
     private func exportLogs() {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "SwiftSshVPN.log"
@@ -536,20 +673,35 @@ struct ProfileEditorSheet: View {
                     TextField("Local HTTP Proxy Port (+ PAC)", value: $profile.httpProxyPort, format: .number)
                     Stepper("SSH Tunnel Workers: \(profile.sshPoolSize)", value: $profile.sshPoolSize, in: 1...4)
                     Toggle("Auto-reconnect SSH on network drop", isOn: $profile.autoReconnect)
-                    Toggle("Kill switch while reconnecting", isOn: $profile.killSwitch)
+                    Toggle("Proxy Kill Switch (close & block proxy flows on reconnect)", isOn: $profile.killSwitch)
                         .disabled(!profile.autoReconnect)
-                    Toggle("Full UDP Relay (auto-detect udpgw on VPS)", isOn: $profile.enableUdpRelay)
+                    Toggle("System Kill Switch (PF firewall anchor during Full VPN reconnect)", isOn: $profile.systemKillSwitch)
+                        .disabled(!profile.autoReconnect || profile.proxyMode != .fullVPN)
+                    Toggle("Allow PAC DIRECT fallback when tunnel is down", isOn: $profile.allowPacDirectFallback)
+                    Toggle("Full UDP Relay (TCP-backed via udpgw — compatibility mode)", isOn: $profile.enableUdpRelay)
                     if profile.enableUdpRelay {
                         TextField("Remote udpgw Port (127.0.0.1:<port>)", value: $profile.udpgwPort, format: .number)
                     }
                 }
 
                 Section("Split Tunneling & DNS") {
-                    TextField("DNS Servers (IPv4, comma/space separated)", text: $dnsServersText)
+                    TextField("DNS Servers (IPv4/IPv6, comma/space separated)", text: $dnsServersText)
+                    Toggle("Block IPv6 DNS (instant empty AAAA response)", isOn: $profile.blockIPv6Dns)
                     Toggle("Bypass LAN & Private IPs (RFC1918 / Link-Local)", isOn: $profile.bypassLAN)
                     Toggle("Bypass Mainland China IPs (APNIC CN)", isOn: $profile.bypassChinaIPs)
                     TextField("Bypass CIDRs (comma/space separated)", text: $customBypassText)
                     TextField("Force-Proxy CIDRs via utun (optional)", text: $customProxyText)
+                }
+
+                Section("Recovery & Advanced Tuning") {
+                    Stepper("Max Reconnect Delay: \(profile.reconnectMaxDelaySeconds)s", value: $profile.reconnectMaxDelaySeconds, in: 4...60, step: 2)
+                    Stepper("Failover After: \(profile.autoFailoverAfterAttempts) attempts", value: $profile.autoFailoverAfterAttempts, in: 1...20)
+                    DisclosureGroup("HEV utun Tuning (Experimental)") {
+                        TextField("MTU (576–9000)", value: $profile.hevConfig.mtu, format: .number)
+                        Toggle("Multi-Queue", isOn: $profile.hevConfig.multiQueue)
+                        TextField("Task Stack Size (bytes)", value: $profile.hevConfig.taskStackSize, format: .number)
+                        TextField("TCP Buffer Size (bytes)", value: $profile.hevConfig.tcpBufferSize, format: .number)
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -561,7 +713,7 @@ struct ProfileEditorSheet: View {
                 Button("Save") {
                     profile.customBypassCIDRs = SplitTunnelCIDR.parseList(customBypassText)
                     profile.customProxyCIDRs = SplitTunnelCIDR.parseList(customProxyText)
-                    let parsedDns = SplitTunnelCIDR.parseIPv4List(dnsServersText)
+                    let parsedDns = SplitTunnelCIDR.parseIPList(dnsServersText)
                     profile.dnsServers = parsedDns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : parsedDns
                     store.upsert(profile)
                     store.setPassword(password, for: profile)
@@ -837,6 +989,14 @@ struct SshConfigImportSheet: View {
         .frame(width: 480, height: 360)
         .onAppear {
             entries = SshConfigParser.parseDefaultConfig()
+            Task.detached {
+                let resolved = SshConfigParser.parseDefaultConfigResolved()
+                await MainActor.run {
+                    if !resolved.isEmpty {
+                        entries = resolved
+                    }
+                }
+            }
         }
     }
 }

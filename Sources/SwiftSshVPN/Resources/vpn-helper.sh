@@ -181,16 +181,32 @@ switch_vps_bypass_route() {
     if echo "$VPS_IP" | grep -q ":"; then
         /sbin/route -n delete -inet6 -host "$VPS_IP" >/dev/null 2>&1 || true
         if [ -n "$target_gw6" ]; then
-            /sbin/route -n add -inet6 -host "$VPS_IP" "$target_gw6" >/dev/null 2>&1 && BYPASS6_ADDED=1
+            if /sbin/route -n add -inet6 -host "$VPS_IP" "$target_gw6" >/dev/null 2>&1; then
+                BYPASS6_ADDED=1
+            else
+                echo "[helper] Warning: failed to re-add IPv6 VPS bypass route for $VPS_IP via $target_gw6"
+            fi
         else
-            /sbin/route -n add -inet6 -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 && BYPASS6_ADDED=1
+            if /sbin/route -n add -inet6 -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1; then
+                BYPASS6_ADDED=1
+            else
+                echo "[helper] Warning: failed to re-add IPv6 VPS bypass route for $VPS_IP on $target_ifc"
+            fi
         fi
     else
         /sbin/route -n delete -host "$VPS_IP" >/dev/null 2>&1 || true
         if [ -n "$target_gw" ]; then
-            /sbin/route -n add -host "$VPS_IP" "$target_gw" >/dev/null 2>&1 && BYPASS_ADDED=1
+            if /sbin/route -n add -host "$VPS_IP" "$target_gw" >/dev/null 2>&1; then
+                BYPASS_ADDED=1
+            else
+                echo "[helper] Warning: failed to re-add VPS bypass route for $VPS_IP via $target_gw"
+            fi
         else
-            /sbin/route -n add -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 && BYPASS_ADDED=1
+            if /sbin/route -n add -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1; then
+                BYPASS_ADDED=1
+            else
+                echo "[helper] Warning: failed to re-add VPS bypass route for $VPS_IP on $target_ifc"
+            fi
         fi
     fi
 }
@@ -470,11 +486,18 @@ else
     IPV6_TCP_YAML="false"
 fi
 
+HEV_MTU="${HEV_MTU:-8500}"
+HEV_MULTI_QUEUE="${HEV_MULTI_QUEUE:-false}"
+HEV_TASK_STACK_SIZE="${HEV_TASK_STACK_SIZE:-606208}"
+HEV_TCP_BUFFER_SIZE="${HEV_TCP_BUFFER_SIZE:-524288}"
+HEV_CONNECT_TIMEOUT="${HEV_CONNECT_TIMEOUT:-15000}"
+HEV_RW_TIMEOUT="${HEV_RW_TIMEOUT:-120000}"
+
 cat > "$CONFIG_FILE" << EOF
 tunnel:
   name: utun
-  mtu: 8500
-  multi-queue: false
+  mtu: $HEV_MTU
+  multi-queue: $HEV_MULTI_QUEUE
   ipv4: 198.18.0.1
   ipv6: 'fc00::1'
   ipv6-tcp: $IPV6_TCP_YAML
@@ -486,10 +509,10 @@ socks5:
   pipeline: true
 
 misc:
-  task-stack-size: 606208
-  tcp-buffer-size: 524288
-  connect-timeout: 15000
-  read-write-timeout: 120000
+  task-stack-size: $HEV_TASK_STACK_SIZE
+  tcp-buffer-size: $HEV_TCP_BUFFER_SIZE
+  connect-timeout: $HEV_CONNECT_TIMEOUT
+  read-write-timeout: $HEV_RW_TIMEOUT
   log-file: $CONTROL_DIR/hev.log
   log-level: warn
 EOF

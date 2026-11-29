@@ -152,6 +152,7 @@ final class UdpgwRelayClient: @unchecked Sendable {
     private var dialStream: PosixStream?
     private var stream: PosixStream?
     private var libsshChannel: Channel?
+    private var libsshChannelSession: SocketSession?
     private var flowLease: PoolFlowLease?
     private var rxBuffer = Data()
     private var scratch = [UInt8](repeating: 0, count: 65_536)
@@ -193,6 +194,20 @@ final class UdpgwRelayClient: @unchecked Sendable {
             self.teardownConnection()
             self.keyToConnId.removeAll()
             self.connIdToSession.removeAll()
+        }
+    }
+
+    /// Drops active UDP sessions and underlying relay stream when the proxy kill switch activates,
+    /// without permanently stopping `UdpgwRelayClient` so recovery remains possible once unblocked.
+    func closeActiveSessions() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.teardownConnection()
+            self.keyToConnId.removeAll()
+            self.connIdToSession.removeAll()
+            if case .active = self.state {
+                self.state = .unavailable(untilNs: DispatchTime.now().uptimeNanoseconds &+ 1_000_000_000)
+            }
         }
     }
 
@@ -285,7 +300,8 @@ final class UdpgwRelayClient: @unchecked Sendable {
                 }
             }
 
-        case .libssh2(let session):
+        case .libssh2(let box):
+            let session = box.current
             Task { [weak self] in
                 guard let self else { return }
                 let ch = await session.tunnelTcp(
@@ -318,6 +334,7 @@ final class UdpgwRelayClient: @unchecked Sendable {
                         return
                     }
                     self.libsshChannel = ch
+                    self.libsshChannelSession = session
                     session.activate(channel: ch)
                     self.state = .active
                     self.startKeepaliveTimer()
@@ -450,11 +467,13 @@ final class UdpgwRelayClient: @unchecked Sendable {
         dialStream = nil
         stream?.close()
         stream = nil
-        if let ch = libsshChannel, case .libssh2(let session) = transport {
+        if let ch = libsshChannel {
+            let owningSession = libsshChannelSession
             libsshChannel = nil
+            libsshChannelSession = nil
             Task {
                 await ch.close()
-                session.unregister(channel: ch)
+                owningSession?.unregister(channel: ch)
             }
         }
         rxBuffer.removeAll(keepingCapacity: false)

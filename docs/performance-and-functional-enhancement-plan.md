@@ -14,37 +14,25 @@ the workstreams further down describe only what remains.
 
 | Area | What shipped | Where |
 | --- | --- | --- |
-| OpenSSH pool | Configurable worker pools, least-loaded selection, replacement after unexpected exits, backoff respawns, pool-epoch guards | `VPNManager`, `OpenSshPortPool` |
-| Recovery | Proactive worker refresh after network path changes and long sleep; auto-reconnect; profile failover | `VPNManager.refreshOpenSshPool`, `startConnectivityObservers` |
-| CSSH recovery | libssh2 fallback reconnect on the shared backoff ladder, with listener rebind and parked-attempt teardown | `VPNManager.startLibsshReconnectLoop`, `LibsshConnectAwaiter` |
+| OpenSSH pool | Configurable worker pools, least-loaded selection, replacement after unexpected exits, backoff respawns, pool-epoch + `workerId` guards, `TunnelSupervisor` lifecycle + retired drain window | `TunnelSupervisor`, `VPNManager`, `OpenSshPortPool` |
+| Recovery | Debounced path + route/gateway-fingerprint refresh, helper gateway-switch notifications, auto-reconnect with configurable ceiling/failover, proactive CSSH path/wake recovery, keepalive failure & viability detection | `VPNManager`, `Session`, `SessionActor` |
+| CSSH recovery | libssh2 fallback reconnect on the shared backoff ladder, atomic `LibsshSessionBox` session swap keeping listeners open | `Socks5Dialer` (`LibsshSessionBox`), `VPNManager` |
 | Flow accounting | `PoolFlowLease` with generation guards, wired into SOCKS5, HTTP, local forwards, DNS-over-TCP, and the UDP relay | `Socks5Dialer`, four consumers |
-| Worker health | Per-worker dial outcome tracking, 30s quarantine after three consecutive failures, graceful degradation when all workers are unhealthy | `OpenSshPortPool.WorkerHealth` |
-| Retry | Local forwards retry once on another worker; SOCKS5 and HTTP retries now exclude the worker that just failed | `LocalPortForwarder`, `Socks5Server`, `HttpProxyServer` |
-| Helper authorization | Install-time root-owned record pinning UID and app cdhash; peer validated via `LOCAL_PEERTOKEN` audit token, so there is no PID-reuse race | `HelperAuthorization`, `SwiftSshVPNHelper/main.swift` |
-| Helper socket | `SO_RCVTIMEO`/`SO_SNDTIMEO` on accepted descriptors, byte ceiling plus wall-clock deadline per request, bounded concurrent handlers | `HelperAuthorization/HelperSocket.swift` |
-| Host-key trust | Single `HostKeyPolicy` decision for every path; `ssh-keyscan` plus fingerprint prompt for agent/FIDO profiles on unknown hosts; strict checking on the CSSH handoff | `SSH/HostKeyPolicy.swift` |
-| System proxy | Applied to every enabled service and re-applied on path change; checked command runner; read-back verification; full rollback on partial failure; auto-proxy disabled while the app owns the configuration | `SystemProxyManager` |
-| BBR | Structured command builder so SSH options precede the destination | `SshTerminalLaunchSpec.batchArgs` |
-| DNS | TCP pooling, duplicate-query coalescing, TTL-aware caching, resolver failover | `Socks5Server`, `DnsTcpPool` |
-| Modes | Full VPN, system proxy, local proxy; split tunneling; optional UDP relay; HTTP CONNECT and PAC | — |
-| SSH config | Import, ProxyJump, SSH-agent, 1Password-agent, FIDO keys | `SshConfigParser`, `SshKeyDiscovery` |
-| CI | macOS build, unit tests, release build, helper-script syntax, resource and universal-binary checks, app-bundle assembly with `codesign --verify --deep --strict` | `.github/workflows/ci.yml` |
+| Worker health | Per-worker dial outcome tracking, 30s quarantine after three consecutive failures, graceful degradation, health/load-aware `dnsPort()` selection | `OpenSshPortPool`, `WorkerHealth` |
+| Retry | Local forwards retry once on another worker; SOCKS5 and HTTP retries exclude the worker that just failed | `LocalPortForwarder`, `Socks5Server`, `HttpProxyServer` |
+| Kill switches & PAC | Proxy kill switch closes active TCP/HTTP/forward/DNS/UDP flows and blocks new ones; `/proxy.pac` omits `DIRECT` unless opted in; helper-managed PF anchor (`com.apple/swiftsshvpn.killswitch`) for opt-in Full VPN system kill switch | `Socks5Server`, `HttpProxyServer`, `LocalPortForwarder`, `HelperProtocol`, `SwiftSshVPNHelper` |
+| Helper protocol & resilience | Protocol version `5` validated server-side, per-run `runId` isolation, non-blocking background `stop()` + `stopAsync()`, HEV component-local repair restart, route-switch `delete + add` (`rt_ifa` reset) | `HelperProtocol`, `SwiftSshVPNHelper`, `TunnelHelperClient`, `vpn-helper.sh` |
+| Host-key trust & SSH config | Unified `HostKeyPolicy`; `ssh -G` authoritative config resolution; deterministic `cancelPendingPrompts` on teardown | `SSH/HostKeyPolicy.swift`, `SSH/SshConfigParser.swift`, `VPNManager` |
+| DNS & UDP | Pipelined TCP pooling, coalescing, TTL-aware cache, `NXDOMAIN`/EDNS OPT handling, resolver latency/failure ranking, global IPv6 resolver support, optional `blockIPv6Dns`, `udpgw` framing + TCP-limitation docs | `Socks5Server`, `DnsResolverHealthTracker`, `UdpgwRelay`, `README.md` |
+| Observability, config & benchmark | `RuntimeMetricsCollector`, `EventRingBuffer`, `OpenSshErrorClassifier`, Diagnostics tab + redacted `SupportBundleExporter`, configurable `HevTunnelConfig`, local/live `Scripts/benchmark.py` harness | `RuntimeMetrics`, `MainView`, `VPNProfile`, `Scripts/benchmark.py` |
+| CI & testing | macOS debug/release builds, `96` unit/socket/protocol/proxy/DNS tests, helper-script syntax, `codesign --verify --deep --strict` | `.github/workflows/ci.yml`, `Tests/SwiftSshVPNTests` |
 
-### Remaining
+### Remaining (Requires Live Root / Remote VPS Measurements)
 
 | Priority | Item | Workstream |
 | --- | --- | --- |
-| P1 | Kill switch is proxy-level only: new flows are rejected but existing ones are not closed, and there is no system-wide guarantee | 4 |
-| P1 | No structured runtime metrics; diagnosis still depends on log strings | 1 |
-| P2 | `/proxy.pac` still ends its fallback chain with `DIRECT` | 4 |
-| P2 | Helper does not validate a protocol version on control commands | 2 |
-| P2 | `dnsPort()` always picks pool index 1, so a two-worker pool shares DNS with bulk transfer | 3 |
-| P2 | SSH config import does not use `ssh -G`, so imported profiles may differ from `/usr/bin/ssh` | 6 |
-| P2 | HEV parameters (`mtu: 8500`, `multi-queue: false`, 606 KB task stack, 512 KB TCP buffer) have no benchmark evidence | 8 |
-| P2 | No benchmark harness, so no baseline exists for any tuning decision | 1 |
-| P2 | DNS has no resolver latency tracking or fastest-resolver selection; no IPv6 resolver support | 9 |
-| P2 | UDP relay has no interoperability test against `badvpn-udpgw` | 9 |
-| P2 | Full UDP relay carries UDP over a persistent TCP SSH path, so QUIC/gaming/VoIP remain subject to head-of-line blocking | 9 |
+| P2 | Run live VPS controlled comparisons across HEV settings (`mtu`, `multi-queue`, stack/buffers) and record real-network soak baselines | 1, 8 |
+| P2 | Run live root daemon install/start/poll/stop/PF kill-switch failure-injection & `badvpn-udpgw` integration checks on a real VPS | 2, 4, 9 |
 
 ## Notes on delivered security work
 

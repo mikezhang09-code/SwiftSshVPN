@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import ServiceManagement
+import HelperAuthorization
 
 enum ProxyMode: String, Codable, CaseIterable, Identifiable {
     case fullVPN = "Full VPN (utun)"
@@ -32,6 +33,12 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
     var sshPoolSize: Int = 2
     var autoReconnect: Bool = true
     var killSwitch: Bool = false
+    var systemKillSwitch: Bool = false
+    var allowPacDirectFallback: Bool = false
+    var blockIPv6Dns: Bool = false
+    var reconnectMaxDelaySeconds: Int = 12
+    var autoFailoverAfterAttempts: Int = 3
+    var hevConfig: HevTunnelConfig = .default
     var bypassLAN: Bool = true
     var bypassChinaIPs: Bool = false
     var customBypassCIDRs: [String] = []
@@ -58,6 +65,8 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         case id, name, hostname, port, username, authMode, privateKeyPath
         case socksPort, httpProxyPort, proxyMode, enableFullVPN
         case sshPoolSize, autoReconnect, killSwitch
+        case systemKillSwitch, allowPacDirectFallback, blockIPv6Dns
+        case reconnectMaxDelaySeconds, autoFailoverAfterAttempts, hevConfig
         case bypassLAN, bypassChinaIPs, customBypassCIDRs, customProxyCIDRs, dnsServers
         case enableUdpRelay, udpgwPort
         case proxyJump, identityAgent, portForwards
@@ -87,6 +96,14 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         sshPoolSize = max(1, min(4, decodedPool))
         autoReconnect = try c.decodeIfPresent(Bool.self, forKey: .autoReconnect) ?? true
         killSwitch = try c.decodeIfPresent(Bool.self, forKey: .killSwitch) ?? false
+        systemKillSwitch = try c.decodeIfPresent(Bool.self, forKey: .systemKillSwitch) ?? false
+        allowPacDirectFallback = try c.decodeIfPresent(Bool.self, forKey: .allowPacDirectFallback) ?? false
+        blockIPv6Dns = try c.decodeIfPresent(Bool.self, forKey: .blockIPv6Dns) ?? false
+        let decodedMaxDelay = try c.decodeIfPresent(Int.self, forKey: .reconnectMaxDelaySeconds) ?? 12
+        reconnectMaxDelaySeconds = max(4, min(60, decodedMaxDelay))
+        let decodedFailover = try c.decodeIfPresent(Int.self, forKey: .autoFailoverAfterAttempts) ?? 3
+        autoFailoverAfterAttempts = max(1, min(20, decodedFailover))
+        hevConfig = try c.decodeIfPresent(HevTunnelConfig.self, forKey: .hevConfig) ?? .default
         bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
         bypassChinaIPs = try c.decodeIfPresent(Bool.self, forKey: .bypassChinaIPs) ?? false
         customBypassCIDRs = try c.decodeIfPresent([String].self, forKey: .customBypassCIDRs) ?? []
@@ -117,6 +134,12 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         try c.encode(sshPoolSize, forKey: .sshPoolSize)
         try c.encode(autoReconnect, forKey: .autoReconnect)
         try c.encode(killSwitch, forKey: .killSwitch)
+        try c.encode(systemKillSwitch, forKey: .systemKillSwitch)
+        try c.encode(allowPacDirectFallback, forKey: .allowPacDirectFallback)
+        try c.encode(blockIPv6Dns, forKey: .blockIPv6Dns)
+        try c.encode(reconnectMaxDelaySeconds, forKey: .reconnectMaxDelaySeconds)
+        try c.encode(autoFailoverAfterAttempts, forKey: .autoFailoverAfterAttempts)
+        try c.encode(hevConfig, forKey: .hevConfig)
         try c.encode(bypassLAN, forKey: .bypassLAN)
         try c.encode(bypassChinaIPs, forKey: .bypassChinaIPs)
         try c.encode(customBypassCIDRs, forKey: .customBypassCIDRs)

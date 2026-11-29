@@ -8,70 +8,131 @@ private let hevInstalledPath = "\(helperInstallDir)/hev-socks5-tunnel"
 private let vpnHelperShPath = "\(helperInstallDir)/vpn-helper.sh"
 private let socketPath = "/var/run/com.swiftsshvpn.helper.sock"
 private let runRootDir = "/var/run/swiftsshvpn"
+private let pfTokenFilePath = "\(runRootDir)/pf_killswitch.token"
 private let authorizedClientPath = "\(helperInstallDir)/\(HelperAuthorization.recordFileName)"
-private let helperProtocolVersion = "4"
-
-private struct HelperRequest: Decodable {
-    let cmd: String
-    let socksPort: Int?
-    let vpsIP: String?
-    let ipv6TcpEnabled: Bool?
-    let bypassCidrs: [String]?
-    let proxyCidrs: [String]?
-    let dnsServers: [String]?
-    let offset: UInt64?
-}
-
-private struct HelperResponse: Encodable {
-    var ok: Bool
-    var error: String? = nil
-    var version: String? = nil
-    var hevSha256: String? = nil
-    var helperShSha256: String? = nil
-    var runDir: String? = nil
-    var status: String? = nil
-    var logDelta: String? = nil
-    var nextOffset: UInt64? = nil
-    var authorized: Bool? = nil
-}
 
 private final class HelperDaemonState {
     private let lock = NSLock()
+    private var activeRunId: String?
     private var activeRunDir: String?
     private var activeProcess: Process?
+    private var pfEnableToken: String?
+    private var pfKillSwitchActive = false
 
-    func currentRunDir() -> String? {
-        lock.withLock { activeRunDir }
+    func currentSession(requestedRunId: String?) -> (runId: String, runDir: String)? {
+        lock.withLock {
+            guard HelperRunOwnership.pollMatches(requestedRunId: requestedRunId, activeRunId: activeRunId),
+                  let runId = activeRunId,
+                  let dir = activeRunDir else {
+                return nil
+            }
+            return (runId, dir)
+        }
     }
 
-    func setActive(runDir: String, process: Process) {
+    func setActive(runId: String, runDir: String, process: Process) {
         lock.withLock {
+            activeRunId = runId
             activeRunDir = runDir
             activeProcess = process
         }
     }
 
-    func stopActive() {
-        let (dir, proc) = lock.withLock { () -> (String?, Process?) in
+    func enableSystemKillSwitch(vpsIP: String, sshPort: Int, utunInterface: String?, bypassCidrs: [String]) -> String? {
+        guard let rules = PfKillSwitchPolicy.renderAnchorRules(
+            vpsIP: vpsIP,
+            sshPort: sshPort,
+            utunInterface: utunInterface,
+            bypassCidrs: bypassCidrs
+        ) else {
+            return "Invalid parameters for PF kill switch rules"
+        }
+
+        let loadResult = runPfctl(arguments: ["-a", PfKillSwitchPolicy.anchorName, "-f", "-"], stdinText: rules)
+        guard loadResult.exitCode == 0 else {
+            return "pfctl failed loading anchor: \(loadResult.stderr)"
+        }
+
+        let needsToken = lock.withLock { pfEnableToken == nil }
+        if needsToken {
+            let enableRes = runPfctl(arguments: ["-E"], stdinText: nil)
+            // `pfctl -E` prints "Token : <number>" to stderr.
+            let combined = "\(enableRes.stdout)\n\(enableRes.stderr)"
+            if let token = Self.extractPfToken(from: combined) {
+                lock.withLock {
+                    pfEnableToken = token
+                    pfKillSwitchActive = true
+                }
+                try? token.write(toFile: pfTokenFilePath, atomically: true, encoding: .utf8)
+            } else {
+                lock.withLock { pfKillSwitchActive = true }
+            }
+        } else {
+            lock.withLock { pfKillSwitchActive = true }
+        }
+        return nil
+    }
+
+    func disableSystemKillSwitch() {
+        let token = lock.withLock { () -> String? in
+            let t = pfEnableToken
+            pfEnableToken = nil
+            pfKillSwitchActive = false
+            return t
+        }
+        _ = runPfctl(arguments: ["-a", PfKillSwitchPolicy.anchorName, "-F", "all"], stdinText: nil)
+        let effectiveToken = token ?? (try? String(contentsOfFile: pfTokenFilePath, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines))
+        if let effectiveToken, !effectiveToken.isEmpty {
+            _ = runPfctl(arguments: ["-X", effectiveToken], stdinText: nil)
+        }
+        try? FileManager.default.removeItem(atPath: pfTokenFilePath)
+    }
+
+    /// Cleans up any abandoned PF kill-switch anchor left over from a prior crashed daemon run.
+    func cleanupOrphanedKillSwitchAtStartup() {
+        _ = runPfctl(arguments: ["-a", PfKillSwitchPolicy.anchorName, "-F", "all"], stdinText: nil)
+        if let token = try? String(contentsOfFile: pfTokenFilePath, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !token.isEmpty {
+            _ = runPfctl(arguments: ["-X", token], stdinText: nil)
+        }
+        try? FileManager.default.removeItem(atPath: pfTokenFilePath)
+    }
+
+    @discardableResult
+    func stopActive(expectedRunId: String? = nil) -> HelperStopOutcome {
+        let (matched, dir, proc) = lock.withLock { () -> (Bool, String?, Process?) in
+            guard HelperRunOwnership.stopShouldProceed(requestedRunId: expectedRunId, activeRunId: activeRunId) else {
+                return (false, nil, nil)
+            }
             let d = activeRunDir
             let p = activeProcess
+            activeRunId = nil
             activeRunDir = nil
             activeProcess = nil
-            return (d, p)
+            return (true, d, p)
         }
-        guard let dir else { return }
+        guard matched, let dir else {
+            disableSystemKillSwitch()
+            return .alreadyStopped
+        }
+
         let stopFile = "\(dir)/stop"
         FileManager.default.createFile(atPath: stopFile, contents: Data())
 
         let statusFile = "\(dir)/status"
         let deadline = Date().addingTimeInterval(3.5)
+        var cleanExit = false
         while Date() < deadline {
             if let text = try? String(contentsOfFile: statusFile, encoding: .utf8)
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                text == "stopped" {
+                cleanExit = true
                 break
             }
             if let proc, !proc.isRunning {
+                cleanExit = true
                 break
             }
             usleep(100_000)
@@ -84,6 +145,48 @@ private final class HelperDaemonState {
             }
         }
         try? FileManager.default.removeItem(atPath: dir)
+        disableSystemKillSwitch()
+        return cleanExit ? .stopped : .stopTimedOut("vpn-helper.sh did not report stopped within 3.5s")
+    }
+
+    private func runPfctl(arguments: [String], stdinText: String?) -> (exitCode: Int32, stdout: String, stderr: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/sbin/pfctl")
+        proc.arguments = arguments
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        if let stdinText {
+            let inPipe = Pipe()
+            proc.standardInput = inPipe
+            inPipe.fileHandleForWriting.write(Data(stdinText.utf8))
+            try? inPipe.fileHandleForWriting.close()
+        } else {
+            proc.standardInput = FileHandle.nullDevice
+        }
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return (proc.terminationStatus, out, err)
+        } catch {
+            return (-1, "", error.localizedDescription)
+        }
+    }
+
+    private static func extractPfToken(from output: String) -> String? {
+        for line in output.components(separatedBy: .newlines) {
+            let lower = line.lowercased()
+            if lower.contains("token"), let colon = line.firstIndex(of: ":") {
+                let candidate = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty, candidate.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                    return candidate
+                }
+            }
+        }
+        return nil
     }
 }
 
@@ -211,7 +314,7 @@ private func handleClient(fd: Int32, state: HelperDaemonState) {
     HelperSocket.applyIoTimeouts(fd: fd)
 
     guard let creds = peerCredentials(fd: fd) else {
-        let err = HelperResponse(ok: false, error: "Unauthorized socket peer")
+        let err = HelperControlResponse(ok: false, error: "Unauthorized socket peer")
         if let data = try? JSONEncoder().encode(err) {
             HelperSocket.writeResponseLine(fd: fd, payload: data)
         }
@@ -232,18 +335,18 @@ private func handleClient(fd: Int32, state: HelperDaemonState) {
     }
 }
 
-private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDaemonState) -> HelperResponse {
-    guard let req = try? JSONDecoder().decode(HelperRequest.self, from: requestData) else {
-        return HelperResponse(ok: false, error: "Invalid helper request payload")
+private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDaemonState) -> HelperControlResponse {
+    guard let req = try? JSONDecoder().decode(HelperControlRequest.self, from: requestData) else {
+        return HelperControlResponse(ok: false, error: "Invalid helper request payload")
     }
 
     let decision = authorize(peer)
 
-    // `info` is read-only and lets an unauthorized app discover it must reinstall the helper.
+    // `info` is read-only and lets an unauthorized or version-mismatched app discover it must reinstall the helper.
     if req.cmd == "info" {
-        return HelperResponse(
+        return HelperControlResponse(
             ok: true,
-            version: helperProtocolVersion,
+            version: HelperProtocol.version,
             hevSha256: sha256Hex(ofFile: hevInstalledPath),
             helperShSha256: sha256Hex(ofFile: vpnHelperShPath),
             authorized: decision.isAuthorized
@@ -252,7 +355,11 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
 
     if case .denied(let reason) = decision {
         fputs("[helper] rejected '\(req.cmd)' from uid=\(peer.uid) pid=\(peer.pid): \(reason)\n", stderr)
-        return HelperResponse(ok: false, error: "Unauthorized: \(reason)")
+        return HelperControlResponse(ok: false, error: "Unauthorized: \(reason)")
+    }
+
+    if let versionError = HelperProtocol.validateVersion(req.version, cmd: req.cmd) {
+        return HelperControlResponse(ok: false, error: versionError, version: HelperProtocol.version)
     }
 
     let peerPid = peer.pid
@@ -260,24 +367,26 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
 
     case "start":
         guard let socksPort = req.socksPort, (1024...65535).contains(socksPort) else {
-            return HelperResponse(ok: false, error: "Invalid SOCKS5 port")
+            return HelperControlResponse(ok: false, error: "Invalid SOCKS5 port")
         }
         guard let vpsIP = req.vpsIP?.trimmingCharacters(in: .whitespacesAndNewlines), isValidIP(vpsIP) else {
-            return HelperResponse(ok: false, error: "Invalid VPS IP address")
+            return HelperControlResponse(ok: false, error: "Invalid VPS IP address")
         }
         guard FileManager.default.isExecutableFile(atPath: hevInstalledPath),
               FileManager.default.isExecutableFile(atPath: vpnHelperShPath) else {
-            return HelperResponse(ok: false, error: "Installed helper binaries missing under \(helperInstallDir)")
+            return HelperControlResponse(ok: false, error: "Installed helper binaries missing under \(helperInstallDir)")
         }
 
-        state.stopActive()
+        _ = state.stopActive()
 
+        let runId = (req.runId?.isEmpty == false ? req.runId : nil) ?? UUID().uuidString
         let validatedBypass = (req.bypassCidrs ?? []).compactMap(normalizeCIDR)
         let validatedProxy = (req.proxyCidrs ?? []).compactMap(normalizeCIDR)
         let validatedDns = (req.dnsServers ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { isValidIPv4($0) }
+            .filter { isValidIP($0) }
         let dnsArg = (validatedDns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : validatedDns).joined(separator: " ")
+        let hevConfig = req.hevConfig ?? .default
 
         do {
             let runDir = try ensureRootRunDirectory()
@@ -304,20 +413,42 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
                 validatedProxy.isEmpty ? "" : proxyFile,
                 dnsArg
             ]
+            var env = ProcessInfo.processInfo.environment
+            env["HEV_MTU"] = "\(hevConfig.mtu)"
+            env["HEV_MULTI_QUEUE"] = hevConfig.multiQueue ? "true" : "false"
+            env["HEV_TASK_STACK_SIZE"] = "\(hevConfig.taskStackSize)"
+            env["HEV_TCP_BUFFER_SIZE"] = "\(hevConfig.tcpBufferSize)"
+            env["HEV_CONNECT_TIMEOUT"] = "\(hevConfig.connectTimeoutMs)"
+            env["HEV_RW_TIMEOUT"] = "\(hevConfig.readWriteTimeoutMs)"
+            proc.environment = env
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = FileHandle.nullDevice
             proc.standardError = FileHandle.nullDevice
 
             try proc.run()
-            state.setActive(runDir: runDir, process: proc)
-            return HelperResponse(ok: true, runDir: runDir)
+            state.setActive(runId: runId, runDir: runDir, process: proc)
+
+            if req.enableSystemKillSwitch == true {
+                if let pfErr = state.enableSystemKillSwitch(
+                    vpsIP: vpsIP,
+                    sshPort: req.sshPort ?? 22,
+                    utunInterface: "utun",
+                    bypassCidrs: validatedBypass
+                ) {
+                    _ = state.stopActive(expectedRunId: runId)
+                    return HelperControlResponse(ok: false, error: pfErr, runId: runId)
+                }
+            }
+
+            return HelperControlResponse(ok: true, runDir: runDir, runId: runId)
         } catch {
-            return HelperResponse(ok: false, error: error.localizedDescription)
+            state.disableSystemKillSwitch()
+            return HelperControlResponse(ok: false, error: error.localizedDescription)
         }
 
     case "poll":
-        guard let dir = state.currentRunDir() else {
-            return HelperResponse(ok: true, status: "stopped", logDelta: "", nextOffset: req.offset ?? 0)
+        guard let (activeRunId, dir) = state.currentSession(requestedRunId: req.runId) else {
+            return HelperControlResponse(ok: true, runId: req.runId, status: "stopped", logDelta: "", nextOffset: req.offset ?? 0)
         }
         let status = (try? String(contentsOfFile: "\(dir)/status", encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "starting"
@@ -335,25 +466,53 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
             }
             try? handle.close()
         }
-        return HelperResponse(ok: true, runDir: dir, status: status, logDelta: delta, nextOffset: nextOffset)
+        return HelperControlResponse(ok: true, runDir: dir, runId: activeRunId, status: status, logDelta: delta, nextOffset: nextOffset)
+
+    case "killswitch":
+        if req.block == true {
+            guard let vpsIP = req.vpsIP?.trimmingCharacters(in: .whitespacesAndNewlines), isValidIP(vpsIP) else {
+                return HelperControlResponse(ok: false, error: "Invalid VPS IP for kill switch")
+            }
+            let validatedBypass = (req.bypassCidrs ?? []).compactMap(normalizeCIDR)
+            if let err = state.enableSystemKillSwitch(
+                vpsIP: vpsIP,
+                sshPort: req.sshPort ?? 22,
+                utunInterface: "utun",
+                bypassCidrs: validatedBypass
+            ) {
+                return HelperControlResponse(ok: false, error: err)
+            }
+            return HelperControlResponse(ok: true, status: "blocking")
+        } else {
+            state.disableSystemKillSwitch()
+            return HelperControlResponse(ok: true, status: "unblocked")
+        }
 
     case "stop":
-        state.stopActive()
-        return HelperResponse(ok: true, status: "stopped")
+        let outcome = state.stopActive(expectedRunId: req.runId)
+        switch outcome {
+        case .stopped:
+            return HelperControlResponse(ok: true, runId: req.runId, status: "stopped")
+        case .alreadyStopped:
+            return HelperControlResponse(ok: true, runId: req.runId, status: "already_stopped")
+        case .stopTimedOut(let reason):
+            return HelperControlResponse(ok: true, error: reason, runId: req.runId, status: "stop_timed_out")
+        }
 
     default:
-        return HelperResponse(ok: false, error: "Unsupported helper command")
+        return HelperControlResponse(ok: false, error: "Unsupported helper command")
     }
 }
 
 private func runDaemon() -> Never {
     signal(SIGPIPE, SIG_IGN)
     let state = HelperDaemonState()
+    state.cleanupOrphanedKillSwitchAtStartup()
 
     signal(SIGTERM, SIG_IGN)
     let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
     sigTermSrc.setEventHandler {
-        state.stopActive()
+        _ = state.stopActive()
         unlink(socketPath)
         exit(0)
     }

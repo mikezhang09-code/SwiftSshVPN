@@ -433,6 +433,12 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertTrue(profile.bypassLAN)
         XCTAssertFalse(profile.bypassChinaIPs)
         XCTAssertFalse(profile.killSwitch)
+        XCTAssertFalse(profile.systemKillSwitch)
+        XCTAssertFalse(profile.allowPacDirectFallback)
+        XCTAssertFalse(profile.blockIPv6Dns)
+        XCTAssertEqual(profile.reconnectMaxDelaySeconds, 12)
+        XCTAssertEqual(profile.autoFailoverAfterAttempts, 3)
+        XCTAssertEqual(profile.hevConfig, .default)
 
         let legacyLocalOnlyJSON = """
         {
@@ -521,9 +527,19 @@ final class SwiftSshVPNTests: XCTestCase {
         }
 
         let pac = HttpProxyServer.generatePacScript(socksPort: 1088, httpPort: 1089, bypassLAN: true, customBypassCIDRs: ["198.51.100.0/24"])
-        XCTAssertTrue(pac.contains("SOCKS5 127.0.0.1:1088; PROXY 127.0.0.1:1089; DIRECT"))
+        XCTAssertTrue(pac.contains("\"SOCKS5 127.0.0.1:1088; PROXY 127.0.0.1:1089\""))
+        XCTAssertFalse(pac.contains("PROXY 127.0.0.1:1089; DIRECT"))
         XCTAssertTrue(pac.contains("192.168.0.0"))
         XCTAssertTrue(pac.contains("198.51.100.0', '255.255.255.0'"))
+
+        let optInPac = HttpProxyServer.generatePacScript(
+            socksPort: 1088,
+            httpPort: 1089,
+            bypassLAN: true,
+            customBypassCIDRs: [],
+            allowDirectFallback: true
+        )
+        XCTAssertTrue(optInPac.contains("SOCKS5 127.0.0.1:1088; PROXY 127.0.0.1:1089; DIRECT"))
     }
 
     func testTrafficShardAndDnsValidation() {
@@ -840,5 +856,74 @@ final class SwiftSshVPNTests: XCTestCase {
             sourceRootOverride: dir.path
         )
         XCTAssertEqual(resolved?.standardizedFileURL, dir.standardizedFileURL)
+    }
+
+    func testDnsQuestionTypeAndSyntheticReplies() {
+        let aQuery = makeDnsQuery(txid: 0x1234, name: "example.com", qtype: 1)
+        let aaaaQuery = makeDnsQuery(txid: 0x5678, name: "example.com", qtype: 28)
+
+        XCTAssertEqual(DnsResponseCache.questionType(from: aQuery), 1)
+        XCTAssertEqual(DnsResponseCache.questionType(from: aaaaQuery), 28)
+
+        let servFail = DnsResponseCache.buildErrorResponse(from: aQuery, rcode: 2)
+        XCTAssertNotNil(servFail)
+        XCTAssertEqual(servFail![0], 0x12)
+        XCTAssertEqual(servFail![1], 0x34)
+        XCTAssertEqual(servFail![2] & 0x80, 0x80) // QR=1
+        XCTAssertEqual(servFail![3] & 0x0f, 2)    // SERVFAIL
+
+        let emptyAAAA = DnsResponseCache.buildErrorResponse(from: aaaaQuery, rcode: 0)
+        XCTAssertNotNil(emptyAAAA)
+        XCTAssertEqual(emptyAAAA![0], 0x56)
+        XCTAssertEqual(emptyAAAA![1], 0x78)
+        XCTAssertEqual(emptyAAAA![3] & 0x0f, 0) // NOERROR
+        XCTAssertEqual(emptyAAAA![7], 0)        // ANCOUNT = 0
+    }
+
+    func testProxyKillSwitchClosesActiveFlowsAndRejectsNewDials() throws {
+        let pool = OpenSshPortPool(ports: [65501])
+        let transport = TunnelTransport.openSsh(pool: pool, log: { _ in })
+        let socksPort = try OpenSshTunnelProcess.pickFreeLoopbackPort()
+        let socks = Socks5Server(port: socksPort, transport: transport, blockIPv6Dns: true)
+        try socks.start()
+        defer { socks.stop() }
+
+        let httpPort = try OpenSshTunnelProcess.pickFreeLoopbackPort()
+        let http = HttpProxyServer(port: httpPort, socksPort: socksPort, transport: transport, allowPacDirectFallback: false) { _, _, _ in }
+        try http.start()
+        defer { http.stop() }
+
+        // Engage strict proxy kill switch: listener remains reachable and must reply immediately
+        // with SOCKS5 connection-not-allowed (0x05) instead of dialing upstream.
+        socks.setKillSwitchBlocking(true, closeActiveFlows: true)
+        http.setKillSwitchBlocking(true, closeActiveFlows: true)
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = socksPort.bigEndian
+        let connRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(connRes, 0)
+
+        let greeting: [UInt8] = [5, 1, 0]
+        _ = greeting.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, 3) }
+        var gReply = [UInt8](repeating: 0, count: 2)
+        XCTAssertEqual(Darwin.read(fd, &gReply, 2), 2)
+        XCTAssertEqual(gReply, [5, 0])
+
+        let connectReq: [UInt8] = [5, 1, 0, 1, 1, 1, 1, 1, 0, 80]
+        _ = connectReq.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, connectReq.count) }
+        var cReply = [UInt8](repeating: 0, count: 10)
+        let n = Darwin.read(fd, &cReply, 10)
+        XCTAssertGreaterThanOrEqual(n, 2)
+        XCTAssertEqual(cReply[1], 5) // Connection refused / not allowed by ruleset
     }
 }

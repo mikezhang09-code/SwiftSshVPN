@@ -1,0 +1,215 @@
+import XCTest
+@testable import SwiftSshVPN
+
+final class TunnelSupervisorTests: XCTestCase {
+    private final class FakeWorkerHandle: TunnelWorkerHandle, @unchecked Sendable {
+        let workerId = UUID()
+        let socksPort: UInt16
+        var controlSocketPath: String?
+        private let lock = NSLock()
+        private var _isRunning: Bool
+        private(set) var stopCallCount = 0
+        var lastErrorLine: String?
+        var onUnexpectedExit: ((Int32) -> Void)?
+
+        init(port: UInt16, isRunning: Bool = true) {
+            self.socksPort = port
+            self._isRunning = isRunning
+        }
+
+        var isRunning: Bool {
+            lock.withLock { _isRunning }
+        }
+
+        func simulateCrash(code: Int32 = 255) {
+            lock.withLock { _isRunning = false }
+            onUnexpectedExit?(code)
+        }
+
+        func stop() {
+            lock.withLock {
+                _isRunning = false
+                stopCallCount += 1
+            }
+        }
+    }
+
+    @MainActor
+    func testSupervisorInitialPoolAndBringUpExitReconciliation() {
+        let supervisor = TunnelSupervisor()
+        let attemptId = UUID()
+        supervisor.beginAttempt(id: attemptId)
+        let epoch = supervisor.poolEpoch
+
+        let w1 = FakeWorkerHandle(port: 40001)
+        let w2 = FakeWorkerHandle(port: 40002)
+        supervisor.registerLaunchingWorker(handle: w1, attemptId: attemptId, epoch: epoch, isPrimary: true)
+        supervisor.registerLaunchingWorker(handle: w2, attemptId: attemptId, epoch: epoch, isPrimary: false)
+
+        // w2 dies during bring-up before ready/connected
+        let exited = supervisor.handleWorkerExit(
+            workerId: w2.workerId,
+            attemptId: attemptId,
+            epoch: epoch,
+            port: w2.socksPort,
+            code: 255
+        )
+        XCTAssertEqual(exited?.lifecycle, .exited)
+        XCTAssertTrue(supervisor.markWorkerReady(workerId: w1.workerId, attemptId: attemptId, epoch: epoch))
+        XCTAssertFalse(supervisor.markWorkerReady(workerId: w2.workerId, attemptId: attemptId, epoch: epoch))
+        supervisor.markConnected()
+
+        XCTAssertEqual(supervisor.activePorts, [40001])
+        XCTAssertEqual(supervisor.missingWorkerCount(targetPoolSize: 2), 1)
+
+        // If w1 dies silently before reconcile runs, reconcileDeadWorkers drops it instead of counting it alive
+        w1.simulateCrash()
+        let removed = supervisor.reconcileDeadWorkers()
+        XCTAssertEqual(removed.map(\.port), [40001])
+        XCTAssertTrue(supervisor.activePorts.isEmpty)
+    }
+
+    @MainActor
+    func testSupervisorStaleCallbackWithReusedPortIsIgnored() {
+        let supervisor = TunnelSupervisor()
+        let attempt1 = UUID()
+        supervisor.beginAttempt(id: attempt1)
+
+        let oldWorker = FakeWorkerHandle(port: 41000)
+        supervisor.registerLaunchingWorker(handle: oldWorker, attemptId: attempt1, epoch: supervisor.poolEpoch, isPrimary: true)
+        XCTAssertTrue(supervisor.markWorkerReady(workerId: oldWorker.workerId, attemptId: attempt1, epoch: supervisor.poolEpoch))
+        let oldEpoch = supervisor.poolEpoch
+
+        // Refresh replaces pool with new worker that happens to reuse port 41000
+        let replacement = FakeWorkerHandle(port: 41000)
+        let swap = supervisor.installReplacementPool(newHandles: [replacement], attemptId: attempt1)
+        XCTAssertNotNil(swap)
+        XCTAssertEqual(swap?.retired.count, 1)
+
+        // Late exit from oldWorker must NOT remove replacement even though attemptId & port match
+        let accepted = supervisor.handleWorkerExit(
+            workerId: oldWorker.workerId,
+            attemptId: attempt1,
+            epoch: oldEpoch,
+            port: 41000,
+            code: 255
+        )
+        XCTAssertNil(accepted)
+        XCTAssertEqual(supervisor.activePorts, [41000])
+        XCTAssertEqual(supervisor.activeWorkerIds, [replacement.workerId])
+    }
+
+    @MainActor
+    func testSupervisorMultipleExitsAndManualDisconnectStopAllHandles() {
+        let supervisor = TunnelSupervisor()
+        let attempt = UUID()
+        supervisor.beginAttempt(id: attempt)
+        let epoch = supervisor.poolEpoch
+
+        let w1 = FakeWorkerHandle(port: 42001)
+        let w2 = FakeWorkerHandle(port: 42002)
+        let w3 = FakeWorkerHandle(port: 42003)
+        for (i, w) in [w1, w2, w3].enumerated() {
+            supervisor.registerLaunchingWorker(handle: w, attemptId: attempt, epoch: epoch, isPrimary: i == 0)
+            XCTAssertTrue(supervisor.markWorkerReady(workerId: w.workerId, attemptId: attempt, epoch: epoch))
+        }
+        supervisor.markConnected()
+
+        // Two simultaneous exits leave 1 live worker and 2 missing
+        XCTAssertNotNil(supervisor.handleWorkerExit(workerId: w1.workerId, attemptId: attempt, epoch: epoch, port: w1.socksPort, code: 255))
+        XCTAssertNotNil(supervisor.handleWorkerExit(workerId: w2.workerId, attemptId: attempt, epoch: epoch, port: w2.socksPort, code: 255))
+        XCTAssertEqual(supervisor.activePorts, [42003])
+        XCTAssertEqual(supervisor.missingWorkerCount(targetPoolSize: 3), 2)
+
+        supervisor.resetToIdle()
+        XCTAssertEqual(w3.stopCallCount, 1)
+        XCTAssertTrue(supervisor.activePorts.isEmpty)
+        XCTAssertEqual(supervisor.phase, .idle)
+    }
+
+    @MainActor
+    func testSupervisorRetireWorkersImmediateWhenIdle() {
+        let supervisor = TunnelSupervisor()
+        let w1 = FakeWorkerHandle(port: 43001)
+        var recordedRemaining: Int?
+        supervisor.retireWorkers([w1], activeFlowCount: { 0 }, graceSeconds: 1.5) { remaining in
+            recordedRemaining = remaining
+        }
+        XCTAssertEqual(w1.stopCallCount, 1)
+        XCTAssertEqual(recordedRemaining, 0)
+    }
+
+    func testRouteFingerprintAndDebouncerPolicy() {
+        let a = NetworkPathSnapshot(isUp: true, interfaces: ["en0"], routeFingerprint: "en0/192.168.110.1")
+        let b = NetworkPathSnapshot(isUp: true, interfaces: ["en0"], routeFingerprint: "en0/172.20.10.1")
+        let c = NetworkPathSnapshot(isUp: true, interfaces: ["en0"], routeFingerprint: "en0/172.20.10.1")
+        XCTAssertTrue(NetworkPathSnapshot.requiresWorkerRefresh(from: a, to: b))
+        XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: b, to: c))
+
+        var debouncer = NetworkPathDebouncer(debounceSeconds: 0.6, cooldownSeconds: 2.0)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        XCTAssertEqual(debouncer.delayBeforeTrigger(now: t0), 0.6, accuracy: 0.001)
+        XCTAssertEqual(debouncer.delayBeforeTrigger(now: t0, forceImmediate: true), 0, accuracy: 0.001)
+        debouncer.markTriggered(at: t0)
+        // Half a second later cooldown still has 1.5s left
+        XCTAssertEqual(debouncer.delayBeforeTrigger(now: t0.addingTimeInterval(0.5)), 1.5, accuracy: 0.001)
+        XCTAssertEqual(debouncer.delayBeforeTrigger(now: t0.addingTimeInterval(3.0)), 0.6, accuracy: 0.001)
+    }
+
+    func testDnsPortSelectsHealthyLeastLoadedWorker() {
+        let pool = OpenSshPortPool(ports: [5001, 5002, 5003])
+        // When all are idle & healthy, avoids primary index 0 tie-break
+        XCTAssertEqual(pool.dnsPort(), 5002)
+
+        // When 5002 accumulates failures and reaches quarantine, skips 5002 and chooses healthy idle 5003
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            pool.recordDialFailure(on: 5002)
+        }
+        XCTAssertEqual(pool.dnsPort(), 5003)
+
+        // When both secondaries are quarantined or busy, picks healthy idle primary 5001
+        let lease5003 = pool.beginFlow(on: 5003)
+        defer { lease5003.end() }
+        XCTAssertEqual(pool.dnsPort(), 5001)
+    }
+
+    func testErrorClassifierRedactionMetricsAndSupportBundleExport() throws {
+        XCTAssertEqual(OpenSshErrorClassifier.classify(stderr: "Permission denied (publickey)."), "auth_failed")
+        XCTAssertEqual(OpenSshErrorClassifier.classify(stderr: "Host key verification failed."), "host_key_failed")
+        XCTAssertEqual(OpenSshErrorClassifier.classify(stderr: "ssh: connect to host 1.2.3.4 port 22: Can't assign requested address"), "address_not_available")
+
+        let scrubbed = ConnectionEvent.redactSensitiveTokens("SSH_ASKPASS_SECRET=supersecret password=hunter2 ok")
+        XCTAssertFalse(scrubbed.contains("supersecret"))
+        XCTAssertFalse(scrubbed.contains("hunter2"))
+
+        let buffer = EventRingBuffer(capacity: 3)
+        for i in 1...5 {
+            buffer.append(ConnectionEvent(category: .pool, eventName: "ev\(i)", reasonCode: "r\(i)", attemptId: UUID()))
+        }
+        XCTAssertEqual(buffer.snapshot().map(\.eventName), ["ev3", "ev4", "ev5"])
+
+        let collector = RuntimeMetricsCollector()
+        collector.incrementReconnectAttempts()
+        collector.incrementSuccessfulRecoveries()
+        collector.recordDnsQuery(cacheHit: true)
+        collector.recordDnsQuery(cacheHit: false)
+        let snap = collector.buildSnapshot(bytesSent: 1024, bytesReceived: 2048, workers: [])
+        XCTAssertEqual(snap.reconnectAttempts, 1)
+        XCTAssertEqual(snap.successfulRecoveries, 1)
+        XCTAssertEqual(snap.dnsQueries, 2)
+        XCTAssertEqual(snap.dnsCacheHits, 1)
+
+        let data = try SupportBundleExporter.exportJSON(
+            profileName: "Tokyo",
+            endpoint: "ubuntu@1.2.3.4:22",
+            mode: "Full VPN",
+            utunName: "utun8",
+            snapshot: snap,
+            events: buffer.snapshot(),
+            logs: ["[12:00:00] password=mysecret connected"]
+        )
+        let jsonText = String(data: data, encoding: .utf8) ?? ""
+        XCTAssertTrue(jsonText.contains("\"reconnectAttempts\" : 1"))
+        XCTAssertFalse(jsonText.contains("mysecret"))
+    }
+}

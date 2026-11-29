@@ -1,0 +1,194 @@
+import XCTest
+import Darwin
+@testable import SwiftSshVPN
+import HelperAuthorization
+
+final class HelperProtocolTests: XCTestCase {
+    func testProtocolVersionValidationAllowsInfoAndRejectsMismatches() {
+        XCTAssertNil(HelperProtocol.validateVersion(nil, cmd: "info"))
+        XCTAssertNil(HelperProtocol.validateVersion("1", cmd: "info"))
+
+        XCTAssertNil(HelperProtocol.validateVersion(HelperProtocol.version, cmd: "start"))
+        XCTAssertNotNil(HelperProtocol.validateVersion(nil, cmd: "start"))
+        XCTAssertNotNil(HelperProtocol.validateVersion("4", cmd: "start"))
+        XCTAssertNotNil(HelperProtocol.validateVersion("999", cmd: "stop"))
+    }
+
+    func testHelperRunOwnershipPreventsStalePollOrStopFromAffectingNewRun() {
+        XCTAssertFalse(HelperRunOwnership.pollMatches(requestedRunId: "run-A", activeRunId: nil))
+        XCTAssertFalse(HelperRunOwnership.pollMatches(requestedRunId: "run-A", activeRunId: "run-B"))
+        XCTAssertTrue(HelperRunOwnership.pollMatches(requestedRunId: "run-B", activeRunId: "run-B"))
+        XCTAssertTrue(HelperRunOwnership.pollMatches(requestedRunId: nil, activeRunId: "run-B"))
+
+        XCTAssertFalse(HelperRunOwnership.stopShouldProceed(requestedRunId: "run-A", activeRunId: nil))
+        XCTAssertFalse(HelperRunOwnership.stopShouldProceed(requestedRunId: "run-A", activeRunId: "run-B"))
+        XCTAssertTrue(HelperRunOwnership.stopShouldProceed(requestedRunId: "run-B", activeRunId: "run-B"))
+        // Unscoped cleanup stop (runId == nil) stops whichever run is currently active.
+        XCTAssertTrue(HelperRunOwnership.stopShouldProceed(requestedRunId: nil, activeRunId: "run-B"))
+    }
+
+    func testHevTunnelConfigDefaultsAndClamping() {
+        let def = HevTunnelConfig.default
+        XCTAssertEqual(def.mtu, 8500)
+        XCTAssertFalse(def.multiQueue)
+        XCTAssertEqual(def.taskStackSize, 606_208)
+        XCTAssertEqual(def.tcpBufferSize, 524_288)
+        XCTAssertEqual(def.connectTimeoutMs, 15_000)
+        XCTAssertEqual(def.readWriteTimeoutMs, 120_000)
+
+        let extreme = HevTunnelConfig(
+            mtu: 100,
+            multiQueue: true,
+            taskStackSize: 1000,
+            tcpBufferSize: 100_000_000,
+            connectTimeoutMs: 10,
+            readWriteTimeoutMs: 9_999_999
+        )
+        XCTAssertEqual(extreme.mtu, 576)
+        XCTAssertTrue(extreme.multiQueue)
+        XCTAssertEqual(extreme.taskStackSize, 65_536)
+        XCTAssertEqual(extreme.tcpBufferSize, 4_194_304)
+        XCTAssertEqual(extreme.connectTimeoutMs, 1_000)
+        XCTAssertEqual(extreme.readWriteTimeoutMs, 600_000)
+    }
+
+    func testPfKillSwitchPolicyRendersValidAnchorAndRejectsInjection() {
+        let rules = PfKillSwitchPolicy.renderAnchorRules(
+            vpsIP: "168.138.193.187",
+            sshPort: 2222,
+            utunInterface: "utun",
+            bypassCidrs: ["192.168.0.0/16", "invalid;drop all", "10.0.0.0/8"]
+        )
+        XCTAssertNotNil(rules)
+        XCTAssertTrue(rules!.contains("pass quick on lo0 all"))
+        XCTAssertTrue(rules!.contains("pass out quick proto tcp from any to 168.138.193.187 port 2222"))
+        XCTAssertTrue(rules!.contains("pass out quick on utun all"))
+        XCTAssertTrue(rules!.contains("pass out quick from any to 192.168.0.0/16"))
+        XCTAssertTrue(rules!.contains("pass out quick from any to 10.0.0.0/8"))
+        XCTAssertFalse(rules!.contains("invalid;drop"))
+        XCTAssertTrue(rules!.hasSuffix("block drop out all\n"))
+
+        XCTAssertNil(PfKillSwitchPolicy.renderAnchorRules(vpsIP: "not-an-ip;rm -rf /", sshPort: 22))
+        XCTAssertNil(PfKillSwitchPolicy.renderAnchorRules(vpsIP: "1.2.3.4", sshPort: 70000))
+    }
+
+    func testParseNetworkRefreshFingerprint() {
+        XCTAssertEqual(
+            TunnelHelperClient.parseNetworkRefreshFingerprint(from: "[helper] network refresh complete (en0/172.20.10.1)"),
+            "en0/172.20.10.1"
+        )
+        XCTAssertNil(TunnelHelperClient.parseNetworkRefreshFingerprint(from: "[helper] starting utun"))
+    }
+
+    func testUnixSocketHelperProtocolRoundTripStartPollStop() throws {
+        // Exercises info, version rejection, start, poll, run-ID isolation, and stop over AF_UNIX.
+        let sockPath = NSTemporaryDirectory() + "swiftsshvpn-test-\(UUID().uuidString.prefix(8)).sock"
+        unlink(sockPath)
+        defer { unlink(sockPath) }
+
+        let listenFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFd, 0)
+        defer { Darwin.close(listenFd) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        _ = sockPath.withCString { cstr in
+            withUnsafeMutablePointer(to: &addr.sun_path.0) { dst in
+                strncpy(dst, cstr, maxLen - 1)
+            }
+        }
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRes, 0)
+        XCTAssertEqual(Darwin.listen(listenFd, 16), 0)
+
+        final class MockDaemonState: @unchecked Sendable {
+            let lock = NSLock()
+            var activeRunId: String?
+            var running = true
+        }
+        let daemonState = MockDaemonState()
+
+        let serverQueue = DispatchQueue(label: "test.mock.helper")
+        serverQueue.async {
+            while daemonState.lock.withLock({ daemonState.running }) {
+                let cfd = Darwin.accept(listenFd, nil, nil)
+                if cfd < 0 { break }
+                defer { Darwin.close(cfd) }
+                HelperSocket.applyIoTimeouts(fd: cfd)
+                guard let line = HelperSocket.readRequestLine(fd: cfd, deadline: Date().addingTimeInterval(2)),
+                      let req = try? JSONDecoder().decode(HelperControlRequest.self, from: line) else {
+                    continue
+                }
+                let resp: HelperControlResponse
+                if let err = HelperProtocol.validateVersion(req.version, cmd: req.cmd) {
+                    resp = HelperControlResponse(ok: false, error: err, version: HelperProtocol.version)
+                } else {
+                    switch req.cmd {
+                    case "info":
+                        resp = HelperControlResponse(ok: true, version: HelperProtocol.version, authorized: true)
+                    case "start":
+                        let rid = req.runId ?? "auto"
+                        daemonState.lock.withLock { daemonState.activeRunId = rid }
+                        resp = HelperControlResponse(ok: true, runDir: "/tmp/mock", runId: rid)
+                    case "poll":
+                        let active = daemonState.lock.withLock { daemonState.activeRunId }
+                        if HelperRunOwnership.pollMatches(requestedRunId: req.runId, activeRunId: active) {
+                            resp = HelperControlResponse(ok: true, runId: active, status: "running:utun9", logDelta: "[helper] ready\n", nextOffset: 15)
+                        } else {
+                            resp = HelperControlResponse(ok: true, runId: req.runId, status: "stopped", logDelta: "", nextOffset: req.offset ?? 0)
+                        }
+                    case "stop":
+                        let stopped: Bool = daemonState.lock.withLock {
+                            if HelperRunOwnership.stopShouldProceed(requestedRunId: req.runId, activeRunId: daemonState.activeRunId) {
+                                daemonState.activeRunId = nil
+                                return true
+                            }
+                            return false
+                        }
+                        resp = HelperControlResponse(ok: true, runId: req.runId, status: stopped ? "stopped" : "already_stopped")
+                    default:
+                        resp = HelperControlResponse(ok: false, error: "unsupported")
+                    }
+                }
+                if let data = try? JSONEncoder().encode(resp) {
+                    HelperSocket.writeResponseLine(fd: cfd, payload: data)
+                }
+            }
+        }
+        defer {
+            daemonState.lock.withLock { daemonState.running = false }
+            Darwin.shutdown(listenFd, SHUT_RDWR)
+        }
+
+        // 1. Mismatched version rejected on start, allowed on info
+        let info = try TunnelHelperClient.sendSocketRequest(HelperControlRequest(version: "0", cmd: "info"), socketPath: sockPath)
+        XCTAssertTrue(info.ok)
+        XCTAssertEqual(info.version, HelperProtocol.version)
+
+        let badStart = try TunnelHelperClient.sendSocketRequest(HelperControlRequest(version: "4", cmd: "start"), socketPath: sockPath)
+        XCTAssertFalse(badStart.ok)
+        XCTAssertTrue(badStart.error?.contains("protocol version") == true)
+
+        // 2. Valid start -> poll -> stale stop rejected -> matching stop succeeds
+        let start = try TunnelHelperClient.sendSocketRequest(HelperControlRequest(cmd: "start", runId: "run-2"), socketPath: sockPath)
+        XCTAssertTrue(start.ok)
+        XCTAssertEqual(start.runId, "run-2")
+
+        let poll2 = try TunnelHelperClient.sendSocketRequest(HelperControlRequest(cmd: "poll", runId: "run-2", offset: 0), socketPath: sockPath)
+        XCTAssertEqual(poll2.status, "running:utun9")
+
+        let staleStop = try TunnelHelperClient.sendSocketRequest(HelperControlRequest(cmd: "stop", runId: "run-1"), socketPath: sockPath)
+        XCTAssertEqual(staleStop.status, "already_stopped")
+
+        let pollStillAlive = try TunnelHelperClient.sendSocketRequest(HelperControlRequest(cmd: "poll", runId: "run-2", offset: 0), socketPath: sockPath)
+        XCTAssertEqual(pollStillAlive.status, "running:utun9")
+
+        let validStop = try TunnelHelperClient.sendSocketRequest(HelperControlRequest(cmd: "stop", runId: "run-2"), socketPath: sockPath)
+        XCTAssertEqual(validStop.status, "stopped")
+    }
+}

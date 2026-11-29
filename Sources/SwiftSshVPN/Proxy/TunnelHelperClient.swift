@@ -33,38 +33,27 @@ final class TunnelHelperClient: @unchecked Sendable {
     static let socketPath = "/var/run/com.swiftsshvpn.helper.sock"
     static let installDir = "/Library/PrivilegedHelperTools/com.swiftsshvpn.helper"
     static let plistPath = "/Library/LaunchDaemons/com.swiftsshvpn.helper.plist"
-    static let expectedVersion = "4"
+    static let expectedVersion = HelperProtocol.version
 
-    private struct DaemonRequest: Encodable {
-        let cmd: String
-        var socksPort: Int? = nil
-        var vpsIP: String? = nil
-        var ipv6TcpEnabled: Bool? = nil
-        var bypassCidrs: [String]? = nil
-        var proxyCidrs: [String]? = nil
-        var dnsServers: [String]? = nil
-        var offset: UInt64? = nil
-    }
-
-    private struct DaemonResponse: Decodable {
-        let ok: Bool
-        let error: String?
-        let version: String?
-        let hevSha256: String?
-        let helperShSha256: String?
-        let runDir: String?
-        let status: String?
-        let logDelta: String?
-        let nextOffset: UInt64?
-        let authorized: Bool?
-    }
-
+    private let lock = NSLock()
     private var monitorTask: Task<Void, Never>?
     private var stopping = false
+    private var activeRunId: String?
 
     var onLog: ((String) -> Void)?
     var onUnexpectedStop: ((String) -> Void)?
-    var onNetworkRefresh: (() -> Void)?
+    var onNetworkRefresh: ((String?) -> Void)?
+
+    /// Parses `[helper] network refresh complete (en0/172.20.10.1)` into `"en0/172.20.10.1"`.
+    static func parseNetworkRefreshFingerprint(from line: String) -> String? {
+        let marker = "[helper] network refresh complete"
+        guard let range = line.range(of: marker) else { return nil }
+        let suffix = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        if suffix.hasPrefix("("), suffix.hasSuffix(")"), suffix.count > 2 {
+            return String(suffix.dropFirst().dropLast())
+        }
+        return nil
+    }
 
     static func findResource(named name: String) -> URL? {
         if let url = Bundle.main.url(forResource: name, withExtension: nil) {
@@ -88,7 +77,7 @@ final class TunnelHelperClient: @unchecked Sendable {
 
     static func daemonStatus() -> PrivilegedHelperStatus {
         guard FileManager.default.fileExists(atPath: socketPath),
-              let info = try? sendSocketRequest(DaemonRequest(cmd: "info")),
+              let info = try? sendSocketRequest(HelperControlRequest(version: nil, cmd: "info")),
               info.ok else {
             return FileManager.default.fileExists(atPath: plistPath)
                 ? .needsUpdate("daemon not running")
@@ -203,29 +192,42 @@ final class TunnelHelperClient: @unchecked Sendable {
     func start(
         socksPort: UInt16,
         vpsIP: String,
+        sshPort: Int = 22,
         ipv6TcpEnabled: Bool = true,
         bypassCidrs: [String] = [],
         proxyCidrs: [String] = [],
-        dnsServers: [String] = ["1.1.1.1", "8.8.8.8"]
+        dnsServers: [String] = ["1.1.1.1", "8.8.8.8"],
+        hevConfig: HevTunnelConfig = .default,
+        enableSystemKillSwitch: Bool = false
     ) async throws -> String {
-        stopping = false
+        let runId = UUID().uuidString
+        lock.withLock {
+            stopping = false
+            activeRunId = runId
+        }
         if !Self.daemonStatus().isReady {
             onLog?("[helper] Installing/updating privileged LaunchDaemon helper (one-time admin prompt)...")
             try await Self.installOrUpdateDaemon()
         }
 
-        let startResp = try Self.sendSocketRequest(
-            DaemonRequest(
-                cmd: "start",
-                socksPort: Int(socksPort),
-                vpsIP: vpsIP,
-                ipv6TcpEnabled: ipv6TcpEnabled,
-                bypassCidrs: bypassCidrs,
-                proxyCidrs: proxyCidrs,
-                dnsServers: dnsServers
-            )
+        let startReq = HelperControlRequest(
+            cmd: "start",
+            runId: runId,
+            socksPort: Int(socksPort),
+            vpsIP: vpsIP,
+            sshPort: sshPort,
+            ipv6TcpEnabled: ipv6TcpEnabled,
+            bypassCidrs: bypassCidrs,
+            proxyCidrs: proxyCidrs,
+            dnsServers: dnsServers,
+            hevConfig: hevConfig,
+            enableSystemKillSwitch: enableSystemKillSwitch
         )
+        let startResp = try await Self.sendSocketRequestAsync(startReq)
         guard startResp.ok else {
+            lock.withLock {
+                if activeRunId == runId { activeRunId = nil }
+            }
             throw NSError(
                 domain: "TunnelHelperClient",
                 code: 2,
@@ -236,7 +238,9 @@ final class TunnelHelperClient: @unchecked Sendable {
         var logOffset: UInt64 = 0
         let deadline = Date().addingTimeInterval(15)
         while Date() < deadline {
-            let poll = try Self.sendSocketRequest(DaemonRequest(cmd: "poll", offset: logOffset))
+            let poll = try await Self.sendSocketRequestAsync(
+                HelperControlRequest(cmd: "poll", runId: runId, offset: logOffset)
+            )
             if let delta = poll.logDelta, !delta.isEmpty {
                 for line in delta.split(separator: "\n") {
                     onLog?(String(line))
@@ -247,56 +251,122 @@ final class TunnelHelperClient: @unchecked Sendable {
             if let text = poll.status?.trimmingCharacters(in: .whitespacesAndNewlines) {
                 if text.hasPrefix("running:") {
                     let iface = String(text.dropFirst("running:".count))
-                    startMonitor(initialOffset: logOffset)
+                    startMonitor(runId: runId, initialOffset: logOffset)
                     return iface
                 }
                 if text.hasPrefix("error:") {
                     let msg = String(text.dropFirst("error:".count))
-                    stop()
+                    _ = await stopAsync()
                     throw NSError(domain: "TunnelHelperClient", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
                 }
                 if text == "stopped" {
-                    stop()
+                    _ = await stopAsync()
                     throw NSError(domain: "TunnelHelperClient", code: 3, userInfo: [NSLocalizedDescriptionKey: "Tunnel helper stopped prematurely"])
                 }
             }
             try await Task.sleep(nanoseconds: 100_000_000)
         }
 
-        stop()
+        _ = await stopAsync()
         throw NSError(domain: "TunnelHelperClient", code: 4, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for utun interface"])
     }
 
-    func stop() {
-        stopping = true
-        monitorTask?.cancel()
-        monitorTask = nil
-        _ = try? Self.sendSocketRequest(DaemonRequest(cmd: "stop"))
+    func setSystemKillSwitch(
+        block: Bool,
+        vpsIP: String,
+        sshPort: Int = 22,
+        bypassCidrs: [String] = []
+    ) async -> String? {
+        let req = HelperControlRequest(
+            cmd: "killswitch",
+            vpsIP: vpsIP,
+            sshPort: sshPort,
+            bypassCidrs: bypassCidrs,
+            block: block
+        )
+        do {
+            let resp = try await Self.sendSocketRequestAsync(req)
+            return resp.ok ? nil : (resp.error ?? "Helper rejected kill switch update")
+        } catch {
+            return error.localizedDescription
+        }
     }
 
-    private func startMonitor(initialOffset: UInt64) {
-        monitorTask?.cancel()
+    /// Non-blocking helper stop for synchronous callers (e.g. `disconnectSync` on the main actor):
+    /// cancels the poll monitor immediately and performs the Unix-socket `stop` request in the
+    /// background so the UI can never freeze behind an unresponsive helper.
+    func stop() {
+        let (monitor, runId) = lock.withLock { () -> (Task<Void, Never>?, String?) in
+            stopping = true
+            let m = monitorTask
+            monitorTask = nil
+            let r = activeRunId
+            activeRunId = nil
+            return (m, r)
+        }
+        monitor?.cancel()
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = try? Self.sendSocketRequest(HelperControlRequest(cmd: "stop", runId: runId))
+        }
+    }
+
+    @discardableResult
+    func stopAsync() async -> HelperStopOutcome {
+        let (monitor, runId) = lock.withLock { () -> (Task<Void, Never>?, String?) in
+            stopping = true
+            let m = monitorTask
+            monitorTask = nil
+            let r = activeRunId
+            activeRunId = nil
+            return (m, r)
+        }
+        monitor?.cancel()
+        do {
+            let resp = try await Self.sendSocketRequestAsync(HelperControlRequest(cmd: "stop", runId: runId))
+            switch resp.status {
+            case "already_stopped":
+                return .alreadyStopped
+            case "stop_timed_out":
+                return .stopTimedOut(resp.error ?? "Helper stop timed out")
+            default:
+                return resp.ok ? .stopped : .stopTimedOut(resp.error ?? "Helper stop error")
+            }
+        } catch {
+            return .stopTimedOut(error.localizedDescription)
+        }
+    }
+
+    private func startMonitor(runId: String, initialOffset: UInt64) {
+        let existing = lock.withLock { () -> Task<Void, Never>? in
+            let old = monitorTask
+            monitorTask = nil
+            return old
+        }
+        existing?.cancel()
         var lastOffset = initialOffset
 
-        monitorTask = Task.detached { [weak self] in
+        let task = Task.detached { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 guard let self, !Task.isCancelled else { return }
 
-                if let poll = try? Self.sendSocketRequest(DaemonRequest(cmd: "poll", offset: lastOffset)) {
+                if let poll = try? await Self.sendSocketRequestAsync(
+                    HelperControlRequest(cmd: "poll", runId: runId, offset: lastOffset)
+                ) {
                     if let delta = poll.logDelta, !delta.isEmpty {
                         for line in delta.split(separator: "\n") {
                             let text = String(line)
                             self.onLog?(text)
                             if text.contains("[helper] network refresh complete") {
-                                self.onNetworkRefresh?()
+                                self.onNetworkRefresh?(Self.parseNetworkRefreshFingerprint(from: text))
                             }
                         }
                     }
                     lastOffset = poll.nextOffset ?? lastOffset
 
+                    let isStopping = self.lock.withLock { self.stopping }
                     if let status = poll.status?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !self.stopping,
+                       !isStopping,
                        (status == "stopped" || status.hasPrefix("error:")) {
                         self.onUnexpectedStop?(status)
                         return
@@ -304,9 +374,24 @@ final class TunnelHelperClient: @unchecked Sendable {
                 }
             }
         }
+        lock.withLock {
+            monitorTask = task
+        }
     }
 
-    private static func sendSocketRequest(_ req: DaemonRequest) throws -> DaemonResponse {
+    private static func sendSocketRequestAsync(_ req: HelperControlRequest) async throws -> HelperControlResponse {
+        try await withCheckedThrowingContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    cont.resume(returning: try sendSocketRequest(req))
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    static func sendSocketRequest(_ req: HelperControlRequest, socketPath path: String = socketPath) throws -> HelperControlResponse {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw NSError(domain: "TunnelHelperClient", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Unix socket creation failed"])
@@ -321,7 +406,7 @@ final class TunnelHelperClient: @unchecked Sendable {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-        _ = socketPath.withCString { cstr in
+        _ = path.withCString { cstr in
             withUnsafeMutablePointer(to: &addr.sun_path.0) { dst in
                 strncpy(dst, cstr, maxLen - 1)
             }
@@ -385,7 +470,7 @@ final class TunnelHelperClient: @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "Helper daemon closed the connection without a response"]
             )
         }
-        return try JSONDecoder().decode(DaemonResponse.self, from: responseData)
+        return try JSONDecoder().decode(HelperControlResponse.self, from: responseData)
     }
 
     private static func runOsascript(_ script: String) async throws {

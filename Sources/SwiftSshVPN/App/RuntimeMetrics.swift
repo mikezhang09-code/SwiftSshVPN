@@ -1,0 +1,351 @@
+import Foundation
+
+enum EventCategory: String, Codable, CaseIterable, Sendable {
+    case sshPath = "ssh_path"
+    case openSshProcess = "openssh_process"
+    case cssh = "cssh"
+    case pool = "pool"
+    case proxy = "proxy"
+    case helper = "helper_hev"
+    case control = "control"
+}
+
+struct ConnectionEvent: Identifiable, Codable, Equatable, Sendable {
+    let id: UUID
+    let timestamp: Date
+    let elapsedMs: UInt64
+    let category: EventCategory
+    let eventName: String
+    let reasonCode: String
+    let detail: String
+    let attemptId: UUID
+    let poolEpoch: UInt64
+    let workerId: UUID?
+    let workerPort: UInt16?
+    let helperRunId: String?
+    let transport: String
+    let profileId: UUID?
+    let vpnState: String
+    let networkFingerprint: String?
+    let remoteIP: String?
+    let retryNumber: Int?
+    let killSwitchActive: Bool
+
+    init(
+        timestamp: Date = Date(),
+        elapsedMs: UInt64 = 0,
+        category: EventCategory,
+        eventName: String,
+        reasonCode: String,
+        detail: String = "",
+        attemptId: UUID,
+        poolEpoch: UInt64 = 0,
+        workerId: UUID? = nil,
+        workerPort: UInt16? = nil,
+        helperRunId: String? = nil,
+        transport: String = "unknown",
+        profileId: UUID? = nil,
+        vpnState: String = "",
+        networkFingerprint: String? = nil,
+        remoteIP: String? = nil,
+        retryNumber: Int? = nil,
+        killSwitchActive: Bool = false
+    ) {
+        self.id = UUID()
+        self.timestamp = timestamp
+        self.elapsedMs = elapsedMs
+        self.category = category
+        self.eventName = eventName
+        self.reasonCode = reasonCode
+        self.detail = Self.redactSensitiveTokens(detail)
+        self.attemptId = attemptId
+        self.poolEpoch = poolEpoch
+        self.workerId = workerId
+        self.workerPort = workerPort
+        self.helperRunId = helperRunId
+        self.transport = transport
+        self.profileId = profileId
+        self.vpnState = vpnState
+        self.networkFingerprint = networkFingerprint
+        self.remoteIP = remoteIP
+        self.retryNumber = retryNumber
+        self.killSwitchActive = killSwitchActive
+    }
+
+    static func redactSensitiveTokens(_ text: String) -> String {
+        var result = text
+        let patterns = [
+            ("SSH_ASKPASS_SECRET=[^\\s]+", "SSH_ASKPASS_SECRET=<redacted>"),
+            ("password[=:]\\s*[^\\s,;]+", "password=<redacted>"),
+            ("passphrase[=:]\\s*[^\\s,;]+", "passphrase=<redacted>")
+        ]
+        for (pattern, replacement) in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(result.startIndex..<result.endIndex, in: result)
+                result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: replacement)
+            }
+        }
+        return result
+    }
+}
+
+final class EventRingBuffer: @unchecked Sendable {
+    private let capacity: Int
+    private let lock = NSLock()
+    private var storage: [ConnectionEvent] = []
+
+    init(capacity: Int = 500) {
+        self.capacity = max(1, capacity)
+    }
+
+    func append(_ event: ConnectionEvent) {
+        lock.withLock {
+            storage.append(event)
+            if storage.count > capacity {
+                storage.removeFirst(storage.count - capacity)
+            }
+        }
+    }
+
+    func snapshot() -> [ConnectionEvent] {
+        lock.withLock { storage }
+    }
+
+    func clear() {
+        lock.withLock {
+            storage.removeAll(keepingCapacity: true)
+        }
+    }
+}
+
+struct WorkerMetricSnapshot: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let port: UInt16
+    let lifecycle: String
+    let isPrimary: Bool
+    let startedAt: Date
+    let activeFlows: Int
+    let dials: UInt64
+    let failures: UInt64
+    let consecutiveFailures: Int
+    let quarantined: Bool
+    let lastError: String?
+}
+
+struct DnsResolverMetricSnapshot: Identifiable, Equatable, Sendable {
+    var id: String { server }
+    let server: String
+    let queries: UInt64
+    let failures: UInt64
+    let consecutiveFailures: Int
+    let ewmaLatencyMs: Double
+}
+
+struct RuntimeMetricsSnapshot: Equatable, Sendable {
+    static let empty = RuntimeMetricsSnapshot()
+
+    var disconnects: UInt64 = 0
+    var reconnectAttempts: UInt64 = 0
+    var successfulRecoveries: UInt64 = 0
+    var staleCallbacksIgnored: UInt64 = 0
+    var flowsClosedOnRefresh: UInt64 = 0
+    var workerQuarantines: UInt64 = 0
+    var crossWorkerRetries: UInt64 = 0
+
+    var dnsQueries: UInt64 = 0
+    var dnsCacheHits: UInt64 = 0
+    var dnsTimeouts: UInt64 = 0
+    var dnsRetries: UInt64 = 0
+
+    var bytesSent: UInt64 = 0
+    var bytesReceived: UInt64 = 0
+    var udpBytesSent: UInt64 = 0
+    var udpBytesReceived: UInt64 = 0
+
+    var workers: [WorkerMetricSnapshot] = []
+    var dnsResolvers: [DnsResolverMetricSnapshot] = []
+}
+
+/// Thread-safe accumulator updated off the main thread by proxy/DNS/pool hot paths and sampled periodically.
+final class RuntimeMetricsCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var disconnects: UInt64 = 0
+    private var reconnectAttempts: UInt64 = 0
+    private var successfulRecoveries: UInt64 = 0
+    private var staleCallbacksIgnored: UInt64 = 0
+    private var flowsClosedOnRefresh: UInt64 = 0
+    private var workerQuarantines: UInt64 = 0
+    private var crossWorkerRetries: UInt64 = 0
+
+    private var dnsQueries: UInt64 = 0
+    private var dnsCacheHits: UInt64 = 0
+    private var dnsTimeouts: UInt64 = 0
+    private var dnsRetries: UInt64 = 0
+    private var udpBytesSent: UInt64 = 0
+    private var udpBytesReceived: UInt64 = 0
+    private var dnsResolvers: [DnsResolverMetricSnapshot] = []
+
+    func incrementDisconnects() { lock.withLock { disconnects &+= 1 } }
+    func incrementReconnectAttempts() { lock.withLock { reconnectAttempts &+= 1 } }
+    func incrementSuccessfulRecoveries() { lock.withLock { successfulRecoveries &+= 1 } }
+    func incrementStaleCallbacksIgnored() { lock.withLock { staleCallbacksIgnored &+= 1 } }
+    func addFlowsClosedOnRefresh(_ count: UInt64) { lock.withLock { flowsClosedOnRefresh &+= count } }
+    func incrementWorkerQuarantines() { lock.withLock { workerQuarantines &+= 1 } }
+    func incrementCrossWorkerRetries() { lock.withLock { crossWorkerRetries &+= 1 } }
+
+    func recordDnsQuery(cacheHit: Bool) {
+        lock.withLock {
+            dnsQueries &+= 1
+            if cacheHit { dnsCacheHits &+= 1 }
+        }
+    }
+
+    func recordDnsTimeout() { lock.withLock { dnsTimeouts &+= 1 } }
+    func recordDnsRetry() { lock.withLock { dnsRetries &+= 1 } }
+
+    func addUdpBytes(sent: UInt64, received: UInt64) {
+        lock.withLock {
+            udpBytesSent &+= sent
+            udpBytesReceived &+= received
+        }
+    }
+
+    func updateDnsResolverSnapshots(_ snapshots: [DnsResolverMetricSnapshot]) {
+        lock.withLock {
+            dnsResolvers = snapshots
+        }
+    }
+
+    func buildSnapshot(
+        bytesSent: UInt64,
+        bytesReceived: UInt64,
+        workers: [WorkerMetricSnapshot]
+    ) -> RuntimeMetricsSnapshot {
+        lock.withLock {
+            RuntimeMetricsSnapshot(
+                disconnects: disconnects,
+                reconnectAttempts: reconnectAttempts,
+                successfulRecoveries: successfulRecoveries,
+                staleCallbacksIgnored: staleCallbacksIgnored,
+                flowsClosedOnRefresh: flowsClosedOnRefresh,
+                workerQuarantines: workerQuarantines,
+                crossWorkerRetries: crossWorkerRetries,
+                dnsQueries: dnsQueries,
+                dnsCacheHits: dnsCacheHits,
+                dnsTimeouts: dnsTimeouts,
+                dnsRetries: dnsRetries,
+                bytesSent: bytesSent,
+                bytesReceived: bytesReceived,
+                udpBytesSent: udpBytesSent,
+                udpBytesReceived: udpBytesReceived,
+                workers: workers,
+                dnsResolvers: dnsResolvers
+            )
+        }
+    }
+
+    func reset() {
+        lock.withLock {
+            disconnects = 0
+            reconnectAttempts = 0
+            successfulRecoveries = 0
+            staleCallbacksIgnored = 0
+            flowsClosedOnRefresh = 0
+            workerQuarantines = 0
+            crossWorkerRetries = 0
+            dnsQueries = 0
+            dnsCacheHits = 0
+            dnsTimeouts = 0
+            dnsRetries = 0
+            udpBytesSent = 0
+            udpBytesReceived = 0
+            dnsResolvers = []
+        }
+    }
+}
+
+enum OpenSshErrorClassifier {
+    static func classify(stderr: String) -> String {
+        let lower = stderr.lowercased()
+        if lower.contains("permission denied") || lower.contains("authentication failed") {
+            return "auth_failed"
+        }
+        if lower.contains("host key verification failed") || lower.contains("remote host identification has changed") {
+            return "host_key_failed"
+        }
+        if lower.contains("can't assign requested address") {
+            return "address_not_available"
+        }
+        if lower.contains("network is unreachable") || lower.contains("no route to host") {
+            return "network_unreachable"
+        }
+        if lower.contains("connection refused") {
+            return "connection_refused"
+        }
+        if lower.contains("timed out") || lower.contains("operation timed out") {
+            return "connection_timed_out"
+        }
+        if lower.contains("port forwarding failed") || lower.contains("could not request local forwarding") {
+            return "port_forward_failed"
+        }
+        if lower.contains("connection closed by remote") || lower.contains("broken pipe") {
+            return "remote_closed"
+        }
+        return "unexpected_exit"
+    }
+}
+
+struct SupportBundleExporter {
+    static func exportJSON(
+        profileName: String?,
+        endpoint: String?,
+        mode: String?,
+        utunName: String?,
+        snapshot: RuntimeMetricsSnapshot,
+        events: [ConnectionEvent],
+        logs: [String]
+    ) throws -> Data {
+        struct BundlePayload: Encodable {
+            let exportedAt: Date
+            let profileName: String
+            let endpoint: String
+            let mode: String
+            let utunName: String
+            let counters: [String: UInt64]
+            let events: [ConnectionEvent]
+            let recentLogs: [String]
+        }
+
+        let sanitizedLogs = logs.map { ConnectionEvent.redactSensitiveTokens($0) }
+        let payload = BundlePayload(
+            exportedAt: Date(),
+            profileName: profileName ?? "none",
+            endpoint: endpoint ?? "none",
+            mode: mode ?? "none",
+            utunName: utunName ?? "none",
+            counters: [
+                "disconnects": snapshot.disconnects,
+                "reconnectAttempts": snapshot.reconnectAttempts,
+                "successfulRecoveries": snapshot.successfulRecoveries,
+                "staleCallbacksIgnored": snapshot.staleCallbacksIgnored,
+                "flowsClosedOnRefresh": snapshot.flowsClosedOnRefresh,
+                "workerQuarantines": snapshot.workerQuarantines,
+                "crossWorkerRetries": snapshot.crossWorkerRetries,
+                "dnsQueries": snapshot.dnsQueries,
+                "dnsCacheHits": snapshot.dnsCacheHits,
+                "dnsTimeouts": snapshot.dnsTimeouts,
+                "dnsRetries": snapshot.dnsRetries,
+                "bytesSent": snapshot.bytesSent,
+                "bytesReceived": snapshot.bytesReceived,
+                "udpBytesSent": snapshot.udpBytesSent,
+                "udpBytesReceived": snapshot.udpBytesReceived
+            ],
+            events: events,
+            recentLogs: sanitizedLogs
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(payload)
+    }
+}

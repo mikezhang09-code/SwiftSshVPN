@@ -118,15 +118,30 @@ final class OpenSshPortPool: @unchecked Sendable {
         lock.withLock { isQuarantinedLocked(port, now: now) }
     }
 
-    /// Prefers a secondary worker for DNS queries when multiple SSH tunnels exist so bulk transfers
-    /// on the primary worker do not introduce head-of-line delay for DNS lookups.
-    func dnsPort() -> UInt16? {
+    /// Chooses a worker for DNS queries by health and load rather than pinning pool index 1.
+    /// Quarantined workers are avoided unless every worker is unhealthy; among equally idle healthy
+    /// workers, non-primary indices still win tie-breaks to stay clear of primary bulk setup work.
+    func dnsPort(now: Date = Date()) -> UInt16? {
         lock.withLock {
             guard !ports.isEmpty else { return nil }
-            if ports.count == 1 {
-                return ports[0]
+            let healthy = ports.filter { !isQuarantinedLocked($0, now: now) }
+            let candidates = healthy.isEmpty ? ports : healthy
+            return candidates.min { lhs, rhs in
+                let lhsLoad = activeFlows[lhs, default: 0]
+                let rhsLoad = activeFlows[rhs, default: 0]
+                if lhsLoad != rhsLoad { return lhsLoad < rhsLoad }
+                let lhsFail = health[lhs]?.consecutiveFailures ?? 0
+                let rhsFail = health[rhs]?.consecutiveFailures ?? 0
+                if lhsFail != rhsFail { return lhsFail < rhsFail }
+                let lhsTotalFail = health[lhs]?.failures ?? 0
+                let rhsTotalFail = health[rhs]?.failures ?? 0
+                if lhsTotalFail != rhsTotalFail { return lhsTotalFail < rhsTotalFail }
+                let lhsIdx = ports.firstIndex(of: lhs) ?? 0
+                let rhsIdx = ports.firstIndex(of: rhs) ?? 0
+                if lhsIdx == 0 && rhsIdx > 0 { return false }
+                if rhsIdx == 0 && lhsIdx > 0 { return true }
+                return lhsIdx < rhsIdx
             }
-            return ports.dropFirst().min { activeFlows[$0, default: 0] < activeFlows[$1, default: 0] }
         }
     }
 
@@ -227,18 +242,39 @@ final class PoolFlowLease: @unchecked Sendable {
     }
 }
 
+/// Thread-safe swappable holder for the active `libssh2` session so reconnects can atomically
+/// swap the backend session without shutting down and rebinding local SOCKS5/HTTP listeners.
+final class LibsshSessionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var session: SocketSession
+
+    init(_ session: SocketSession) {
+        self.session = session
+    }
+
+    var current: SocketSession {
+        lock.withLock { session }
+    }
+
+    func replace(with newSession: SocketSession) {
+        lock.withLock {
+            session = newSession
+        }
+    }
+}
+
 /// Shared tunnel backend abstraction: prefers a pool of OpenSSH `-D` tunnels
-/// and falls back to `libssh2` `SocketSession` when needed (e.g. keyboard-interactive).
+/// and falls back to `libssh2` `SocketSession` (via swappable `LibsshSessionBox`) when needed.
 enum TunnelTransport: @unchecked Sendable {
     case openSsh(pool: OpenSshPortPool, log: @Sendable (String) -> Void)
-    case libssh2(SocketSession)
+    case libssh2(LibsshSessionBox)
 
     func log(_ message: String) {
         switch self {
         case .openSsh(_, let logger):
             logger(message)
-        case .libssh2(let session):
-            session.log(message)
+        case .libssh2(let box):
+            box.current.log(message)
         }
     }
 }

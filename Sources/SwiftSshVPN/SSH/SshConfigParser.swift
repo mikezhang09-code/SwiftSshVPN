@@ -266,4 +266,133 @@ enum SshConfigParser {
             return regex.firstMatch(in: name, range: range) != nil
         }.sorted { $0.path < $1.path }
     }
+
+    struct EffectiveSshConfig: Equatable {
+        var hostname: String = ""
+        var port: Int = 22
+        var username: String = ""
+        var identityFiles: [String] = []
+        var identityAgent: String = ""
+        var proxyJump: String = ""
+        var userKnownHostsFiles: [String] = []
+    }
+
+    /// Parses stdout from `/usr/bin/ssh -G <alias>`.
+    static func parseEffectiveConfig(
+        output: String,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> EffectiveSshConfig {
+        var result = EffectiveSshConfig()
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, let space = line.firstIndex(where: { $0.isWhitespace }) else { continue }
+            let key = String(line[..<space]).lowercased()
+            let val = String(line[space...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            switch key {
+            case "hostname":
+                result.hostname = val
+            case "port":
+                if let p = Int(val), (1...65535).contains(p) {
+                    result.port = p
+                }
+            case "user":
+                result.username = val
+            case "identityfile":
+                if val.lowercased() != "none" {
+                    result.identityFiles.append(expandPath(unquote(val), homeDirectory: homeDirectory))
+                }
+            case "identityagent":
+                if val.lowercased() == "none" {
+                    result.identityAgent = "none"
+                } else if val.uppercased() == "SSH_AUTH_SOCK" {
+                    result.identityAgent = ""
+                } else {
+                    result.identityAgent = expandPath(unquote(val), homeDirectory: homeDirectory)
+                }
+            case "proxyjump":
+                result.proxyJump = (val.lowercased() == "none") ? "" : val
+            case "userknownhostsfile":
+                let parts = val.split(whereSeparator: { $0.isWhitespace }).map {
+                    expandPath(unquote(String($0)), homeDirectory: homeDirectory)
+                }
+                result.userKnownHostsFiles.append(contentsOf: parts)
+            default:
+                break
+            }
+        }
+        return result
+    }
+
+    /// Invokes `/usr/bin/ssh -G <alias>` with a strict deadline to resolve OpenSSH's authoritative
+    /// effective host parameters (including `Match`, `Include`, and wildcard ordering).
+    static func resolveEffectiveConfig(
+        alias: String,
+        configFileURL: URL? = nil,
+        timeoutSeconds: TimeInterval = 2.0,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Result<EffectiveSshConfig, NSError> {
+        let cleanAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanAlias.isEmpty, !cleanAlias.hasPrefix("-") else {
+            return .failure(NSError(domain: "SshConfigParser", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid SSH host alias"]))
+        }
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/ssh") else {
+            return .failure(NSError(domain: "SshConfigParser", code: 2, userInfo: [NSLocalizedDescriptionKey: "/usr/bin/ssh not found"]))
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        var args = ["-G"]
+        if let configFileURL {
+            args += ["-F", configFileURL.path]
+        }
+        args.append(cleanAlias)
+        proc.arguments = args
+        proc.standardInput = FileHandle.nullDevice
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let sem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in sem.signal() }
+        do {
+            try proc.run()
+        } catch {
+            return .failure(error as NSError)
+        }
+
+        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            proc.terminate()
+            return .failure(NSError(domain: "SshConfigParser", code: 3, userInfo: [NSLocalizedDescriptionKey: "ssh -G timed out after \(timeoutSeconds)s"]))
+        }
+
+        let outText = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard proc.terminationStatus == 0 else {
+            let msg = errText.isEmpty ? "ssh -G exited with status \(proc.terminationStatus)" : errText
+            return .failure(NSError(domain: "SshConfigParser", code: Int(proc.terminationStatus), userInfo: [NSLocalizedDescriptionKey: msg]))
+        }
+        return .success(parseEffectiveConfig(output: outText, homeDirectory: homeDirectory))
+    }
+
+    static func parseDefaultConfigResolved() -> [SshConfigHostEntry] {
+        let entries = parseDefaultConfig()
+        return entries.map { entry in
+            guard case .success(let eff) = resolveEffectiveConfig(alias: entry.alias) else {
+                return entry
+            }
+            let preferredKey = eff.identityFiles.first(where: { FileManager.default.fileExists(atPath: $0) })
+                ?? entry.identityFile
+            return SshConfigHostEntry(
+                alias: entry.alias,
+                hostname: eff.hostname.isEmpty ? entry.hostname : eff.hostname,
+                port: eff.port,
+                username: eff.username.isEmpty ? entry.username : eff.username,
+                identityFile: preferredKey,
+                proxyJump: eff.proxyJump,
+                identityAgent: eff.identityAgent
+            )
+        }
+    }
 }

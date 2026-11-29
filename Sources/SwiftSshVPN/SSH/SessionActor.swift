@@ -350,10 +350,11 @@ actor SessionActor {
         return ret == 0 ? nil : libSsh2ErrorToString(error: ret)
     }
 
-    public func sendKeepalive() {
-        guard let sessionHandle, !aborted else { return }
+    @discardableResult
+    public func sendKeepalive() -> Int32 {
+        guard let sessionHandle, !aborted else { return LIBSSH2_ERROR_SOCKET_DISCONNECT }
         var secondsToNext: Int32 = 0
-        _ = libssh2_keepalive_send(sessionHandle, &secondsToNext)
+        return libssh2_keepalive_send(sessionHandle, &secondsToNext)
     }
 
     public func disconnect(reason: Int32 = SSH_DISCONNECT_BY_APPLICATION, description: String) async {

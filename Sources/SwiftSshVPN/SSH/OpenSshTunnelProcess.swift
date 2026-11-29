@@ -3,7 +3,8 @@ import Darwin
 
 /// Manages an OpenSSH `/usr/bin/ssh -N -D` child process for high-concurrency,
 /// pipelined `direct-tcpip` multiplexing after `CSSH` completes host-key & auth checks.
-final class OpenSshTunnelProcess: @unchecked Sendable {
+final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
+    let workerId = UUID()
     let socksPort: UInt16
     private(set) var controlSocketPath: String?
 
@@ -11,10 +12,15 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
     private var askpassDir: URL?
     private var stderrPipe: Pipe?
     private var stopping = false
+    private var _lastErrorLine: String?
     private let lock = NSLock()
 
     var isRunning: Bool {
         lock.withLock { process?.isRunning ?? false }
+    }
+
+    var lastErrorLine: String? {
+        lock.withLock { _lastErrorLine }
     }
 
     var onLog: ((String) -> Void)?
@@ -148,7 +154,9 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
             for line in text.split(separator: "\n") {
                 let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty {
-                    self?.onLog?("[ssh] \(clean)")
+                    let sanitized = ConnectionEvent.redactSensitiveTokens(clean)
+                    self?.lock.withLock { self?._lastErrorLine = sanitized }
+                    self?.onLog?("[ssh] \(sanitized)")
                 }
             }
         }
@@ -252,7 +260,7 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
         }
     }
 
-    private static func pickFreeLoopbackPort() throws -> UInt16 {
+    static func pickFreeLoopbackPort() throws -> UInt16 {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw NSError(domain: "OpenSshTunnelProcess", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate ephemeral port"])

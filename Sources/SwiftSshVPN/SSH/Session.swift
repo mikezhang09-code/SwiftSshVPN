@@ -372,6 +372,7 @@ final class SocketSession: Session, @unchecked Sendable {
     private var closed = false
     private var dropHandled = false
     private var keepaliveTask: Task<Void, Never>?
+    private var viabilityLossTask: Task<Void, Never>?
     private var ioTraceBudget = 0
 
     private func traceIO(_ message: String) {
@@ -433,7 +434,28 @@ final class SocketSession: Session, @unchecked Sendable {
             self?.handleConnectionState(state)
         }
         connection.viabilityUpdateHandler = { [weak self] viable in
-            self?.log("TCP viability: \(viable)")
+            guard let self else { return }
+            self.log("TCP viability: \(viable)")
+            let oldTask = self.stateLock.withLock { () -> Task<Void, Never>? in
+                let old = self.viabilityLossTask
+                self.viabilityLossTask = nil
+                return old
+            }
+            oldTask?.cancel()
+            if !viable {
+                let task = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard let self, !Task.isCancelled, !self.isClosed else { return }
+                    self.handleDrop(reason: "TCP path lost viability")
+                }
+                self.stateLock.withLock {
+                    if !self.closed {
+                        self.viabilityLossTask = task
+                    } else {
+                        task.cancel()
+                    }
+                }
+            }
         }
         connection.start(queue: SocketSession.networkQueue)
     }
@@ -448,6 +470,12 @@ final class SocketSession: Session, @unchecked Sendable {
         }
         keepaliveTask?.cancel()
         keepaliveTask = nil
+        let vTask = stateLock.withLock { () -> Task<Void, Never>? in
+            let t = viabilityLossTask
+            viabilityLossTask = nil
+            return t
+        }
+        vTask?.cancel()
         if shouldCancel {
             connection.stateUpdateHandler = nil
             connection.cancel()
@@ -614,10 +642,21 @@ final class SocketSession: Session, @unchecked Sendable {
     private func startKeepaliveLoop() {
         keepaliveTask?.cancel()
         keepaliveTask = Task { [weak self] in
+            var consecutiveFailures = 0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard let self, !Task.isCancelled, !self.isClosed else { return }
-                await self.sessionActor.sendKeepalive()
+                let rc = await self.sessionActor.sendKeepalive()
+                if rc == 0 || rc == LIBSSH2_ERROR_EAGAIN {
+                    consecutiveFailures = 0
+                } else {
+                    consecutiveFailures += 1
+                    self.log("SSH keepalive failed (code \(rc), streak=\(consecutiveFailures))")
+                    if consecutiveFailures >= 2 {
+                        self.handleDrop(reason: "SSH keepalive failed (\(libSsh2ErrorToString(error: rc)))")
+                        return
+                    }
+                }
             }
         }
     }

@@ -9,6 +9,7 @@ final class HttpProxyServer: @unchecked Sendable {
     private let transport: TunnelTransport
     private let pacBypassLAN: Bool
     private let pacBypassCIDRs: [String]
+    private let allowPacDirectFallback: Bool
     private let onTraffic: (DispatchQueue, UInt64, UInt64) -> Void
 
     private var listenFd: Int32 = -1
@@ -24,6 +25,7 @@ final class HttpProxyServer: @unchecked Sendable {
         transport: TunnelTransport,
         pacBypassLAN: Bool = true,
         pacBypassCIDRs: [String] = [],
+        allowPacDirectFallback: Bool = false,
         onTraffic: @escaping (DispatchQueue, UInt64, UInt64) -> Void
     ) {
         self.port = port
@@ -31,13 +33,19 @@ final class HttpProxyServer: @unchecked Sendable {
         self.transport = transport
         self.pacBypassLAN = pacBypassLAN
         self.pacBypassCIDRs = pacBypassCIDRs
+        self.allowPacDirectFallback = allowPacDirectFallback
         self.onTraffic = onTraffic
     }
 
-    func setKillSwitchBlocking(_ blocking: Bool) {
-        lock.withLock {
+    func setKillSwitchBlocking(_ blocking: Bool, closeActiveFlows: Bool = true) {
+        let toClose: [HttpProxyConnection] = lock.withLock {
             killSwitchBlocking = blocking
+            guard blocking, closeActiveFlows else { return [] }
+            let values = Array(connections.values)
+            connections.removeAll()
+            return values
         }
+        toClose.forEach { $0.close() }
     }
 
     func start() throws {
@@ -118,7 +126,8 @@ final class HttpProxyServer: @unchecked Sendable {
             socksPort: socksPort,
             httpPort: port,
             bypassLAN: pacBypassLAN,
-            customBypassCIDRs: pacBypassCIDRs
+            customBypassCIDRs: pacBypassCIDRs,
+            allowDirectFallback: allowPacDirectFallback
         )
     }
 
@@ -126,7 +135,8 @@ final class HttpProxyServer: @unchecked Sendable {
         socksPort: UInt16,
         httpPort: UInt16,
         bypassLAN: Bool,
-        customBypassCIDRs: [String]
+        customBypassCIDRs: [String],
+        allowDirectFallback: Bool = false
     ) -> String {
         var directChecks: [String] = [
             "isPlainHostName(host)",
@@ -151,12 +161,15 @@ final class HttpProxyServer: @unchecked Sendable {
             }
         }
         let joinedChecks = directChecks.joined(separator: " ||\n        ")
+        let fallbackRule = allowDirectFallback
+            ? "SOCKS5 127.0.0.1:\(socksPort); PROXY 127.0.0.1:\(httpPort); DIRECT"
+            : "SOCKS5 127.0.0.1:\(socksPort); PROXY 127.0.0.1:\(httpPort)"
         return """
         function FindProxyForURL(url, host) {
             if (\(joinedChecks)) {
                 return "DIRECT";
             }
-            return "SOCKS5 127.0.0.1:\(socksPort); PROXY 127.0.0.1:\(httpPort); DIRECT";
+            return "\(fallbackRule)";
         }
         """
     }
@@ -288,6 +301,7 @@ private final class HttpProxyConnection: @unchecked Sendable {
     private var dialStream: PosixStream?
     private var relay: PosixRelay?
     private var channel: Channel?
+    private var channelSession: SocketSession?
     private var clientReadEOF = false
     private var flowLease: PoolFlowLease?
 
@@ -383,7 +397,8 @@ private final class HttpProxyConnection: @unchecked Sendable {
         switch transport {
         case .openSsh(let pool, _):
             dialOpenSshPool(host: host, port: port, pool: pool, attempt: 0, isConnect: isConnect, initialPayload: initialPayload)
-        case .libssh2(let session):
+        case .libssh2(let box):
+            let session = box.current
             Task { [weak self] in
                 await self?.openLibsshTunnel(session: session, host: host, port: port, isConnect: isConnect, initialPayload: initialPayload)
             }
@@ -530,6 +545,7 @@ private final class HttpProxyConnection: @unchecked Sendable {
                 return
             }
             self.channel = ch
+            self.channelSession = session
             self.phase = .relaying
             session.activate(channel: ch)
 
@@ -642,11 +658,13 @@ private final class HttpProxyConnection: @unchecked Sendable {
         } else {
             clientStream.close()
         }
-        if let channel, case .libssh2(let session) = transport {
+        if let channel {
+            let owningSession = channelSession
             self.channel = nil
+            self.channelSession = nil
             Task {
                 await channel.close()
-                session.unregister(channel: channel)
+                owningSession?.unregister(channel: channel)
             }
         }
         onClose(self)
