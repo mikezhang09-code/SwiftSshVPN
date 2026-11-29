@@ -78,6 +78,7 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 </dict>
 </plist>
 EOF
+plutil -insert SwiftSshVPNSourceRoot -string "$ROOT_DIR" "$CONTENTS_DIR/Info.plist"
 
 codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || true
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" >/dev/null 2>&1 || true

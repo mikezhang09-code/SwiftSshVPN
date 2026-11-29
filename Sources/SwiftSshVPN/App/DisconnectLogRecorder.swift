@@ -12,11 +12,13 @@ enum DisconnectLogRecorder {
     }()
 
     /// Resolves writable log destinations:
-    /// - Always `~/Library/Logs/SwiftSshVPN/disconnects.log`
-    /// - Plus `<repo>/logs/disconnects.log` when running from a checkout's `build/` bundle
-    /// Returns empty inside unit-test hosts so test runs never touch user logs.
+    /// - Primary: `<repo>/logs/disconnects.log` (via `SwiftSshVPNSourceRoot` in Info.plist or walking up from `bundleURL`)
+    ///   so logs sit directly in the workspace for inspection.
+    /// - Fallback/mirror: `~/Library/Logs/SwiftSshVPN/disconnects.log`.
+    /// Returns empty inside unit-test hosts so test runs never touch user or workspace logs.
     static func defaultLogFiles(
         bundleURL: URL = Bundle.main.bundleURL,
+        sourceRootOverride: String? = Bundle.main.object(forInfoDictionaryKey: "SwiftSshVPNSourceRoot") as? String,
         fileManager: FileManager = .default
     ) -> [URL] {
         if NSClassFromString("XCTestCase") != nil {
@@ -24,24 +26,38 @@ enum DisconnectLogRecorder {
         }
 
         var urls: [URL] = []
-        if let libDir = fileManager.urls(for: .libraryDirectory, in: .userDomainMask).first {
-            urls.append(
-                libDir
-                    .appendingPathComponent("Logs", isDirectory: true)
-                    .appendingPathComponent("SwiftSshVPN", isDirectory: true)
-                    .appendingPathComponent("disconnects.log")
-            )
-        }
 
-        if let repoRoot = findRepoRoot(startingAt: bundleURL, fileManager: fileManager) {
+        if let repoRoot = resolvedRepoRoot(bundleURL: bundleURL, sourceRootOverride: sourceRootOverride, fileManager: fileManager) {
             let repoLog = repoRoot
                 .appendingPathComponent("logs", isDirectory: true)
                 .appendingPathComponent("disconnects.log")
-            if !urls.contains(where: { $0.standardizedFileURL == repoLog.standardizedFileURL }) {
-                urls.append(repoLog)
+            urls.append(repoLog)
+        }
+
+        if let libDir = fileManager.urls(for: .libraryDirectory, in: .userDomainMask).first {
+            let libLog = libDir
+                .appendingPathComponent("Logs", isDirectory: true)
+                .appendingPathComponent("SwiftSshVPN", isDirectory: true)
+                .appendingPathComponent("disconnects.log")
+            if !urls.contains(where: { $0.standardizedFileURL == libLog.standardizedFileURL }) {
+                urls.append(libLog)
             }
         }
         return urls
+    }
+
+    static func resolvedRepoRoot(
+        bundleURL: URL,
+        sourceRootOverride: String?,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        if let sourceRootOverride, !sourceRootOverride.isEmpty {
+            let candidate = URL(fileURLWithPath: sourceRootOverride, isDirectory: true).standardizedFileURL
+            if fileManager.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return findRepoRoot(startingAt: bundleURL, fileManager: fileManager)
     }
 
     static func findRepoRoot(startingAt startURL: URL, fileManager: FileManager = .default) -> URL? {

@@ -830,5 +830,11 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertTrue(rotated.contains("EVENT: pool_refresh"))
         XCTAssertTrue(current.contains("EVENT: error_disconnect"))
         XCTAssertFalse(current.contains("EVENT: worker_exit"))
+
+        let resolved = DisconnectLogRecorder.resolvedRepoRoot(
+            bundleURL: URL(fileURLWithPath: "/Applications/SwiftSshVPN.app"),
+            sourceRootOverride: dir.path
+        )
+        XCTAssertEqual(resolved?.standardizedFileURL, dir.standardizedFileURL)
     }
 }
