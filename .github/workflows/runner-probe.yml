@@ -1,0 +1,21 @@
+name: Runner probe (temporary)
+
+on:
+  push:
+    branches: [ proxy-leak-and-helper-hardening ]
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        label: [ubuntu-latest, macos-latest, macos-15, macos-14, macos-26]
+    steps:
+      - name: Report
+        run: |
+          echo "label=${{ matrix.label }}"
+          uname -ms
+          sw_vers || true
+          swift --version || echo "no swift"
