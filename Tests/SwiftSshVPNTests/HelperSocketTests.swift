@@ -10,6 +10,12 @@ final class HelperSocketTests: XCTestCase {
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
             throw XCTSkip("socketpair unavailable in this environment")
         }
+        // A write whose peer has closed must fail with EPIPE rather than raising SIGPIPE, which
+        // would terminate the whole test process.
+        var noSigPipe: Int32 = 1
+        for fd in fds {
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        }
         addTeardownBlock {
             close(fds[0])
             close(fds[1])
@@ -47,12 +53,18 @@ final class HelperSocketTests: XCTestCase {
         let pair = try makePair()
         HelperSocket.applyIoTimeouts(fd: pair.server, seconds: 1.0)
 
+        // Reassembly needs the second write to land after the first read returns, so this is the
+        // one case that needs a second thread. Join it before returning, or teardown closes the
+        // descriptors out from under a writer that is still running.
+        let writerFinished = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
             self.send("{\"cmd\":", to: pair.client)
             usleep(120_000)
             self.send("\"poll\"}\n", to: pair.client)
+            writerFinished.signal()
         }
         let got = HelperSocket.readRequestLine(fd: pair.server, deadline: Date().addingTimeInterval(3))
+        XCTAssertEqual(writerFinished.wait(timeout: .now() + 5), .success, "writer must finish before teardown")
 
         XCTAssertEqual(got.flatMap { String(data: $0, encoding: .utf8) }, "{\"cmd\":\"poll\"}")
     }
@@ -116,17 +128,21 @@ final class HelperSocketTests: XCTestCase {
         let pair = try makePair()
         HelperSocket.applyIoTimeouts(fd: pair.server, seconds: 1.0)
 
-        let blob = String(repeating: "A", count: 4096)
-        DispatchQueue.global().async {
-            for _ in 0..<64 {
-                let bytes = Array(blob.utf8)
-                _ = bytes.withUnsafeBytes { Darwin.write(pair.client, $0.baseAddress, $0.count) }
-            }
+        // Buffer more than the ceiling with no newline in it. Done on this thread so no writer
+        // can outlive the test, and non-blocking so a full socket buffer cannot wedge it.
+        _ = fcntl(pair.client, F_SETFL, fcntl(pair.client, F_GETFL) | O_NONBLOCK)
+        let chunk = [UInt8](repeating: 0x41, count: 4096)
+        var buffered = 0
+        for _ in 0..<16 {
+            let n = chunk.withUnsafeBytes { Darwin.write(pair.client, $0.baseAddress, $0.count) }
+            if n <= 0 { break }
+            buffered += n
         }
+        XCTAssertGreaterThan(buffered, 1024, "test requires more than the ceiling to be buffered")
 
         let got = HelperSocket.readRequestLine(
             fd: pair.server,
-            maxBytes: 8192,
+            maxBytes: 1024,
             deadline: Date().addingTimeInterval(3)
         )
         XCTAssertNil(got, "a peer streaming past the byte ceiling without a newline must be rejected")
@@ -142,6 +158,27 @@ final class HelperSocketTests: XCTestCase {
         let n = buf.withUnsafeMutableBytes { Darwin.read(pair.client, $0.baseAddress, $0.count) }
         XCTAssertGreaterThan(n, 0)
         XCTAssertEqual(String(decoding: buf[..<max(0, n)], as: UTF8.self), "{\"ok\":true}\n")
+    }
+
+    /// Regression test for the crash class that killed the test process and the app: a write to a
+    /// socket whose peer has closed must fail with `EPIPE` rather than raising `SIGPIPE`.
+    func testWriteToClosedPeerFailsWithoutRaisingSignal() throws {
+        var fds: [Int32] = [0, 0]
+        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
+            throw XCTSkip("socketpair unavailable in this environment")
+        }
+        defer { close(fds[0]) }
+        HelperSocket.applyIoTimeouts(fd: fds[0], seconds: 1.0)
+        close(fds[1])
+
+        // Reaching the assertions below at all is the real proof: an unhandled SIGPIPE would
+        // terminate the process here instead.
+        HelperSocket.writeResponseLine(fd: fds[0], payload: Data("{\"ok\":true}".utf8))
+
+        let bytes = [UInt8](repeating: 0x41, count: 16)
+        let n = bytes.withUnsafeBytes { Darwin.write(fds[0], $0.baseAddress, $0.count) }
+        XCTAssertEqual(n, -1)
+        XCTAssertEqual(errno, EPIPE)
     }
 
     func testConcurrencyBoundIsPositiveAndFinite() {

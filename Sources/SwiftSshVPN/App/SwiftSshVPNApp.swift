@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Darwin
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var vpnManager: VPNManager?
@@ -84,6 +85,13 @@ struct SwiftSshVPNApp: App {
     @StateObject private var vpn: VPNManager
 
     init() {
+        // Must run before anything opens a socket. The app writes to raw sockets on several
+        // paths — the privileged helper's control socket, the SOCKS5/HTTP relays, DNS and port
+        // forwards — and a write to a socket whose peer has already closed raises SIGPIPE, whose
+        // default disposition terminates the process. `VPNManager`'s initializer queries the
+        // helper, so this cannot wait until `applicationDidFinishLaunching`.
+        signal(SIGPIPE, SIG_IGN)
+
         let profileStore = ProfileStore()
         let manager = VPNManager(store: profileStore)
         _store = StateObject(wrappedValue: profileStore)

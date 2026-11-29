@@ -21,9 +21,16 @@ public enum HelperSocket {
     /// Control requests are small JSON objects; anything larger is a malformed or hostile peer.
     public static let maxRequestBytes = 65_536
 
-    /// Applies `SO_RCVTIMEO`/`SO_SNDTIMEO` so a blocking `read`/`write` on `fd` cannot wait forever.
+    /// Applies `SO_RCVTIMEO`/`SO_SNDTIMEO` so a blocking `read`/`write` on `fd` cannot wait
+    /// forever, plus `SO_NOSIGPIPE` so writing to a peer that has gone away fails with `EPIPE`
+    /// rather than raising a signal.
+    ///
+    /// Returns whether both timeouts were accepted; `SO_NOSIGPIPE` is best-effort.
     @discardableResult
     public static func applyIoTimeouts(fd: Int32, seconds: Double = ioTimeoutSeconds) -> Bool {
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
         let whole = seconds < 0 ? 0 : floor(seconds)
         var tv = timeval(
             tv_sec: Int(whole),
