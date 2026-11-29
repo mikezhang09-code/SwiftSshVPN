@@ -775,4 +775,60 @@ final class SwiftSshVPNTests: XCTestCase {
         defer { second.stop() }
         XCTAssertNoThrow(try second.start())
     }
+
+    func testDisconnectLogRecorderAppendsAndRotates() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftsshvpn-logtest-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logFile = dir.appendingPathComponent("logs/disconnects.log")
+
+        let first = DisconnectLogRecorder.formatRecord(
+            event: "worker_exit",
+            reason: "worker :12345 exited (code 255)",
+            profileName: "Tokyo",
+            endpoint: "ubuntu@203.0.113.10:22",
+            mode: "Full VPN (utun)",
+            utunName: "utun8",
+            bytesSent: 1024,
+            bytesReceived: 2048,
+            logs: ["[12:00:00] connected", "[12:00:10] worker exited"]
+        )
+        try DisconnectLogRecorder.appendSnapshot(first, to: logFile, maxBytes: 10_000)
+        let middle = DisconnectLogRecorder.formatRecord(
+            event: "pool_refresh",
+            reason: "network path changed",
+            profileName: "Tokyo",
+            endpoint: "ubuntu@203.0.113.10:22",
+            mode: "Full VPN (utun)",
+            utunName: "utun8",
+            bytesSent: 1500,
+            bytesReceived: 3000,
+            logs: ["[12:00:15] refreshing pool"]
+        )
+        try DisconnectLogRecorder.appendSnapshot(middle, to: logFile, maxBytes: 10_000)
+        let afterAppend = try String(contentsOf: logFile, encoding: .utf8)
+        XCTAssertTrue(afterAppend.contains("EVENT: worker_exit"))
+        XCTAssertTrue(afterAppend.contains("EVENT: pool_refresh"))
+
+        // Next write with a threshold below the current file size rotates it to disconnects.log.1
+        let second = DisconnectLogRecorder.formatRecord(
+            event: "error_disconnect",
+            reason: "OpenSSH exited (255)",
+            profileName: "Tokyo",
+            endpoint: "ubuntu@203.0.113.10:22",
+            mode: "Full VPN (utun)",
+            utunName: "utun8",
+            bytesSent: 4096,
+            bytesReceived: 8192,
+            logs: ["[12:00:20] disconnected"]
+        )
+        try DisconnectLogRecorder.appendSnapshot(second, to: logFile, maxBytes: 200)
+
+        let rotated = try String(contentsOf: logFile.appendingPathExtension("1"), encoding: .utf8)
+        let current = try String(contentsOf: logFile, encoding: .utf8)
+        XCTAssertTrue(rotated.contains("EVENT: worker_exit"))
+        XCTAssertTrue(rotated.contains("EVENT: pool_refresh"))
+        XCTAssertTrue(current.contains("EVENT: error_disconnect"))
+        XCTAssertFalse(current.contains("EVENT: worker_exit"))
+    }
 }

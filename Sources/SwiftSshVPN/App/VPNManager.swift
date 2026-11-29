@@ -563,6 +563,29 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     }
 
     func disconnectSync(nextState: VPNState = .disconnected) {
+        if activeProfile != nil || state.isConnected || state.isBusy {
+            let event: String
+            let reason: String
+            switch nextState {
+            case .error(let message):
+                event = "error_disconnect"
+                reason = message
+            case .disconnected:
+                event = "disconnect"
+                reason = "session disconnected or reset"
+            case .connecting(let step):
+                event = "reconnect_reset"
+                reason = step
+            case .reconnecting(let step):
+                event = "reconnecting"
+                reason = step
+            case .connected:
+                event = "disconnect"
+                reason = "state transition"
+            }
+            recordInterruptionLog(event: event, reason: reason)
+        }
+
         connectionAttemptId = UUID()
         isReconnecting = false
         respawnsInFlight = 0
@@ -828,6 +851,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
         if remaining > 0 {
             appendLog("[ssh] worker :\(proc.socksPort) exited (code \(code)); \(remaining) active — respawning replacement")
+            recordInterruptionLog(
+                event: "worker_exit",
+                reason: "worker :\(proc.socksPort) exited (code \(code)), \(remaining) remaining"
+            )
             if let cfg = activeOpenSshConfig {
                 ensurePoolCapacity(config: cfg, attemptId: attemptId)
             }
@@ -863,6 +890,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
               openSshPool != nil else { return }
         isRefreshingPool = true
         appendLog("[ssh] \(reason); starting fresh workers before retiring existing ones")
+        recordInterruptionLog(event: "pool_refresh", reason: reason)
         Task { @MainActor in
             let fresh: [OpenSshTunnelProcess]
             do {
@@ -983,6 +1011,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             appendLog("[VPN] Kill switch engaged while reconnecting SSH")
         }
         state = .reconnecting("SSH tunnel lost, retrying...")
+        recordInterruptionLog(event: "openssh_reconnect_start", reason: "all OpenSSH workers exited")
 
         reconnectTask?.cancel()
         reconnectTask = Task { @MainActor in
@@ -1047,6 +1076,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             appendLog("[VPN] Kill switch engaged while reconnecting the CSSH session")
         }
         state = .reconnecting("SSH session lost, retrying...")
+        recordInterruptionLog(event: "cssh_reconnect_start", reason: "CSSH session lost")
 
         // The dead session cannot carry flows; drop it so nothing keeps dialing through it.
         if let dead = sshSession {
@@ -2014,6 +2044,24 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         formatter.dateFormat = "HH:mm:ss"
         return formatter
     }()
+
+    private func recordInterruptionLog(event: String, reason: String) {
+        let endpoint = activeProfile.map { "\($0.username)@\($0.hostname):\($0.port)" }
+        let written = DisconnectLogRecorder.writeToDefaultLocations(
+            event: event,
+            reason: reason,
+            profileName: activeProfile?.name,
+            endpoint: endpoint,
+            mode: activeProfile?.proxyMode.rawValue,
+            utunName: activeUtunName,
+            bytesSent: bytesSent,
+            bytesReceived: bytesReceived,
+            logs: logs
+        )
+        if let first = written.first {
+            appendLog("[Log] Saved \(event) snapshot -> \(first.path)")
+        }
+    }
 
     func appendLog(_ text: String) {
         let timestamp = Self.logTimeFormatter.string(from: Date())
