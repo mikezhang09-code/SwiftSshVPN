@@ -9,7 +9,7 @@ private let vpnHelperShPath = "\(helperInstallDir)/vpn-helper.sh"
 private let socketPath = "/var/run/com.swiftsshvpn.helper.sock"
 private let runRootDir = "/var/run/swiftsshvpn"
 private let authorizedClientPath = "\(helperInstallDir)/\(HelperAuthorization.recordFileName)"
-private let helperProtocolVersion = "3"
+private let helperProtocolVersion = "4"
 
 private struct HelperRequest: Decodable {
     let cmd: String

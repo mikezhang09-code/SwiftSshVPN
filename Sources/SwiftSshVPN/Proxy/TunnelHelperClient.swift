@@ -33,7 +33,7 @@ final class TunnelHelperClient: @unchecked Sendable {
     static let socketPath = "/var/run/com.swiftsshvpn.helper.sock"
     static let installDir = "/Library/PrivilegedHelperTools/com.swiftsshvpn.helper"
     static let plistPath = "/Library/LaunchDaemons/com.swiftsshvpn.helper.plist"
-    static let expectedVersion = "3"
+    static let expectedVersion = "4"
 
     private struct DaemonRequest: Encodable {
         let cmd: String
@@ -335,14 +335,25 @@ final class TunnelHelperClient: @unchecked Sendable {
         var encoded = try JSONEncoder().encode(req)
         encoded.append(0x0a)
         var sent = 0
+        var writeErrno: Int32 = 0
         encoded.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             while sent < encoded.count {
                 let w = Darwin.write(fd, base.advanced(by: sent), encoded.count - sent)
                 if w > 0 { sent += w }
                 else if errno == EINTR { continue }
-                else { break }
+                else {
+                    writeErrno = errno
+                    break
+                }
             }
+        }
+        guard sent == encoded.count else {
+            throw NSError(
+                domain: "TunnelHelperClient",
+                code: Int(writeErrno),
+                userInfo: [NSLocalizedDescriptionKey: "Failed to write request to helper daemon (errno \(writeErrno))"]
+            )
         }
 
         var responseData = Data()
@@ -362,6 +373,13 @@ final class TunnelHelperClient: @unchecked Sendable {
         }
         if let nl = responseData.firstIndex(of: 0x0a) {
             responseData = responseData[..<nl]
+        }
+        guard !responseData.isEmpty else {
+            throw NSError(
+                domain: "TunnelHelperClient",
+                code: 6,
+                userInfo: [NSLocalizedDescriptionKey: "Helper daemon closed the connection without a response"]
+            )
         }
         return try JSONDecoder().decode(DaemonResponse.self, from: responseData)
     }

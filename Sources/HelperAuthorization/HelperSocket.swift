@@ -18,8 +18,9 @@ public enum HelperSocket {
     /// Wall-clock ceiling for assembling one request, across however many reads it takes.
     public static let requestDeadlineSeconds: Double = 5.0
 
-    /// Control requests are small JSON objects; anything larger is a malformed or hostile peer.
-    public static let maxRequestBytes = 65_536
+    /// `start` requests can carry the bundled China IPv4 bypass list (~5,500 CIDRs, >100 KB as JSON)
+    /// plus custom CIDRs, so the ceiling must comfortably exceed that while still bounding memory.
+    public static let maxRequestBytes = 2_097_152
 
     /// Applies `SO_RCVTIMEO`/`SO_SNDTIMEO` so a blocking `read`/`write` on `fd` cannot wait
     /// forever, plus `SO_NOSIGPIPE` so writing to a peer that has gone away fails with `EPIPE`

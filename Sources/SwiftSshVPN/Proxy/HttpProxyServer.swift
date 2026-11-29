@@ -41,35 +41,10 @@ final class HttpProxyServer: @unchecked Sendable {
     }
 
     func start() throws {
-        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            throw NSError(domain: "HttpProxyServer", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Failed to create HTTP proxy socket"])
-        }
-        var yes: Int32 = 1
-        Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        addr.sin_port = port.bigEndian
-
-        let bindRes = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bindRes == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            throw NSError(domain: "HttpProxyServer", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "HTTP proxy bind failed on 127.0.0.1:\(port) (errno \(err))"])
-        }
-        guard Darwin.listen(fd, 128) == 0 else {
-            let err = errno
-            Darwin.close(fd)
-            throw NSError(domain: "HttpProxyServer", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "HTTP proxy listen failed (errno \(err))"])
-        }
-        _ = Darwin.fcntl(fd, F_SETFL, Darwin.fcntl(fd, F_GETFL) | O_NONBLOCK)
+        // Reuse the loopback listener helper so SO_REUSEADDR + SO_REUSEPORT are both set;
+        // stop() closes the previous socket asynchronously on controlQueue, and rebinding
+        // immediately on CSSH reconnect would otherwise race with EADDRINUSE.
+        let fd = try Socks5Dialer.createLoopbackListener(port: port, backlog: 128)
         self.listenFd = fd
 
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: controlQueue)

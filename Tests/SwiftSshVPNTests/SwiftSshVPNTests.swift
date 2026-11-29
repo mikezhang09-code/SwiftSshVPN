@@ -372,6 +372,11 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertTrue(NetworkPathSnapshot.requiresWorkerRefresh(from: down, to: wifi))
         XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: wifi, to: wifi))
         XCTAssertEqual(wifiAndEthernet.summary, "up:en0,en7")
+
+        let filtered = NetworkPathSnapshot.uplinkInterfaces(
+            from: ["lo0", "awdl0", "llw0", "ap1", "nan0", "anpi0", "bridge0", "utun2", "en0", "en7", "pdp_ip0"]
+        )
+        XCTAssertEqual(filtered, Set(["en0", "en7", "pdp_ip0"]))
     }
 
     func testBuildConnectPacket() {
@@ -745,5 +750,29 @@ final class SwiftSshVPNTests: XCTestCase {
         let replyData = Data(recvBuf.prefix(max(0, recvd)))
         XCTAssertEqual(replyData.prefix(10), Data([0x00, 0x00, 0x00, 0x01, 203, 0, 113, 5, 0x00, 0x7b]))
         XCTAssertEqual(replyData.dropFirst(10), Data("ntp-reply".utf8))
+    }
+
+    func testHttpProxyServerImmediateRebindOnSamePortSucceeds() throws {
+        let probeFd = try Socks5Dialer.createLoopbackListener(port: 0)
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(probeFd, $0, &len)
+            }
+        }
+        let port = UInt16(bigEndian: bound.sin_port)
+        Darwin.close(probeFd)
+
+        let transport = TunnelTransport.openSsh(pool: OpenSshPortPool(ports: [1]), log: { _ in })
+        let first = HttpProxyServer(port: port, socksPort: 1088, transport: transport, onTraffic: { _, _, _ in })
+        try first.start()
+        // Immediately stop and rebind on the same port (as CSSH reconnect does) before the
+        // previous DispatchSource cancel handler has finished closing the old descriptor.
+        first.stop()
+
+        let second = HttpProxyServer(port: port, socksPort: 1088, transport: transport, onTraffic: { _, _, _ in })
+        defer { second.stop() }
+        XCTAssertNoThrow(try second.start())
     }
 }

@@ -83,6 +83,21 @@ struct NetworkPathSnapshot: Equatable {
     let isUp: Bool
     let interfaces: Set<String>
 
+    /// Virtual, peer-to-peer, and link-local interfaces (AirDrop/Handoff `awdl`, `llw`, `nan`,
+    /// `anpi`, bridges, and other tunnels) come and go during normal macOS operation without
+    /// altering the physical uplink carrying SSH tunnels.
+    private static let nonUplinkPrefixes = [
+        "utun", "awdl", "llw", "ap", "nan", "anpi", "bridge", "lo", "gif", "stf", "p2p", "ipsec", "ppp"
+    ]
+
+    static func isUplinkInterface(_ name: String) -> Bool {
+        !nonUplinkPrefixes.contains { name.hasPrefix($0) }
+    }
+
+    static func uplinkInterfaces(from names: [String]) -> Set<String> {
+        Set(names.filter(isUplinkInterface))
+    }
+
     var summary: String {
         "\(isUp ? "up" : "down"):\(interfaces.sorted().joined(separator: ","))"
     }
@@ -566,6 +581,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         activeLibsshConfig = nil
         trafficBaseTx = 0
         trafficBaseRx = 0
+        resolveHostKeyPrompt(accepted: false)
+        resolveSecretPrompt(value: nil)
         throughputTimer?.invalidate()
         throughputTimer = nil
         throughputSamples.removeAll()
@@ -638,6 +655,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
         return await withCheckedContinuation { cont in
             Task { @MainActor in
+                // Never overwrite an active prompt without resolving its continuation first.
+                if self.hostKeyPrompt != nil {
+                    self.resolveHostKeyPrompt(accepted: false)
+                }
                 self.hostKeyPrompt = HostKeyPrompt(
                     hostname: hostname,
                     port: port,
@@ -655,6 +676,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
         return await withCheckedContinuation { cont in
             Task { @MainActor in
+                // Never overwrite an active prompt without resolving its continuation first.
+                if self.secretPrompt != nil {
+                    self.resolveSecretPrompt(value: nil)
+                }
                 self.secretPrompt = SecretPrompt(title: title, message: message, continuation: cont)
             }
         }
@@ -1097,10 +1122,18 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
 
         timeout.cancel()
-        libsshReconnectAwaiter = nil
-        libsshReconnectSession = nil
+        if libsshReconnectAwaiter === awaiter {
+            libsshReconnectAwaiter = nil
+        }
+        if libsshReconnectSession === session {
+            libsshReconnectSession = nil
+        }
 
-        guard connectionAttemptId == attemptId, let remoteIP else {
+        // Guard against a session that dropped after `sessionConnected` finished the awaiter
+        // but before this task resumed on the main actor.
+        guard connectionAttemptId == attemptId, let remoteIP, !session.isClosed else {
+            resolveHostKeyPrompt(accepted: false)
+            resolveSecretPrompt(value: nil)
             session.shutdown()
             return nil
         }
@@ -1199,6 +1232,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 // Shut down the temporary CSSH setup session once OpenSSH -D pool is live.
                 if self.sshSession === session {
                     self.sshSession = nil
+                    self.activeLibsshConfig = nil
                     session.shutdown()
                 }
                 self.activeOpenSshConfig = cfg
@@ -1235,6 +1269,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private func startLocalProxies(transport: TunnelTransport, profile: VPNProfile) throws -> (socksPort: UInt16, httpPort: UInt16?) {
         let port = UInt16(clamping: max(1024, min(65535, profile.socksPort)))
 
+        final class ServerRef: @unchecked Sendable {
+            weak var value: Socks5Server?
+        }
+        let serverRef = ServerRef()
+
         let server = Socks5Server(
             port: port,
             transport: transport,
@@ -1243,7 +1282,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             udpgwPort: UInt16(clamping: max(1, min(65535, profile.udpgwPort)))
         ) { [weak self] conns, tx, rx in
             Task { @MainActor in
-                guard let self else { return }
+                // Ignore late stats tasks queued by a previous server before stop()/rebind.
+                guard let self, let expected = serverRef.value, self.socksServer === expected else { return }
                 self.activeConnections = conns
                 // Counters are offset so a listener rebind during reconnect does not appear
                 // to the user as the session's totals resetting to zero.
@@ -1251,6 +1291,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 self.bytesReceived = self.trafficBaseRx &+ rx
             }
         }
+        serverRef.value = server
 
         do {
             try server.start()
@@ -1401,7 +1442,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         monitor.pathUpdateHandler = { [weak self] path in
             let snapshot = NetworkPathSnapshot(
                 isUp: path.status == .satisfied,
-                interfaces: Set(path.availableInterfaces.map(\.name).filter { !$0.hasPrefix("utun") })
+                interfaces: NetworkPathSnapshot.uplinkInterfaces(from: path.availableInterfaces.map(\.name))
             )
             Task { @MainActor [weak self] in
                 guard let self, self.connectionAttemptId == attemptId else { return }

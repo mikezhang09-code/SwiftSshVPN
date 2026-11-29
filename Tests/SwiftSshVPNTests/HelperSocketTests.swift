@@ -181,9 +181,42 @@ final class HelperSocketTests: XCTestCase {
         XCTAssertEqual(errno, EPIPE)
     }
 
+    /// Regression test: Full VPN `start` with China IPv4 bypass enabled sends ~5,500 CIDRs
+    /// (~105 KB of JSON), which must fit comfortably under `HelperSocket.maxRequestBytes`.
+    func testLargeStartPayloadWithBypassCidrsIsAccepted() throws {
+        let pair = try makePair()
+        HelperSocket.applyIoTimeouts(fd: pair.server, seconds: 1.0)
+        HelperSocket.applyIoTimeouts(fd: pair.client, seconds: 2.0)
+
+        let payload = String(repeating: "\"1.0.0.0/24\",", count: 8000)
+        let request = "{\"cmd\":\"start\",\"bypassCidrs\":[\(payload)\"10.0.0.0/8\"]}\n"
+        let bytes = Array(request.utf8)
+        XCTAssertGreaterThan(bytes.count, 100_000)
+
+        let writerFinished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            var sent = 0
+            bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                while sent < bytes.count {
+                    let w = Darwin.write(pair.client, base.advanced(by: sent), bytes.count - sent)
+                    if w > 0 { sent += w }
+                    else if errno == EINTR { continue }
+                    else { break }
+                }
+            }
+            writerFinished.signal()
+        }
+
+        let got = HelperSocket.readRequestLine(fd: pair.server, deadline: Date().addingTimeInterval(3))
+        XCTAssertEqual(writerFinished.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(got?.count, bytes.count - 1)
+    }
+
     func testConcurrencyBoundIsPositiveAndFinite() {
         XCTAssertGreaterThan(HelperSocket.maxConcurrentClients, 0)
         XCTAssertLessThanOrEqual(HelperSocket.maxConcurrentClients, 64)
         XCTAssertGreaterThan(HelperSocket.requestDeadlineSeconds, HelperSocket.ioTimeoutSeconds)
+        XCTAssertGreaterThanOrEqual(HelperSocket.maxRequestBytes, 1_048_576)
     }
 }

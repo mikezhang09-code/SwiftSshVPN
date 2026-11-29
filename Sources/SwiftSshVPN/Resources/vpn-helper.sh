@@ -170,7 +170,39 @@ restore_tailscale_magicdns() {
     fi
 }
 
+switch_vps_bypass_route() {
+    local target_ifc="$1"
+    local target_gw="$2"
+    local target_gw6="$3"
+    if echo "$VPS_IP" | grep -q ":"; then
+        if [ -n "$target_gw6" ]; then
+            /sbin/route -n change -inet6 -host "$VPS_IP" "$target_gw6" >/dev/null 2>&1 || {
+                /sbin/route -n delete -inet6 -host "$VPS_IP" >/dev/null 2>&1 || true
+                /sbin/route -n add -inet6 -host "$VPS_IP" "$target_gw6" >/dev/null 2>&1 && BYPASS6_ADDED=1
+            }
+        else
+            /sbin/route -n change -inet6 -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 || {
+                /sbin/route -n delete -inet6 -host "$VPS_IP" >/dev/null 2>&1 || true
+                /sbin/route -n add -inet6 -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 && BYPASS6_ADDED=1
+            }
+        fi
+    else
+        if [ -n "$target_gw" ]; then
+            /sbin/route -n change -host "$VPS_IP" "$target_gw" >/dev/null 2>&1 || {
+                /sbin/route -n delete -host "$VPS_IP" >/dev/null 2>&1 || true
+                /sbin/route -n add -host "$VPS_IP" "$target_gw" >/dev/null 2>&1 && BYPASS_ADDED=1
+            }
+        else
+            /sbin/route -n change -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 || {
+                /sbin/route -n delete -host "$VPS_IP" >/dev/null 2>&1 || true
+                /sbin/route -n add -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 && BYPASS_ADDED=1
+            }
+        fi
+    fi
+}
+
 apply_physical_bindings() {
+    local mode="${1:-full}"
     local raw_dns
 
     ORIG_DNS=""
@@ -189,17 +221,19 @@ apply_physical_bindings() {
     echo "[helper] iface=$IFACE gateway=${GATEWAY:-none} service=${SERVICE:-none} orig_dns=${ORIG_DNS:-none}"
 
     # Add VPS bypass host route before redirecting default routes so SSH traffic never loops into utun
-    if echo "$VPS_IP" | grep -q ":"; then
-        if [ -n "$GATEWAY6" ]; then
-            /sbin/route -n add -inet6 -host "$VPS_IP" "$GATEWAY6" && BYPASS6_ADDED=1
+    if [ "$mode" != "keep_vps" ]; then
+        if echo "$VPS_IP" | grep -q ":"; then
+            if [ -n "$GATEWAY6" ]; then
+                /sbin/route -n add -inet6 -host "$VPS_IP" "$GATEWAY6" && BYPASS6_ADDED=1
+            else
+                /sbin/route -n add -inet6 -host "$VPS_IP" -interface "$IFACE" && BYPASS6_ADDED=1
+            fi
         else
-            /sbin/route -n add -inet6 -host "$VPS_IP" -interface "$IFACE" && BYPASS6_ADDED=1
-        fi
-    else
-        if [ -n "$GATEWAY" ]; then
-            /sbin/route -n add -host "$VPS_IP" "$GATEWAY" && BYPASS_ADDED=1
-        else
-            /sbin/route -n add -host "$VPS_IP" -interface "$IFACE" && BYPASS_ADDED=1
+            if [ -n "$GATEWAY" ]; then
+                /sbin/route -n add -host "$VPS_IP" "$GATEWAY" && BYPASS_ADDED=1
+            else
+                /sbin/route -n add -host "$VPS_IP" -interface "$IFACE" && BYPASS_ADDED=1
+            fi
         fi
     fi
 
@@ -331,6 +365,7 @@ remove_proxy_cidrs() {
 }
 
 remove_physical_bindings() {
+    local mode="${1:-full}"
     local dns_ip
     remove_bypass_cidrs
     if [ -n "$IFACE" ]; then
@@ -351,22 +386,24 @@ remove_physical_bindings() {
         IFSCOPE6_ROUTES_ADDED=0
     fi
 
-    if [ "$BYPASS_ADDED" -eq 1 ]; then
-        if [ -n "$GATEWAY" ]; then
-            /sbin/route -n delete -host "$VPS_IP" "$GATEWAY" >/dev/null 2>&1 || true
-        elif [ -n "$IFACE" ]; then
-            /sbin/route -n delete -host "$VPS_IP" -interface "$IFACE" >/dev/null 2>&1 || true
+    if [ "$mode" != "keep_vps" ]; then
+        if [ "$BYPASS_ADDED" -eq 1 ]; then
+            if [ -n "$GATEWAY" ]; then
+                /sbin/route -n delete -host "$VPS_IP" "$GATEWAY" >/dev/null 2>&1 || true
+            elif [ -n "$IFACE" ]; then
+                /sbin/route -n delete -host "$VPS_IP" -interface "$IFACE" >/dev/null 2>&1 || true
+            fi
+            BYPASS_ADDED=0
         fi
-        BYPASS_ADDED=0
-    fi
 
-    if [ "$BYPASS6_ADDED" -eq 1 ]; then
-        if [ -n "$GATEWAY6" ]; then
-            /sbin/route -n delete -inet6 -host "$VPS_IP" "$GATEWAY6" >/dev/null 2>&1 || true
-        elif [ -n "$IFACE" ]; then
-            /sbin/route -n delete -inet6 -host "$VPS_IP" -interface "$IFACE" >/dev/null 2>&1 || true
+        if [ "$BYPASS6_ADDED" -eq 1 ]; then
+            if [ -n "$GATEWAY6" ]; then
+                /sbin/route -n delete -inet6 -host "$VPS_IP" "$GATEWAY6" >/dev/null 2>&1 || true
+            elif [ -n "$IFACE" ]; then
+                /sbin/route -n delete -inet6 -host "$VPS_IP" -interface "$IFACE" >/dev/null 2>&1 || true
+            fi
+            BYPASS6_ADDED=0
         fi
-        BYPASS6_ADDED=0
     fi
 
     if [ "$DNS_CHANGED" -eq 1 ] && [ "$HAS_ORIG_DNS" -eq 1 ] && [ -n "$SERVICE" ]; then
@@ -533,12 +570,14 @@ while true; do
         if [ -n "$CUR_IFACE" ] && [ -n "$CUR_GATEWAY" ] && \
            { [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ]; }; then
             echo "[helper] network changed ($IFACE/$GATEWAY -> $CUR_IFACE/$CUR_GATEWAY); refreshing bypass & DNS"
-            remove_physical_bindings
+            # Switch the VPS host route first so SSH packets never loop into utun while bulk routes refresh
+            switch_vps_bypass_route "$CUR_IFACE" "$CUR_GATEWAY" "$CUR_GATEWAY6"
+            remove_physical_bindings "keep_vps"
             IFACE="$CUR_IFACE"
             GATEWAY="$CUR_GATEWAY"
             GATEWAY6="$CUR_GATEWAY6"
             SERVICE="$CUR_SERVICE"
-            apply_physical_bindings
+            apply_physical_bindings "keep_vps"
         fi
     fi
 
