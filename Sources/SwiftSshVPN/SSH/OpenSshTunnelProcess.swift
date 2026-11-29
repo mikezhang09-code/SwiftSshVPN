@@ -31,7 +31,7 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
         keyPath: String?,
         secret: String?,
         knownHostsFiles: [String],
-        strictHostKeyChecking: Bool = false,
+        hostKeyChecking: HostKeyChecking = .strict,
         forceIPv4: Bool = false,
         enableControlMaster: Bool = false,
         allowPubkeyAgent: Bool = false,
@@ -51,7 +51,7 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
             "-o", "IPQoS=throughput",
             "-o", "Ciphers=^aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com",
             "-o", "ConnectTimeout=10",
-            "-o", "StrictHostKeyChecking=\(strictHostKeyChecking ? "yes" : "accept-new")"
+            "-o", "StrictHostKeyChecking=\(hostKeyChecking.rawValue)"
         ]
         let cleanJump = proxyJump.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanJump.isEmpty {
