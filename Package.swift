@@ -20,7 +20,8 @@ let package = Package(
             name: "SwiftSshVPN",
             dependencies: [
                 .product(name: "CSSH", package: "Libssh2Prebuild"),
-                .product(name: "SwiftTerm", package: "SwiftTerm")
+                .product(name: "SwiftTerm", package: "SwiftTerm"),
+                "HelperAuthorization"
             ],
             resources: [
                 .copy("Resources/hev-socks5-tunnel"),
@@ -31,11 +32,15 @@ let package = Package(
         ),
         .executableTarget(
             name: "SwiftSshVPNHelper",
+            dependencies: ["HelperAuthorization"],
             path: "Sources/SwiftSshVPNHelper"
+        ),
+        .target(
+            name: "HelperAuthorization"
         ),
         .testTarget(
             name: "SwiftSshVPNTests",
-            dependencies: ["SwiftSshVPN"]
+            dependencies: ["SwiftSshVPN", "HelperAuthorization"]
         )
     ]
 )

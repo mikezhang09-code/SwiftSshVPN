@@ -148,6 +148,7 @@ private final class ForwardConnection: @unchecked Sendable {
     private var relay: PosixRelay?
     private var dialStream: PosixStream?
     private var channel: Channel?
+    private var flowLease: PoolFlowLease?
     private var closed = false
     private var clientReadEOF = false
     private let scratch = UnsafeMutablePointer<UInt8>.allocate(capacity: 262_144)
@@ -203,6 +204,7 @@ private final class ForwardConnection: @unchecked Sendable {
                 }
                 switch result {
                 case .success(let (upstream, leftover)):
+                    self.flowLease = pool.beginFlow(on: upPort)
                     if !leftover.isEmpty {
                         self.onTraffic(0, UInt64(leftover.count))
                         guard self.clientStream.writeData(leftover) else {
@@ -324,6 +326,8 @@ private final class ForwardConnection: @unchecked Sendable {
     private func closeOnQueue() {
         guard !closed else { return }
         closed = true
+        flowLease?.end()
+        flowLease = nil
         dialStream?.close()
         dialStream = nil
         if let relay {

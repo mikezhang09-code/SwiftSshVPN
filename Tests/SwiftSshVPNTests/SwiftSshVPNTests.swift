@@ -97,14 +97,15 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertEqual(pool.count, 2)
         XCTAssertEqual(pool.dnsPort(), 10002)
 
-        pool.beginFlow(on: 10001)
-        pool.beginFlow(on: 10001)
+        let leaseA = pool.beginFlow(on: 10001)
+        let leaseB = pool.beginFlow(on: 10001)
         // Lowest active load must pick 10002 rather than 10001
         XCTAssertEqual(pool.nextPort(), 10002)
         XCTAssertEqual(pool.nextPort(), 10002)
 
-        pool.endFlow(on: 10001)
-        pool.endFlow(on: 10001)
+        leaseA.end()
+        leaseB.end()
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 0)
         pool.add(port: 10003)
         XCTAssertEqual(pool.count, 3)
 
@@ -114,6 +115,105 @@ final class SwiftSshVPNTests: XCTestCase {
         pool.replaceAll(ports: [10010])
         XCTAssertEqual(pool.allPorts, [10010])
         XCTAssertEqual(pool.dnsPort(), 10010)
+    }
+
+    func testPoolFlowLeaseEndsOnceAndOnDeinit() {
+        let pool = OpenSshPortPool(ports: [10001])
+        let lease = pool.beginFlow(on: 10001)
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 1)
+        lease.end()
+        lease.end()
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 0)
+
+        do {
+            _ = pool.beginFlow(on: 10001)
+        }
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 0, "dropped lease must release its flow")
+
+        var held: PoolFlowLease? = pool.beginFlow(on: 10001)
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 1)
+        held = nil
+        XCTAssertNil(held)
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 0)
+    }
+
+    func testPoolFlowLeaseIgnoresReusedPort() {
+        let pool = OpenSshPortPool(ports: [10001, 10002])
+        let stale = pool.beginFlow(on: 10001)
+        // Worker on 10001 dies and its replacement happens to bind the same port.
+        pool.remove(port: 10001)
+        pool.add(port: 10001)
+        let fresh = pool.beginFlow(on: 10001)
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 1)
+        stale.end()
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 1, "old worker's flow must not decrement the replacement")
+        fresh.end()
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 0)
+
+        // Full reconnect replaces every worker; leases from before must not affect new counts.
+        let beforeReconnect = pool.beginFlow(on: 10002)
+        pool.replaceAll(ports: [10002])
+        XCTAssertEqual(pool.activeFlowCount(on: 10002), 0)
+        let afterReconnect = pool.beginFlow(on: 10002)
+        beforeReconnect.end()
+        XCTAssertEqual(pool.activeFlowCount(on: 10002), 1)
+        afterReconnect.end()
+
+        // Leasing an unregistered port counts nothing and is harmless to end.
+        let orphan = pool.beginFlow(on: 9999)
+        XCTAssertEqual(pool.activeFlowCount(on: 9999), 0)
+        orphan.end()
+    }
+
+    func testBatchSshArgsPlaceOptionsBeforeDestination() {
+        let interactive = ["-t", "-p", "2222", "-o", "ControlMaster=no", "user@host"]
+        let batch = SshTerminalLaunchSpec.batchArgs(fromInteractive: interactive, remoteCommand: "uname -r")
+        XCTAssertEqual(batch, ["-p", "2222", "-o", "ControlMaster=no", "-T", "-o", "BatchMode=yes", "user@host", "uname -r"])
+
+        let multiplexed = ["-S", "/tmp/cm.sock", "-p", "22", "-t", "root@vps"]
+        let muxBatch = SshTerminalLaunchSpec.batchArgs(fromInteractive: multiplexed, remoteCommand: "id")
+        XCTAssertEqual(muxBatch.suffix(2), ["root@vps", "id"])
+        XCTAssertFalse(muxBatch.contains("-t"))
+
+        XCTAssertEqual(SshTerminalLaunchSpec.batchArgs(fromInteractive: [], remoteCommand: "id"), [])
+    }
+
+    func testWorkerRespawnDelayBacksOffWithCapAndJitter() {
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 0, jitter: 0), 0.5)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 1, jitter: 0), 1.0)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 3, jitter: 0), 4.0)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 6, jitter: 0), 30.0)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 500, jitter: 0), 30.0)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: -1, jitter: 0), 0.5)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 2, jitter: 0.2), 2.4, accuracy: 1e-9)
+        for _ in 0..<50 {
+            let d = VPNManager.workerRespawnDelay(attempt: 10)
+            XCTAssertGreaterThanOrEqual(d, 24.0)
+            XCTAssertLessThanOrEqual(d, 36.0)
+        }
+
+        XCTAssertTrue(VPNManager.shouldAcceptRespawnedWorker(canMaintain: true, expectedEpoch: 2, currentEpoch: 2, activeCount: 1, targetCount: 2))
+        XCTAssertFalse(VPNManager.shouldAcceptRespawnedWorker(canMaintain: true, expectedEpoch: 1, currentEpoch: 2, activeCount: 1, targetCount: 2), "stale respawn from before pool refresh must be rejected")
+        XCTAssertFalse(VPNManager.shouldAcceptRespawnedWorker(canMaintain: true, expectedEpoch: 2, currentEpoch: 2, activeCount: 2, targetCount: 2), "must not overshoot pool capacity after await")
+        XCTAssertFalse(VPNManager.shouldAcceptRespawnedWorker(canMaintain: false, expectedEpoch: 2, currentEpoch: 2, activeCount: 1, targetCount: 2))
+    }
+
+    func testNetworkPathChangeRefreshPolicy() {
+        let wifi = NetworkPathSnapshot(isUp: true, interfaces: ["en0"])
+        let wifiAndEthernet = NetworkPathSnapshot(isUp: true, interfaces: ["en0", "en7"])
+        let ethernet = NetworkPathSnapshot(isUp: true, interfaces: ["en7"])
+        let down = NetworkPathSnapshot(isUp: false, interfaces: [])
+
+        // Gaining an interface keeps existing connections usable.
+        XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: wifi, to: wifiAndEthernet))
+        // Losing an interface may strand workers bound to it.
+        XCTAssertTrue(NetworkPathSnapshot.requiresWorkerRefresh(from: wifiAndEthernet, to: ethernet))
+        XCTAssertTrue(NetworkPathSnapshot.requiresWorkerRefresh(from: wifi, to: ethernet))
+        // Nothing to do while offline; refresh once the path returns.
+        XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: wifi, to: down))
+        XCTAssertTrue(NetworkPathSnapshot.requiresWorkerRefresh(from: down, to: wifi))
+        XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: wifi, to: wifi))
+        XCTAssertEqual(wifiAndEthernet.summary, "up:en0,en7")
     }
 
     func testBuildConnectPacket() {

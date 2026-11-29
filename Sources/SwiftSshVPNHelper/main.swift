@@ -1,13 +1,15 @@
 import Foundation
 import Darwin
 import CryptoKit
+import HelperAuthorization
 
 private let helperInstallDir = "/Library/PrivilegedHelperTools/com.swiftsshvpn.helper"
 private let hevInstalledPath = "\(helperInstallDir)/hev-socks5-tunnel"
 private let vpnHelperShPath = "\(helperInstallDir)/vpn-helper.sh"
 private let socketPath = "/var/run/com.swiftsshvpn.helper.sock"
 private let runRootDir = "/var/run/swiftsshvpn"
-private let helperProtocolVersion = "2"
+private let authorizedClientPath = "\(helperInstallDir)/\(HelperAuthorization.recordFileName)"
+private let helperProtocolVersion = "3"
 
 private struct HelperRequest: Decodable {
     let cmd: String
@@ -30,6 +32,7 @@ private struct HelperResponse: Encodable {
     var status: String? = nil
     var logDelta: String? = nil
     var nextOffset: UInt64? = nil
+    var authorized: Bool? = nil
 }
 
 private final class HelperDaemonState {
@@ -141,7 +144,13 @@ private func normalizeCIDR(_ raw: String) -> String? {
     return nil
 }
 
-private func peerCredentials(fd: Int32) -> (uid: uid_t, pid: pid_t)? {
+private struct PeerCredentials {
+    let uid: uid_t
+    let pid: pid_t
+    let auditToken: Data
+}
+
+private func peerCredentials(fd: Int32) -> PeerCredentials? {
     var uid: uid_t = 65534
     var gid: gid_t = 65534
     guard getpeereid(fd, &uid, &gid) == 0 else { return nil }
@@ -151,7 +160,34 @@ private func peerCredentials(fd: Int32) -> (uid: uid_t, pid: pid_t)? {
     var pidLen = socklen_t(MemoryLayout<pid_t>.size)
     // SOL_LOCAL (0), LOCAL_PEERPID (2)
     guard getsockopt(fd, 0, 2, &peerPid, &pidLen) == 0, peerPid > 0 else { return nil }
-    return (uid, peerPid)
+
+    // SOL_LOCAL (0), LOCAL_PEERTOKEN (6): audit token pins the exact peer process (no PID reuse race).
+    var token = audit_token_t()
+    var tokenLen = socklen_t(MemoryLayout<audit_token_t>.size)
+    guard getsockopt(fd, 0, 6, &token, &tokenLen) == 0 else { return nil }
+    let tokenData = withUnsafeBytes(of: &token) { Data($0) }
+    return PeerCredentials(uid: uid, pid: peerPid, auditToken: tokenData)
+}
+
+/// Loads the install-time client record, ignoring it unless it is root-owned and not
+/// writable by group or other.
+private func loadAuthorizedClientRecord() -> AuthorizedClientRecord? {
+    var st = stat()
+    guard lstat(authorizedClientPath, &st) == 0,
+          (st.st_mode & S_IFMT) == S_IFREG,
+          st.st_uid == 0,
+          (st.st_mode & (S_IWGRP | S_IWOTH)) == 0,
+          let data = FileManager.default.contents(atPath: authorizedClientPath) else {
+        return nil
+    }
+    return HelperAuthorization.decode(data)
+}
+
+private func authorize(_ creds: PeerCredentials) -> ClientAuthorizationDecision {
+    let record = loadAuthorizedClientRecord()
+    let needsCode = !(record?.cdhash.isEmpty ?? true)
+    let peerCdhash = needsCode ? HelperAuthorization.cdhash(forAuditToken: creds.auditToken) : nil
+    return HelperAuthorization.decide(peerUid: creds.uid, peerCdhash: peerCdhash, record: record)
 }
 
 private func ensureRootRunDirectory() throws -> String {
@@ -201,7 +237,7 @@ private func handleClient(fd: Int32, state: HelperDaemonState) {
         reqData = reqData[..<nl]
     }
 
-    let resp = dispatch(requestData: reqData, peerPid: creds.pid, state: state)
+    let resp = dispatch(requestData: reqData, peer: creds, state: state)
     if let encoded = try? JSONEncoder().encode(resp) {
         var out = encoded
         out.append(0x0a)
@@ -222,19 +258,31 @@ private func handleClient(fd: Int32, state: HelperDaemonState) {
     }
 }
 
-private func dispatch(requestData: Data, peerPid: pid_t, state: HelperDaemonState) -> HelperResponse {
+private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDaemonState) -> HelperResponse {
     guard let req = try? JSONDecoder().decode(HelperRequest.self, from: requestData) else {
         return HelperResponse(ok: false, error: "Invalid helper request payload")
     }
 
-    switch req.cmd {
-    case "info":
+    let decision = authorize(peer)
+
+    // `info` is read-only and lets an unauthorized app discover it must reinstall the helper.
+    if req.cmd == "info" {
         return HelperResponse(
             ok: true,
             version: helperProtocolVersion,
             hevSha256: sha256Hex(ofFile: hevInstalledPath),
-            helperShSha256: sha256Hex(ofFile: vpnHelperShPath)
+            helperShSha256: sha256Hex(ofFile: vpnHelperShPath),
+            authorized: decision.isAuthorized
         )
+    }
+
+    if case .denied(let reason) = decision {
+        fputs("[helper] rejected '\(req.cmd)' from uid=\(peer.uid) pid=\(peer.pid): \(reason)\n", stderr)
+        return HelperResponse(ok: false, error: "Unauthorized: \(reason)")
+    }
+
+    let peerPid = peer.pid
+    switch req.cmd {
 
     case "start":
         guard let socksPort = req.socksPort, (1024...65535).contains(socksPort) else {

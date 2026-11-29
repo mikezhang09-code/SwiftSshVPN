@@ -9,12 +9,18 @@ final class OpenSshPortPool: @unchecked Sendable {
     private let lock = NSLock()
     private var ports: [UInt16]
     private var activeFlows: [UInt16: Int] = [:]
+    /// Registration generation per port. A worker replacement may reuse a port number, so leases
+    /// only decrement the count for the registration they were taken against.
+    private var generations: [UInt16: UInt64] = [:]
+    private var nextGeneration: UInt64 = 1
     private var nextIndex = 0
 
     init(ports: [UInt16]) {
         self.ports = ports
         for p in ports {
             activeFlows[p] = 0
+            generations[p] = nextGeneration
+            nextGeneration += 1
         }
     }
 
@@ -63,6 +69,8 @@ final class OpenSshPortPool: @unchecked Sendable {
             guard !ports.contains(port) else { return }
             ports.append(port)
             activeFlows[port] = 0
+            generations[port] = nextGeneration
+            nextGeneration += 1
         }
     }
 
@@ -70,6 +78,7 @@ final class OpenSshPortPool: @unchecked Sendable {
         lock.withLock {
             ports.removeAll { $0 == port }
             activeFlows.removeValue(forKey: port)
+            generations.removeValue(forKey: port)
             if ports.isEmpty {
                 nextIndex = 0
             } else {
@@ -82,25 +91,67 @@ final class OpenSshPortPool: @unchecked Sendable {
         lock.withLock {
             self.ports = newPorts
             var updated: [UInt16: Int] = [:]
+            var updatedGenerations: [UInt16: UInt64] = [:]
             for p in newPorts {
-                updated[p] = activeFlows[p, default: 0]
+                updated[p] = 0
+                updatedGenerations[p] = nextGeneration
+                nextGeneration += 1
             }
             self.activeFlows = updated
+            self.generations = updatedGenerations
             self.nextIndex = 0
         }
     }
 
-    func beginFlow(on port: UInt16) {
-        lock.withLock {
-            activeFlows[port, default: 0] += 1
-        }
+    func activeFlowCount(on port: UInt16) -> Int {
+        lock.withLock { activeFlows[port, default: 0] }
     }
 
-    func endFlow(on port: UInt16) {
+    /// Counts a flow against `port` until the returned lease is ended or deallocated.
+    func beginFlow(on port: UInt16) -> PoolFlowLease {
+        let generation: UInt64? = lock.withLock {
+            guard let gen = generations[port] else { return nil }
+            activeFlows[port, default: 0] += 1
+            return gen
+        }
+        return PoolFlowLease(pool: self, port: port, generation: generation)
+    }
+
+    fileprivate func endFlow(on port: UInt16, generation: UInt64) {
         lock.withLock {
+            guard generations[port] == generation else { return }
             let cur = activeFlows[port, default: 0]
             activeFlows[port] = max(0, cur - 1)
         }
+    }
+}
+
+/// One flow's claim on an OpenSSH worker. `end()` is idempotent and also runs on deinit so
+/// abnormal teardown paths cannot leak worker load.
+final class PoolFlowLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var pool: OpenSshPortPool?
+    let port: UInt16
+    /// Nil when the port was not registered at begin time; such a lease counts nothing.
+    private var generation: UInt64?
+
+    fileprivate init(pool: OpenSshPortPool, port: UInt16, generation: UInt64?) {
+        self.pool = pool
+        self.port = port
+        self.generation = generation
+    }
+
+    func end() {
+        let gen: UInt64? = lock.withLock {
+            defer { generation = nil }
+            return generation
+        }
+        guard let gen else { return }
+        pool?.endFlow(on: port, generation: gen)
+    }
+
+    deinit {
+        end()
     }
 }
 

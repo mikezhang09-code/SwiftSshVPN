@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import CryptoKit
+import HelperAuthorization
 
 enum PrivilegedHelperStatus: Equatable {
     case installedAndCurrent
@@ -32,7 +33,7 @@ final class TunnelHelperClient: @unchecked Sendable {
     static let socketPath = "/var/run/com.swiftsshvpn.helper.sock"
     static let installDir = "/Library/PrivilegedHelperTools/com.swiftsshvpn.helper"
     static let plistPath = "/Library/LaunchDaemons/com.swiftsshvpn.helper.plist"
-    static let expectedVersion = "2"
+    static let expectedVersion = "3"
 
     private struct DaemonRequest: Encodable {
         let cmd: String
@@ -55,6 +56,7 @@ final class TunnelHelperClient: @unchecked Sendable {
         let status: String?
         let logDelta: String?
         let nextOffset: UInt64?
+        let authorized: Bool?
     }
 
     private var monitorTask: Task<Void, Never>?
@@ -93,6 +95,9 @@ final class TunnelHelperClient: @unchecked Sendable {
         }
         guard info.version == expectedVersion else {
             return .needsUpdate("protocol mismatch")
+        }
+        guard info.authorized == true else {
+            return .needsUpdate("app not authorized")
         }
         if let hevUrl = findResource(named: "hev-socks5-tunnel"),
            info.hevSha256 != sha256Hex(of: hevUrl) {
@@ -145,6 +150,14 @@ final class TunnelHelperClient: @unchecked Sendable {
         try plistContent.write(to: tmpPlist, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: tmpPlist) }
 
+        // Authorize only this user and this exact app build to control the root helper.
+        let authRecord = AuthorizedClientRecord(uid: getuid(), cdhash: HelperAuthorization.selfCdhash() ?? "")
+        let tmpAuth = FileManager.default.temporaryDirectory
+            .appendingPathComponent("com.swiftsshvpn.helper.auth.\(UUID().uuidString.prefix(6)).json")
+        try HelperAuthorization.encode(authRecord).write(to: tmpAuth, options: .atomic)
+        defer { try? FileManager.default.removeItem(at: tmpAuth) }
+        let authInstallPath = "\(installDir)/\(HelperAuthorization.recordFileName)"
+
         let shellCmd = """
         /bin/launchctl bootout system/\(daemonLabel) >/dev/null 2>&1 || true; \
         /bin/mkdir -p \(shellEscape(installDir)) && \
@@ -153,6 +166,7 @@ final class TunnelHelperClient: @unchecked Sendable {
         /usr/bin/install -m 755 -o root -g wheel \(shellEscape(helperExe.path)) \(shellEscape("\(installDir)/SwiftSshVPNHelper")) && \
         /usr/bin/install -m 755 -o root -g wheel \(shellEscape(hevBin.path)) \(shellEscape("\(installDir)/hev-socks5-tunnel")) && \
         /usr/bin/install -m 755 -o root -g wheel \(shellEscape(helperSh.path)) \(shellEscape("\(installDir)/vpn-helper.sh")) && \
+        /usr/bin/install -m 644 -o root -g wheel \(shellEscape(tmpAuth.path)) \(shellEscape(authInstallPath)) && \
         /usr/bin/install -m 644 -o root -g wheel \(shellEscape(tmpPlist.path)) \(shellEscape(plistPath)) && \
         /bin/launchctl bootstrap system \(shellEscape(plistPath)) && \
         /bin/launchctl kickstart -k system/\(daemonLabel)

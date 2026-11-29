@@ -152,6 +152,7 @@ final class UdpgwRelayClient: @unchecked Sendable {
     private var dialStream: PosixStream?
     private var stream: PosixStream?
     private var libsshChannel: Channel?
+    private var flowLease: PoolFlowLease?
     private var rxBuffer = Data()
     private var scratch = [UInt8](repeating: 0, count: 65_536)
     private var keepaliveTimer: DispatchSourceTimer?
@@ -272,6 +273,7 @@ final class UdpgwRelayClient: @unchecked Sendable {
                 }
                 switch result {
                 case .success(let (connectedStream, leftover)):
+                    self.flowLease = pool.beginFlow(on: socksPort)
                     self.activatePosixStream(connectedStream, leftover: leftover, logActivation: isInitialProbe)
                 case .failure:
                     if isInitialProbe {
@@ -440,6 +442,8 @@ final class UdpgwRelayClient: @unchecked Sendable {
     private func teardownConnection() {
         keepaliveTimer?.cancel()
         keepaliveTimer = nil
+        flowLease?.end()
+        flowLease = nil
         dialStream?.close()
         dialStream = nil
         stream?.close()
