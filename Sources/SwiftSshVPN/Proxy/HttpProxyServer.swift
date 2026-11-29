@@ -421,9 +421,10 @@ private final class HttpProxyConnection: @unchecked Sendable {
         pool: OpenSshPortPool,
         attempt: Int,
         isConnect: Bool,
-        initialPayload: Data
+        initialPayload: Data,
+        excluding: UInt16? = nil
     ) {
-        guard phase == .dialing, !isKillSwitchBlocking(), let upPort = pool.nextPort() else {
+        guard phase == .dialing, !isKillSwitchBlocking(), let upPort = pool.nextPort(excluding: excluding) else {
             sendHttpErrorAndClose("503 Service Unavailable")
             return
         }
@@ -445,6 +446,7 @@ private final class HttpProxyConnection: @unchecked Sendable {
             switch result {
             case .success(let (upstream, upstreamLeftover)):
                 self.phase = .relaying
+                pool.recordDialSuccess(on: upPort)
                 self.flowLease = pool.beginFlow(on: upPort)
 
                 if isConnect {
@@ -486,6 +488,7 @@ private final class HttpProxyConnection: @unchecked Sendable {
                 posixRelay.start()
 
             case .failure:
+                pool.recordDialFailure(on: upPort)
                 if attempt == 0 && pool.count > 1 {
                     self.dialOpenSshPool(
                         host: host,
@@ -493,7 +496,8 @@ private final class HttpProxyConnection: @unchecked Sendable {
                         pool: pool,
                         attempt: 1,
                         isConnect: isConnect,
-                        initialPayload: initialPayload
+                        initialPayload: initialPayload,
+                        excluding: upPort
                     )
                     return
                 }

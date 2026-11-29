@@ -809,6 +809,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
             switch result {
             case .success(let (connected, leftover)):
                 self.ready = true
+                self.pool.recordDialSuccess(on: self.socksPort)
                 self.flowLease = self.pool.beginFlow(on: self.socksPort)
                 let now = DispatchTime.now().uptimeNanoseconds
                 self.lastActivityNs = now
@@ -832,6 +833,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
                 }
 
             case .failure(let err):
+                self.pool.recordDialFailure(on: self.socksPort)
                 self.onTrace("[DNS] dial \(self.host):53 failed: \(err.localizedDescription)")
                 self.close(reason: err.localizedDescription, retryable: true)
             }
@@ -1460,8 +1462,15 @@ private final class Socks5TcpConnection: @unchecked Sendable {
         }
     }
 
-    private func dialOpenSshPool(host: String, port: Int, isIPv6: Bool, pool: OpenSshPortPool, attempt: Int) {
-        guard phase == .dialing, !isKillSwitchBlocking(), let upPort = pool.nextPort() else {
+    private func dialOpenSshPool(
+        host: String,
+        port: Int,
+        isIPv6: Bool,
+        pool: OpenSshPortPool,
+        attempt: Int,
+        excluding: UInt16? = nil
+    ) {
+        guard phase == .dialing, !isKillSwitchBlocking(), let upPort = pool.nextPort(excluding: excluding) else {
             replyAndClose(code: 5)
             return
         }
@@ -1487,6 +1496,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                     self.ipv6Capability.recordSuccess()
                 }
                 self.phase = .relaying
+                pool.recordDialSuccess(on: upPort)
                 self.flowLease = pool.beginFlow(on: upPort)
                 var clientHead: [UInt8] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
                 if !leftover.isEmpty {
@@ -1524,9 +1534,17 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                 posixRelay.start()
 
             case .failure(let err):
+                pool.recordDialFailure(on: upPort)
                 // Retry once on another OpenSSH tunnel worker if multiple tunnels exist in the pool.
                 if attempt == 0 && pool.count > 1 {
-                    self.dialOpenSshPool(host: host, port: port, isIPv6: isIPv6, pool: pool, attempt: 1)
+                    self.dialOpenSshPool(
+                        host: host,
+                        port: port,
+                        isIPv6: isIPv6,
+                        pool: pool,
+                        attempt: 1,
+                        excluding: upPort
+                    )
                     return
                 }
                 if isIPv6 {

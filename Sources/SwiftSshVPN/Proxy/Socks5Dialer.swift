@@ -6,12 +6,27 @@ import Darwin
 /// Distributing flows across multiple SSH TCP connections eliminates inter-flow
 /// head-of-line blocking when WAN packet loss occurs.
 final class OpenSshPortPool: @unchecked Sendable {
+    /// Consecutive failed dials before a worker is set aside for `quarantineSeconds`.
+    static let dialFailureThreshold = 3
+    /// How long a worker stays deprioritized after tripping the failure threshold.
+    static let quarantineSeconds: TimeInterval = 30
+
+    /// Recent dial outcomes for one worker. Active-flow count alone cannot distinguish an idle
+    /// worker from a broken one — a worker whose dials all fail looks like the best candidate.
+    struct WorkerHealth: Equatable {
+        var consecutiveFailures = 0
+        var lastFailureAt: Date?
+        var dials: UInt64 = 0
+        var failures: UInt64 = 0
+    }
+
     private let lock = NSLock()
     private var ports: [UInt16]
     private var activeFlows: [UInt16: Int] = [:]
     /// Registration generation per port. A worker replacement may reuse a port number, so leases
     /// only decrement the count for the registration they were taken against.
     private var generations: [UInt16: UInt64] = [:]
+    private var health: [UInt16: WorkerHealth] = [:]
     private var nextGeneration: UInt64 = 1
     private var nextIndex = 0
 
@@ -19,6 +34,7 @@ final class OpenSshPortPool: @unchecked Sendable {
         self.ports = ports
         for p in ports {
             activeFlows[p] = 0
+            health[p] = WorkerHealth()
             generations[p] = nextGeneration
             nextGeneration += 1
         }
@@ -32,15 +48,26 @@ final class OpenSshPortPool: @unchecked Sendable {
         lock.withLock { ports }
     }
 
-    func nextPort() -> UInt16? {
+    /// Least-loaded healthy worker, round-robin among equals.
+    ///
+    /// - Parameter excluded: a worker to skip, used when retrying a dial that just failed.
+    /// - Parameter now: injected by tests.
+    ///
+    /// Quarantined workers are considered only when every candidate is quarantined, so a pool
+    /// that is entirely unhealthy still serves traffic rather than failing closed.
+    func nextPort(excluding excluded: UInt16? = nil, now: Date = Date()) -> UInt16? {
         lock.withLock {
-            guard !ports.isEmpty else { return nil }
-            let count = ports.count
+            let candidates = ports.filter { $0 != excluded }
+            guard !candidates.isEmpty else { return nil }
+            let healthy = candidates.filter { !isQuarantinedLocked($0, now: now) }
+            let usable = healthy.isEmpty ? candidates : healthy
+
+            let count = usable.count
             let start = nextIndex % count
-            var bestPort = ports[start]
+            var bestPort = usable[start]
             var bestLoad = activeFlows[bestPort, default: 0]
             for offset in 1..<count {
-                let candidate = ports[(start + offset) % count]
+                let candidate = usable[(start + offset) % count]
                 let load = activeFlows[candidate, default: 0]
                 if load < bestLoad {
                     bestLoad = load
@@ -50,6 +77,45 @@ final class OpenSshPortPool: @unchecked Sendable {
             nextIndex = (start &+ 1) % count
             return bestPort
         }
+    }
+
+    /// Caller must hold `lock`.
+    private func isQuarantinedLocked(_ port: UInt16, now: Date) -> Bool {
+        guard let h = health[port],
+              h.consecutiveFailures >= Self.dialFailureThreshold,
+              let last = h.lastFailureAt else {
+            return false
+        }
+        return now.timeIntervalSince(last) < Self.quarantineSeconds
+    }
+
+    func recordDialSuccess(on port: UInt16) {
+        lock.withLock {
+            guard var h = health[port] else { return }
+            h.dials &+= 1
+            h.consecutiveFailures = 0
+            h.lastFailureAt = nil
+            health[port] = h
+        }
+    }
+
+    func recordDialFailure(on port: UInt16, now: Date = Date()) {
+        lock.withLock {
+            guard var h = health[port] else { return }
+            h.dials &+= 1
+            h.failures &+= 1
+            h.consecutiveFailures += 1
+            h.lastFailureAt = now
+            health[port] = h
+        }
+    }
+
+    func workerHealth(on port: UInt16) -> WorkerHealth? {
+        lock.withLock { health[port] }
+    }
+
+    func isQuarantined(_ port: UInt16, now: Date = Date()) -> Bool {
+        lock.withLock { isQuarantinedLocked(port, now: now) }
     }
 
     /// Prefers a secondary worker for DNS queries when multiple SSH tunnels exist so bulk transfers
@@ -69,6 +135,8 @@ final class OpenSshPortPool: @unchecked Sendable {
             guard !ports.contains(port) else { return }
             ports.append(port)
             activeFlows[port] = 0
+            // A replacement worker starts with a clean record even when it reuses a port number.
+            health[port] = WorkerHealth()
             generations[port] = nextGeneration
             nextGeneration += 1
         }
@@ -78,6 +146,7 @@ final class OpenSshPortPool: @unchecked Sendable {
         lock.withLock {
             ports.removeAll { $0 == port }
             activeFlows.removeValue(forKey: port)
+            health.removeValue(forKey: port)
             generations.removeValue(forKey: port)
             if ports.isEmpty {
                 nextIndex = 0
@@ -92,12 +161,15 @@ final class OpenSshPortPool: @unchecked Sendable {
             self.ports = newPorts
             var updated: [UInt16: Int] = [:]
             var updatedGenerations: [UInt16: UInt64] = [:]
+            var updatedHealth: [UInt16: WorkerHealth] = [:]
             for p in newPorts {
                 updated[p] = 0
+                updatedHealth[p] = WorkerHealth()
                 updatedGenerations[p] = nextGeneration
                 nextGeneration += 1
             }
             self.activeFlows = updated
+            self.health = updatedHealth
             self.generations = updatedGenerations
             self.nextIndex = 0
         }
