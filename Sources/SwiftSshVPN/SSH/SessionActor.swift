@@ -363,7 +363,7 @@ actor SessionActor {
         abortPendingTasks()
     }
 
-    public func tunnelTcp(host: String, port: Int32, originatingHost: String, originatingPort: Int32) async -> OpaquePointer? {
+    public func tunnelTcp(host: String, port: Int32, originatingHost: String, originatingPort: Int32) async -> LibsshChannelHandle? {
         guard !aborted, sessionHandle != nil else {
             return nil
         }
@@ -389,10 +389,11 @@ actor SessionActor {
             guard let handle = self.sessionHandle else { return nil as OpaquePointer? }
             return libssh2_channel_direct_tcpip_ex(handle, host, port, originatingHost, originatingPort)
         }
-        if result == nil {
+        guard let result else {
             lastTunnelError = lastError
+            return nil
         }
-        return result
+        return LibsshChannelHandle(result)
     }
 
     public func ping(channel: Channel, eofDetected: inout Bool) async -> (Data?, Data?)? {
