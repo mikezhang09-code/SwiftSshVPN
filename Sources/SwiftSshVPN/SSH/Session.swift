@@ -128,7 +128,7 @@ class Session: @unchecked Sendable {
         ) else {
             return nil
         }
-        return Channel(session: self, channelHandle: handle, readCallback: readCallback, type: "direct-tcpip")
+        return Channel(session: self, channelHandle: handle.raw, readCallback: readCallback, type: "direct-tcpip")
     }
 
     func pingChannels() {

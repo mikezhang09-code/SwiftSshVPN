@@ -950,7 +950,10 @@ enum Socks5Dialer {
 
         let state = DialState()
         return try await withCheckedThrowingContinuation { cont in
-            let complete: (Result<(NWConnection, Data), Error>) -> Void = { result in
+            // The handshake steps below run on `queue` from Network framework callbacks, so each
+            // one is concurrently executed and must be `@Sendable`. They capture only `conn`,
+            // `state` and the continuation.
+            let complete: @Sendable (Result<(NWConnection, Data), Error>) -> Void = { result in
                 let shouldResume = state.lock.withLock { () -> Bool in
                     if state.finished { return false }
                     state.finished = true
@@ -971,11 +974,11 @@ enum Socks5Dialer {
                 complete(.failure(NSError(domain: "Socks5Dialer", code: -2, userInfo: [NSLocalizedDescriptionKey: "SOCKS5 connect to \(host):\(port) timed out"])))
             }
 
-            func fail(_ message: String, code: Int = -1) {
+            @Sendable func fail(_ message: String, code: Int = -1) {
                 complete(.failure(NSError(domain: "Socks5Dialer", code: code, userInfo: [NSLocalizedDescriptionKey: message])))
             }
 
-            func readAtLeast(_ minBytes: Int, then: @escaping () -> Void) {
+            @Sendable func readAtLeast(_ minBytes: Int, then: @escaping @Sendable () -> Void) {
                 let enough = state.lock.withLock { state.rxBuffer.count >= minBytes }
                 if enough {
                     then()
@@ -995,7 +998,7 @@ enum Socks5Dialer {
                 }
             }
 
-            func readConnectReply() {
+            @Sendable func readConnectReply() {
                 readAtLeast(5) {
                     let b = state.lock.withLock { [UInt8](state.rxBuffer) }
                     guard b[0] == 0x05 else {

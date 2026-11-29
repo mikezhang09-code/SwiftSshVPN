@@ -1,6 +1,20 @@
 import Foundation
 import CSSH
 
+/// A raw libssh2 channel pointer being handed out of `SessionActor`.
+///
+/// `OpaquePointer` is not `Sendable`, so returning one directly from an actor method is a
+/// concurrency violation. The pointer is safe to move between contexts here only because every
+/// libssh2 call made on it is serialized back through `SessionActor`; the wrapper exists to make
+/// that reasoning explicit rather than to add safety the raw pointer lacks.
+public struct LibsshChannelHandle: @unchecked Sendable {
+    public let raw: OpaquePointer
+
+    public init(_ raw: OpaquePointer) {
+        self.raw = raw
+    }
+}
+
 public final class Channel: Equatable, @unchecked Sendable {
     var channelHandle: OpaquePointer
     weak var sessionActor: SessionActor?
