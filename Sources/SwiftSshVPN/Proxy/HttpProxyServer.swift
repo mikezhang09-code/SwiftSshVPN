@@ -314,7 +314,7 @@ private final class HttpProxyConnection: @unchecked Sendable {
     private var relay: PosixRelay?
     private var channel: Channel?
     private var clientReadEOF = false
-    private var activeFlowPool: (pool: OpenSshPortPool, port: UInt16)?
+    private var flowLease: PoolFlowLease?
 
     init(
         clientFd: Int32,
@@ -445,8 +445,7 @@ private final class HttpProxyConnection: @unchecked Sendable {
             switch result {
             case .success(let (upstream, upstreamLeftover)):
                 self.phase = .relaying
-                pool.beginFlow(on: upPort)
-                self.activeFlowPool = (pool, upPort)
+                self.flowLease = pool.beginFlow(on: upPort)
 
                 if isConnect {
                     let ok = Data("HTTP/1.1 200 Connection Established\r\nProxy-Agent: SwiftSshVPN\r\n\r\n".utf8)
@@ -654,10 +653,8 @@ private final class HttpProxyConnection: @unchecked Sendable {
         guard phase != .closed else { return }
         phase = .closed
         rxBuffer.removeAll(keepingCapacity: false)
-        if let activeFlow = activeFlowPool {
-            activeFlowPool = nil
-            activeFlow.pool.endFlow(on: activeFlow.port)
-        }
+        flowLease?.end()
+        flowLease = nil
         dialStream?.close()
         dialStream = nil
         if let relay {

@@ -688,7 +688,7 @@ private final class DnsTcpPool: @unchecked Sendable {
                     completion(nil)
                     return
                 }
-                let created = DnsTcpConnection(host: host, socksPort: socksPort, queue: self.queue, onTrace: self.onTrace) { [weak self] failed in
+                let created = DnsTcpConnection(host: host, socksPort: socksPort, pool: pool, queue: self.queue, onTrace: self.onTrace) { [weak self] failed in
                     guard let self else { return }
                     self.pools[host]?.removeAll { $0 === failed }
                 }
@@ -746,9 +746,11 @@ private final class DnsTcpConnection: @unchecked Sendable {
 
     private let host: String
     private let socksPort: UInt16
+    private let pool: OpenSshPortPool
     private let queue: DispatchQueue
     private let onTrace: (String) -> Void
     private let onDead: (DnsTcpConnection) -> Void
+    private var flowLease: PoolFlowLease?
 
     private var stream: PosixStream?
     private var dialStream: PosixStream?
@@ -777,12 +779,14 @@ private final class DnsTcpConnection: @unchecked Sendable {
     init(
         host: String,
         socksPort: UInt16,
+        pool: OpenSshPortPool,
         queue: DispatchQueue,
         onTrace: @escaping (String) -> Void,
         onDead: @escaping (DnsTcpConnection) -> Void
     ) {
         self.host = host
         self.socksPort = socksPort
+        self.pool = pool
         self.queue = queue
         self.onTrace = onTrace
         self.onDead = onDead
@@ -805,6 +809,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
             switch result {
             case .success(let (connected, leftover)):
                 self.ready = true
+                self.flowLease = self.pool.beginFlow(on: self.socksPort)
                 let now = DispatchTime.now().uptimeNanoseconds
                 self.lastActivityNs = now
                 self.lastRxNs = now
@@ -963,6 +968,8 @@ private final class DnsTcpConnection: @unchecked Sendable {
         guard !isClosed else { return }
         isClosed = true
         ready = false
+        flowLease?.end()
+        flowLease = nil
         dialStream?.close()
         dialStream = nil
         stream?.close()
@@ -1264,7 +1271,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private var countedAsActiveTcp = false
     private var clientReadEOF = false
     private var holdsIPv6Probe = false
-    private var activeFlowPool: (pool: OpenSshPortPool, port: UInt16)?
+    private var flowLease: PoolFlowLease?
 
     private var dialStream: PosixStream?
     private var relay: PosixRelay?
@@ -1480,8 +1487,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                     self.ipv6Capability.recordSuccess()
                 }
                 self.phase = .relaying
-                pool.beginFlow(on: upPort)
-                self.activeFlowPool = (pool, upPort)
+                self.flowLease = pool.beginFlow(on: upPort)
                 var clientHead: [UInt8] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
                 if !leftover.isEmpty {
                     self.onTraffic(0, UInt64(leftover.count))
@@ -1683,10 +1689,8 @@ private final class Socks5TcpConnection: @unchecked Sendable {
             ipv6Capability.releaseProbeIfCancelled()
         }
         rxBuffer.removeAll(keepingCapacity: false)
-        if let activeFlow = activeFlowPool {
-            activeFlowPool = nil
-            activeFlow.pool.endFlow(on: activeFlow.port)
-        }
+        flowLease?.end()
+        flowLease = nil
         dialStream?.close()
         dialStream = nil
         if let relay {

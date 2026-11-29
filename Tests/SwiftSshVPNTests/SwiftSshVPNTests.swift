@@ -97,14 +97,15 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertEqual(pool.count, 2)
         XCTAssertEqual(pool.dnsPort(), 10002)
 
-        pool.beginFlow(on: 10001)
-        pool.beginFlow(on: 10001)
+        let leaseA = pool.beginFlow(on: 10001)
+        let leaseB = pool.beginFlow(on: 10001)
         // Lowest active load must pick 10002 rather than 10001
         XCTAssertEqual(pool.nextPort(), 10002)
         XCTAssertEqual(pool.nextPort(), 10002)
 
-        pool.endFlow(on: 10001)
-        pool.endFlow(on: 10001)
+        leaseA.end()
+        leaseB.end()
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 0)
         pool.add(port: 10003)
         XCTAssertEqual(pool.count, 3)
 
@@ -114,6 +115,54 @@ final class SwiftSshVPNTests: XCTestCase {
         pool.replaceAll(ports: [10010])
         XCTAssertEqual(pool.allPorts, [10010])
         XCTAssertEqual(pool.dnsPort(), 10010)
+    }
+
+    func testPoolFlowLeaseEndsOnceAndOnDeinit() {
+        let pool = OpenSshPortPool(ports: [10001])
+        let lease = pool.beginFlow(on: 10001)
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 1)
+        lease.end()
+        lease.end()
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 0)
+
+        do {
+            _ = pool.beginFlow(on: 10001)
+        }
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 0, "dropped lease must release its flow")
+
+        var held: PoolFlowLease? = pool.beginFlow(on: 10001)
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 1)
+        held = nil
+        XCTAssertNil(held)
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 0)
+    }
+
+    func testPoolFlowLeaseIgnoresReusedPort() {
+        let pool = OpenSshPortPool(ports: [10001, 10002])
+        let stale = pool.beginFlow(on: 10001)
+        // Worker on 10001 dies and its replacement happens to bind the same port.
+        pool.remove(port: 10001)
+        pool.add(port: 10001)
+        let fresh = pool.beginFlow(on: 10001)
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 1)
+        stale.end()
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 1, "old worker's flow must not decrement the replacement")
+        fresh.end()
+        XCTAssertEqual(pool.activeFlowCount(on: 10001), 0)
+
+        // Full reconnect replaces every worker; leases from before must not affect new counts.
+        let beforeReconnect = pool.beginFlow(on: 10002)
+        pool.replaceAll(ports: [10002])
+        XCTAssertEqual(pool.activeFlowCount(on: 10002), 0)
+        let afterReconnect = pool.beginFlow(on: 10002)
+        beforeReconnect.end()
+        XCTAssertEqual(pool.activeFlowCount(on: 10002), 1)
+        afterReconnect.end()
+
+        // Leasing an unregistered port counts nothing and is harmless to end.
+        let orphan = pool.beginFlow(on: 9999)
+        XCTAssertEqual(pool.activeFlowCount(on: 9999), 0)
+        orphan.end()
     }
 
     func testBatchSshArgsPlaceOptionsBeforeDestination() {
