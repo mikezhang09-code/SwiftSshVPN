@@ -308,6 +308,12 @@ final class TunnelHelperClient: @unchecked Sendable {
         }
         defer { Darwin.close(fd) }
 
+        // The helper closes its end on teardown, during a reinstall, and when shedding load.
+        // Without this, writing to that closed socket raises SIGPIPE and kills the app instead
+        // of failing with EPIPE. Set per-socket so it holds regardless of signal disposition.
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
