@@ -295,6 +295,67 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertFalse(VPNManager.shouldAcceptRespawnedWorker(canMaintain: false, expectedEpoch: 2, currentEpoch: 2, activeCount: 1, targetCount: 2))
     }
 
+    func testReconnectDelayLadderIsSharedAndClamped() {
+        // The OpenSSH pool and the CSSH fallback must back off identically.
+        XCTAssertEqual(VPNManager.reconnectDelaySeconds(attempt: 0), 1)
+        XCTAssertEqual(VPNManager.reconnectDelaySeconds(attempt: 1), 2)
+        XCTAssertEqual(VPNManager.reconnectDelaySeconds(attempt: 2), 4)
+        XCTAssertEqual(VPNManager.reconnectDelaySeconds(attempt: 3), 8)
+        XCTAssertEqual(VPNManager.reconnectDelaySeconds(attempt: 4), 12)
+        // Clamped at the top so a long outage retries steadily rather than drifting apart.
+        XCTAssertEqual(VPNManager.reconnectDelaySeconds(attempt: 5), 12)
+        XCTAssertEqual(VPNManager.reconnectDelaySeconds(attempt: 500), 12)
+        XCTAssertEqual(VPNManager.reconnectDelaySeconds(attempt: -3), 1)
+    }
+
+    @MainActor
+    func testLibsshAwaiterResumesOnceWithRemoteIP() async {
+        let awaiter = LibsshConnectAwaiter()
+        let parked = Task { @MainActor in
+            await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+                awaiter.park(cont)
+            }
+        }
+        // Let the task reach its suspension point before reporting the outcome.
+        for _ in 0..<10 { await Task.yield() }
+
+        awaiter.finish(remoteIP: "203.0.113.9")
+        // A late timeout firing after success must not resume the continuation a second time.
+        awaiter.finish(remoteIP: nil)
+        awaiter.finish(remoteIP: "198.51.100.1")
+
+        let result = await parked.value
+        XCTAssertEqual(result, "203.0.113.9")
+    }
+
+    @MainActor
+    func testLibsshAwaiterReportsFailure() async {
+        let awaiter = LibsshConnectAwaiter()
+        let parked = Task { @MainActor in
+            await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+                awaiter.park(cont)
+            }
+        }
+        for _ in 0..<10 { await Task.yield() }
+
+        awaiter.finish(remoteIP: nil)
+        let result = await parked.value
+        XCTAssertNil(result, "a failed or timed-out attempt must resume with no remote IP")
+    }
+
+    /// Teardown can finish an awaiter before the reconnect loop parks on it; parking afterwards
+    /// must resume immediately rather than hang forever.
+    @MainActor
+    func testLibsshAwaiterFinishedBeforeParkDoesNotHang() async {
+        let awaiter = LibsshConnectAwaiter()
+        awaiter.finish(remoteIP: "203.0.113.9")
+
+        let result = await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+            awaiter.park(cont)
+        }
+        XCTAssertNil(result, "an attempt already abandoned must not report success")
+    }
+
     func testNetworkPathChangeRefreshPolicy() {
         let wifi = NetworkPathSnapshot(isUp: true, interfaces: ["en0"])
         let wifiAndEthernet = NetworkPathSnapshot(isUp: true, interfaces: ["en0", "en7"])
