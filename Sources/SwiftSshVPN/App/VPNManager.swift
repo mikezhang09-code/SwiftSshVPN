@@ -68,6 +68,15 @@ struct SshTerminalLaunchSpec {
     let shellCommandPreview: String
     let isMultiplexed: Bool
     let askpassDir: URL?
+
+    /// Converts interactive terminal args (options..., destination) into a non-interactive
+    /// batch invocation. SSH options must precede the destination; anything after it is
+    /// sent to the remote shell as the command.
+    static func batchArgs(fromInteractive args: [String], remoteCommand: String) -> [String] {
+        var options = args.filter { $0 != "-t" }
+        guard let destination = options.popLast() else { return [] }
+        return options + ["-T", "-o", "BatchMode=yes", destination, remoteCommand]
+    }
 }
 
 struct ThroughputSample: Identifiable {
@@ -1165,7 +1174,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         bbrStatus = isApply ? "Applying fq + bbr on \(profile.hostname)..." : "Checking TCP congestion control..."
 
         // Replace `-t` interactive flag with batch command execution
-        let filteredArgs = spec.args.filter { $0 != "-t" } + ["-T", "-o", "BatchMode=yes", remoteCmd]
+        let filteredArgs = SshTerminalLaunchSpec.batchArgs(fromInteractive: spec.args, remoteCommand: remoteCmd)
         var envDict: [String: String] = [:]
         for item in spec.environment {
             if let eq = item.firstIndex(of: "=") {

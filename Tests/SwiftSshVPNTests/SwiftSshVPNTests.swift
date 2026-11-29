@@ -116,6 +116,19 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertEqual(pool.dnsPort(), 10010)
     }
 
+    func testBatchSshArgsPlaceOptionsBeforeDestination() {
+        let interactive = ["-t", "-p", "2222", "-o", "ControlMaster=no", "user@host"]
+        let batch = SshTerminalLaunchSpec.batchArgs(fromInteractive: interactive, remoteCommand: "uname -r")
+        XCTAssertEqual(batch, ["-p", "2222", "-o", "ControlMaster=no", "-T", "-o", "BatchMode=yes", "user@host", "uname -r"])
+
+        let multiplexed = ["-S", "/tmp/cm.sock", "-p", "22", "-t", "root@vps"]
+        let muxBatch = SshTerminalLaunchSpec.batchArgs(fromInteractive: multiplexed, remoteCommand: "id")
+        XCTAssertEqual(muxBatch.suffix(2), ["root@vps", "id"])
+        XCTAssertFalse(muxBatch.contains("-t"))
+
+        XCTAssertEqual(SshTerminalLaunchSpec.batchArgs(fromInteractive: [], remoteCommand: "id"), [])
+    }
+
     func testBuildConnectPacket() {
         let v4 = Socks5Dialer.buildConnectPacket(host: "1.2.3.4", port: 443)
         XCTAssertEqual(v4, Data([0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0x01, 0xbb]))
