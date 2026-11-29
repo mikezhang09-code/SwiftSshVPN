@@ -16,6 +16,7 @@ the workstreams further down describe only what remains.
 | --- | --- | --- |
 | OpenSSH pool | Configurable worker pools, least-loaded selection, replacement after unexpected exits, backoff respawns, pool-epoch guards | `VPNManager`, `OpenSshPortPool` |
 | Recovery | Proactive worker refresh after network path changes and long sleep; auto-reconnect; profile failover | `VPNManager.refreshOpenSshPool`, `startConnectivityObservers` |
+| CSSH recovery | libssh2 fallback reconnect on the shared backoff ladder, with listener rebind and parked-attempt teardown | `VPNManager.startLibsshReconnectLoop`, `LibsshConnectAwaiter` |
 | Flow accounting | `PoolFlowLease` with generation guards, wired into SOCKS5, HTTP, local forwards, DNS-over-TCP, and the UDP relay | `Socks5Dialer`, four consumers |
 | Worker health | Per-worker dial outcome tracking, 30s quarantine after three consecutive failures, graceful degradation when all workers are unhealthy | `OpenSshPortPool.WorkerHealth` |
 | Retry | Local forwards retry once on another worker; SOCKS5 and HTTP retries now exclude the worker that just failed | `LocalPortForwarder`, `Socks5Server`, `HttpProxyServer` |
@@ -33,7 +34,6 @@ the workstreams further down describe only what remains.
 
 | Priority | Item | Workstream |
 | --- | --- | --- |
-| P1 | The libssh2 fallback session has no reconnect path at all | 3 |
 | P1 | Kill switch is proxy-level only: new flows are rejected but existing ones are not closed, and there is no system-wide guarantee | 4 |
 | P1 | No structured runtime metrics; diagnosis still depends on log strings | 1 |
 | P2 | `/proxy.pac` still ends its fallback chain with `DIRECT` | 4 |
@@ -122,15 +122,27 @@ Authorization and socket robustness are done. Remaining:
 
 ### Workstream 3: Transport supervisor (remainder)
 
-Proactive path-change recovery, backoff with jitter, pool-capacity maintenance, and epoch guards
-are implemented for the OpenSSH pool. Remaining:
+Proactive path-change recovery, backoff with jitter, pool-capacity maintenance, epoch guards, and
+CSSH fallback reconnect are implemented. Remaining:
 
-#### Step 1. Give the libssh2 fallback a reconnect path
+#### Step 1a. Keep local listeners up across a CSSH reconnect
 
-`sessionDisconnected` currently calls `disconnectSync(nextState: .error(...))` directly, with no
-retry regardless of the `autoReconnect` setting. Keyboard-interactive profiles stay dead after any
-network blip. Apply the same backoff policy used for the OpenSSH pool while preserving the
-fallback's host-key and interactive-authentication behavior.
+CSSH reconnect currently rebinds the SOCKS5 and HTTP listeners onto a replacement session, because
+`TunnelTransport` holds a specific `SocketSession` value. Clients see connection refusals for the
+duration of the swap, where the OpenSSH pool keeps its listeners up throughout.
+
+Closing this needs the session behind the transport to become swappable — a holder object read per
+flow, rather than a session captured for the transport's lifetime. That touches all twelve
+`.libssh2` call sites across the SOCKS5, HTTP, DNS, UDP relay, and port-forward paths, several of
+which are shared with the OpenSSH transport, so it belongs with the supervisor extraction below
+rather than as a standalone change.
+
+#### Step 1b. Reconsider interactive reconnect ergonomics
+
+A keyboard-interactive profile re-prompts for its challenge on every reconnect, because the secret
+is deliberately not retained. An unattended reconnect therefore waits on the user. Options worth
+evaluating: an opt-in secret cache for the session's lifetime, or surfacing the pending prompt more
+prominently. Do not silently retain the secret by default.
 
 #### Step 2. Extract the supervisor abstraction
 
@@ -282,8 +294,8 @@ Each feature should consume structured metrics and supervisor state rather than 
 
 ## Suggested order for the remaining work
 
-1. libssh2 fallback reconnect (Workstream 3 Step 1) — the last P1 recovery gap.
-2. Proxy kill-switch flow cleanup and the PAC `DIRECT` fallback (Workstream 4 Steps 1–2).
+1. Proxy kill-switch flow cleanup and the PAC `DIRECT` fallback (Workstream 4 Steps 1–2) — the
+   last P1.
 3. Structured metrics (Workstream 1 Step 1).
 4. Helper protocol version check and the disposable-host integration test (Workstream 2).
 5. Benchmark harness (Workstream 1 Step 2).
@@ -334,7 +346,7 @@ helper-restart checks pass.
 | Done | Failed system-proxy configuration cannot leave a partial proxy state, and all enabled services are covered |
 | Open | Host-key verification covers jump hosts (currently first-use trust behind `ProxyJump`) |
 | Open | Helper install, authorization, start, reconnect, stop, and uninstall are covered by integration tests |
-| Open | The libssh2 fallback has a defined reconnect path |
+| Done | The libssh2 fallback has a defined reconnect path |
 | Open | The selected kill-switch mode has documented and tested fail-open/fail-closed behavior |
 | Open | Performance changes are compared against a recorded baseline with CPU, memory, throughput, latency, and failure-rate measurements |
 | Open | Network-change recovery is within a *measured* target window |
@@ -360,3 +372,7 @@ check on a real macOS machine:
   authentication, confirm the fingerprint prompt appears, approve it, and confirm the key is
   written to the app's `known_hosts` and reused on reconnect.
 - Local port forwards under a worker failure, to confirm the retry path.
+- CSSH reconnect, which needs a profile that falls back to libssh2 (keyboard-interactive auth, so
+  no usable key or stored password). Connect, drop the link, and confirm the backoff attempts run,
+  the challenge prompt reappears, the proxies rebind on the same ports, and the byte totals carry
+  over rather than resetting.
