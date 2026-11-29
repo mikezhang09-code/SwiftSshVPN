@@ -129,6 +129,21 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertEqual(SshTerminalLaunchSpec.batchArgs(fromInteractive: [], remoteCommand: "id"), [])
     }
 
+    func testWorkerRespawnDelayBacksOffWithCapAndJitter() {
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 0, jitter: 0), 0.5)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 1, jitter: 0), 1.0)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 3, jitter: 0), 4.0)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 6, jitter: 0), 30.0)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 500, jitter: 0), 30.0)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: -1, jitter: 0), 0.5)
+        XCTAssertEqual(VPNManager.workerRespawnDelay(attempt: 2, jitter: 0.2), 2.4, accuracy: 1e-9)
+        for _ in 0..<50 {
+            let d = VPNManager.workerRespawnDelay(attempt: 10)
+            XCTAssertGreaterThanOrEqual(d, 24.0)
+            XCTAssertLessThanOrEqual(d, 36.0)
+        }
+    }
+
     func testBuildConnectPacket() {
         let v4 = Socks5Dialer.buildConnectPacket(host: "1.2.3.4", port: 443)
         XCTAssertEqual(v4, Data([0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0x01, 0xbb]))

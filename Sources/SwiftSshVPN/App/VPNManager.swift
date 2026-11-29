@@ -126,6 +126,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private var activeOpenSshConfig: ActiveOpenSshConfig?
     private var isReconnecting = false
     private var reconnectTask: Task<Void, Never>?
+    /// Replacement workers currently being launched for `connectionAttemptId` outside the full reconnect loop.
+    private var respawnsInFlight = 0
     private var throughputTimer: Timer?
     private var lastSampledTx: UInt64 = 0
     private var lastSampledRx: UInt64 = 0
@@ -339,6 +341,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 Task { @MainActor in self?.appendLog(line) }
             }
             await finishTunnelBringUp(transport: transport, profile: profile, remoteIP: remoteIP, attemptId: attemptId)
+            ensurePoolCapacity(config: cfg, attemptId: attemptId)
         } catch {
             guard connectionAttemptId == attemptId else { return }
             appendLog("[ssh] Direct OpenSSH deferred to CSSH verification/auth: \(error.localizedDescription)")
@@ -388,6 +391,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     func disconnectSync(nextState: VPNState = .disconnected) {
         connectionAttemptId = UUID()
         isReconnecting = false
+        respawnsInFlight = 0
         reconnectTask?.cancel()
         reconnectTask = nil
         throughputTimer?.invalidate()
@@ -605,7 +609,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         if remaining > 0 {
             appendLog("[ssh] worker :\(proc.socksPort) exited (code \(code)); \(remaining) active — respawning replacement")
             if let cfg = activeOpenSshConfig {
-                respawnWorker(config: cfg, attemptId: attemptId)
+                ensurePoolCapacity(config: cfg, attemptId: attemptId)
             }
             return
         }
@@ -620,30 +624,65 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         startReconnectLoop(config: cfg, attemptId: attemptId)
     }
 
+    /// Exponential backoff for replacing a single pool worker: 0.5s doubling to a 30s cap, with ±20% jitter
+    /// so simultaneous replacements do not retry in lockstep.
+    nonisolated static func workerRespawnDelay(attempt: Int, jitter: Double = Double.random(in: -0.2...0.2)) -> TimeInterval {
+        let base = min(30.0, 0.5 * pow(2.0, Double(min(max(attempt, 0), 10))))
+        return base * (1 + jitter)
+    }
+
+    private func canMaintainPool(attemptId: UUID) -> Bool {
+        connectionAttemptId == attemptId && state.isConnected && !isReconnecting
+    }
+
+    /// Launches replacement workers until the pool is back at its configured size. Workers already being
+    /// launched are counted so concurrent exits never overshoot the pool size.
+    private func ensurePoolCapacity(config: ActiveOpenSshConfig, attemptId: UUID) {
+        guard canMaintainPool(attemptId: attemptId) else { return }
+        let missing = config.poolSize - (openSshPool?.count ?? 0) - respawnsInFlight
+        guard missing > 0 else { return }
+        for _ in 0..<missing {
+            respawnWorker(config: config, attemptId: attemptId)
+        }
+    }
+
     private func respawnWorker(config: ActiveOpenSshConfig, attemptId: UUID) {
         let knownHosts = [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]
-        let needsControlMaster = openSshProcesses.allSatisfy { $0.controlSocketPath == nil }
+        respawnsInFlight += 1
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard self.connectionAttemptId == attemptId, (self.state.isConnected || self.isReconnecting) else { return }
-            guard (self.openSshPool?.count ?? 0) < config.poolSize else { return }
-            do {
-                let proc = try await self.launchSingleOpenSshWorker(
-                    config: config,
-                    knownHosts: knownHosts,
-                    isPrimary: needsControlMaster,
-                    attemptId: attemptId
-                )
-                guard self.connectionAttemptId == attemptId, (self.state.isConnected || self.isReconnecting) else {
-                    proc.stop()
-                    return
+            defer {
+                if self.connectionAttemptId == attemptId {
+                    self.respawnsInFlight = max(0, self.respawnsInFlight - 1)
                 }
-                self.openSshProcesses.append(proc)
-                self.openSshPool?.add(port: proc.socksPort)
-                self.appendLog("[ssh] replacement worker ready on :\(proc.socksPort) (\(self.openSshPool?.count ?? 0) active)")
-            } catch {
-                guard self.connectionAttemptId == attemptId else { return }
-                self.appendLog("[ssh] worker respawn failed: \(error.localizedDescription)")
+            }
+            var attempt = 0
+            while true {
+                let delay = Self.workerRespawnDelay(attempt: attempt)
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard self.canMaintainPool(attemptId: attemptId),
+                      (self.openSshPool?.count ?? 0) < config.poolSize else { return }
+                let needsControlMaster = self.openSshProcesses.allSatisfy { $0.controlSocketPath == nil }
+                do {
+                    let proc = try await self.launchSingleOpenSshWorker(
+                        config: config,
+                        knownHosts: knownHosts,
+                        isPrimary: needsControlMaster,
+                        attemptId: attemptId
+                    )
+                    guard self.canMaintainPool(attemptId: attemptId) else {
+                        proc.stop()
+                        return
+                    }
+                    self.openSshProcesses.append(proc)
+                    self.openSshPool?.add(port: proc.socksPort)
+                    self.appendLog("[ssh] replacement worker ready on :\(proc.socksPort) (\(self.openSshPool?.count ?? 0)/\(config.poolSize) active)")
+                    return
+                } catch {
+                    guard self.canMaintainPool(attemptId: attemptId) else { return }
+                    attempt += 1
+                    let next = Self.workerRespawnDelay(attempt: attempt, jitter: 0)
+                    self.appendLog("[ssh] worker respawn attempt #\(attempt) failed: \(error.localizedDescription); retrying in ~\(Int(next.rounded()))s")
+                }
             }
         }
     }
@@ -685,6 +724,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     let remoteIP = self.activeRemoteIP ?? config.hostname
                     self.state = .connected(utunName: self.activeUtunName, remoteIP: remoteIP, socksPort: socksPort)
                     self.appendLog("[ssh] Auto-reconnected OpenSSH pool (\(procs.count) workers)")
+                    self.ensurePoolCapacity(config: config, attemptId: attemptId)
                     return
                 } catch {
                     self.appendLog("[ssh] Reconnect attempt #\(retryIdx) failed: \(error.localizedDescription)")
@@ -766,6 +806,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         guard self.connectionAttemptId == attemptId else { return }
         let chosenTransport = transport ?? .libssh2(session)
         await finishTunnelBringUp(transport: chosenTransport, profile: profile, remoteIP: remoteIP, attemptId: attemptId)
+        if transport != nil, let cfg = activeOpenSshConfig {
+            ensurePoolCapacity(config: cfg, attemptId: attemptId)
+        }
     }
 
     private func finishTunnelBringUp(transport chosenTransport: TunnelTransport, profile: VPNProfile, remoteIP: String, attemptId: UUID) async {
