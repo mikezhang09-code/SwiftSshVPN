@@ -1069,6 +1069,24 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 guard snapshot != previous else { return }
                 self.lastPathSnapshot = snapshot
                 self.appendLog("[Network] Path changed (\(snapshot.summary))")
+
+                // System Proxy mode configures per-service settings, so a newly joined or
+                // newly primary service would otherwise carry no proxy and egress directly.
+                if self.systemProxyActive, snapshot.isUp,
+                   let profile = self.activeProfile,
+                   let socksPort = self.socksServer?.port,
+                   let httpPort = self.activeHttpPort {
+                    let added = self.systemProxyManager.reapplyToNewServices(
+                        socksPort: socksPort,
+                        httpPort: UInt16(clamping: httpPort),
+                        bypassLAN: profile.bypassLAN,
+                        customBypassCIDRs: profile.customBypassCIDRs
+                    )
+                    if !added.isEmpty {
+                        self.appendLog("[System Proxy] Extended proxy settings to \(added.joined(separator: ", "))")
+                    }
+                }
+
                 guard snapshot.isUp,
                       self.activeProfile?.autoReconnect == true,
                       let cfg = self.activeOpenSshConfig,
