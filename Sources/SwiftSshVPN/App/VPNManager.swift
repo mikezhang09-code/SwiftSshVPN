@@ -102,12 +102,13 @@ struct NetworkPathSnapshot: Equatable {
         "\(isUp ? "up" : "down"):\(interfaces.sorted().joined(separator: ","))"
     }
 
-    /// Whether live workers may be stranded: the network came back after being down, or an interface
-    /// that was present (and possibly carrying the SSH connections) disappeared. Merely gaining an
-    /// interface leaves existing connections working, so it does not force a refresh.
+    /// Whether live workers may be stranded: the network came back after being down (or having no
+    /// physical uplink while a utun held `isUp == true`), or an interface that was present
+    /// disappeared while at least one uplink remains. Returns false when no physical uplink exists yet,
+    /// so we wait for a usable interface rather than launching a doomed refresh into `up:`.
     static func requiresWorkerRefresh(from previous: NetworkPathSnapshot, to current: NetworkPathSnapshot) -> Bool {
-        guard current.isUp else { return false }
-        if !previous.isUp { return true }
+        guard current.isUp, !current.interfaces.isEmpty else { return false }
+        if !previous.isUp || previous.interfaces.isEmpty { return true }
         return !previous.interfaces.isSubset(of: current.interfaces)
     }
 }
@@ -500,6 +501,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 Task { @MainActor in self?.appendLog(line) }
             }
             await finishTunnelBringUp(transport: transport, profile: profile, remoteIP: remoteIP, attemptId: attemptId)
+            reconcileDeadPoolWorkers()
             ensurePoolCapacity(config: cfg, attemptId: attemptId)
         } catch {
             guard connectionAttemptId == attemptId else { return }
@@ -839,10 +841,17 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     }
 
     private func handleUnexpectedWorkerExit(proc: OpenSshTunnelProcess, code: Int32, attemptId: UUID) {
-        guard connectionAttemptId == attemptId, state.isConnected || isReconnecting else { return }
+        // Ignore exits from workers that were never registered in the live pool (e.g. failed
+        // launches during reconnect) or that belong to a superseded connection attempt.
+        guard connectionAttemptId == attemptId,
+              openSshProcesses.contains(where: { $0 === proc }) else {
+            return
+        }
         openSshProcesses.removeAll { $0 === proc }
         openSshPool?.remove(port: proc.socksPort)
         let remaining = openSshPool?.count ?? 0
+
+        guard state.isConnected || isReconnecting else { return }
 
         if isRefreshingPool {
             appendLog("[ssh] worker :\(proc.socksPort) exited (code \(code)) during network refresh; \(remaining) active")
@@ -876,6 +885,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     nonisolated static func workerRespawnDelay(attempt: Int, jitter: Double = Double.random(in: -0.2...0.2)) -> TimeInterval {
         let base = min(30.0, 0.5 * pow(2.0, Double(min(max(attempt, 0), 10))))
         return base * (1 + jitter)
+    }
+
+    private func reconcileDeadPoolWorkers() {
+        let dead = openSshProcesses.filter { !$0.isRunning }
+        guard !dead.isEmpty else { return }
+        for proc in dead {
+            openSshProcesses.removeAll { $0 === proc }
+            openSshPool?.remove(port: proc.socksPort)
+        }
     }
 
     private func canMaintainPool(attemptId: UUID) -> Bool {
@@ -1286,6 +1304,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let chosenTransport = transport ?? .libssh2(session)
         await finishTunnelBringUp(transport: chosenTransport, profile: profile, remoteIP: remoteIP, attemptId: attemptId)
         if transport != nil, let cfg = activeOpenSshConfig {
+            reconcileDeadPoolWorkers()
             ensurePoolCapacity(config: cfg, attemptId: attemptId)
         }
     }
@@ -1417,6 +1436,18 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 self.disconnectSync(nextState: .error("Tunnel stopped (\(status))"))
             }
         }
+        helper.onNetworkRefresh = { [weak self] in
+            Task { @MainActor in
+                guard let self,
+                      self.connectionAttemptId == attemptId,
+                      self.activeProfile?.autoReconnect == true,
+                      let cfg = self.activeOpenSshConfig,
+                      self.state.isConnected,
+                      !self.isReconnecting,
+                      !self.isRefreshingPool else { return }
+                self.refreshOpenSshPool(config: cfg, attemptId: attemptId, reason: "physical gateway changed")
+            }
+        }
         self.tunnelHelper = helper
 
         let bypassCidrs = SplitTunnelCIDR.effectiveBypassCIDRs(
@@ -1449,6 +1480,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 self.activeUtunName = utunName
                 self.appendLog("System-wide VPN active on \(utunName) (bypassing \(remoteIP))")
                 self.state = .connected(utunName: utunName, remoteIP: remoteIP, socksPort: Int(port))
+                self.reconcileDeadPoolWorkers()
+                if let cfg = self.activeOpenSshConfig {
+                    self.ensurePoolCapacity(config: cfg, attemptId: attemptId)
+                }
                 self.startConnectivityObservers(attemptId: attemptId)
             } catch {
                 guard self.connectionAttemptId == attemptId else { return }

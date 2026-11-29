@@ -174,29 +174,23 @@ switch_vps_bypass_route() {
     local target_ifc="$1"
     local target_gw="$2"
     local target_gw6="$3"
+    # Always delete + add rather than `route change`: on macOS XNU, `route change`
+    # preserves the route's cached source address (`rt_ifa`), so switching subnets on the
+    # same interface (e.g. Wi-Fi <-> hotspot on en0) otherwise leaves SSH failing with
+    # EADDRNOTAVAIL ("Can't assign requested address").
     if echo "$VPS_IP" | grep -q ":"; then
+        /sbin/route -n delete -inet6 -host "$VPS_IP" >/dev/null 2>&1 || true
         if [ -n "$target_gw6" ]; then
-            /sbin/route -n change -inet6 -host "$VPS_IP" "$target_gw6" >/dev/null 2>&1 || {
-                /sbin/route -n delete -inet6 -host "$VPS_IP" >/dev/null 2>&1 || true
-                /sbin/route -n add -inet6 -host "$VPS_IP" "$target_gw6" >/dev/null 2>&1 && BYPASS6_ADDED=1
-            }
+            /sbin/route -n add -inet6 -host "$VPS_IP" "$target_gw6" >/dev/null 2>&1 && BYPASS6_ADDED=1
         else
-            /sbin/route -n change -inet6 -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 || {
-                /sbin/route -n delete -inet6 -host "$VPS_IP" >/dev/null 2>&1 || true
-                /sbin/route -n add -inet6 -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 && BYPASS6_ADDED=1
-            }
+            /sbin/route -n add -inet6 -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 && BYPASS6_ADDED=1
         fi
     else
+        /sbin/route -n delete -host "$VPS_IP" >/dev/null 2>&1 || true
         if [ -n "$target_gw" ]; then
-            /sbin/route -n change -host "$VPS_IP" "$target_gw" >/dev/null 2>&1 || {
-                /sbin/route -n delete -host "$VPS_IP" >/dev/null 2>&1 || true
-                /sbin/route -n add -host "$VPS_IP" "$target_gw" >/dev/null 2>&1 && BYPASS_ADDED=1
-            }
+            /sbin/route -n add -host "$VPS_IP" "$target_gw" >/dev/null 2>&1 && BYPASS_ADDED=1
         else
-            /sbin/route -n change -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 || {
-                /sbin/route -n delete -host "$VPS_IP" >/dev/null 2>&1 || true
-                /sbin/route -n add -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 && BYPASS_ADDED=1
-            }
+            /sbin/route -n add -host "$VPS_IP" -interface "$target_ifc" >/dev/null 2>&1 && BYPASS_ADDED=1
         fi
     fi
 }
@@ -578,6 +572,7 @@ while true; do
             GATEWAY6="$CUR_GATEWAY6"
             SERVICE="$CUR_SERVICE"
             apply_physical_bindings "keep_vps"
+            echo "[helper] network refresh complete ($IFACE/$GATEWAY)"
         fi
     fi
 

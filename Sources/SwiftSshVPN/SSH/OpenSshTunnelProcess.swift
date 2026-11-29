@@ -13,6 +13,10 @@ final class OpenSshTunnelProcess: @unchecked Sendable {
     private var stopping = false
     private let lock = NSLock()
 
+    var isRunning: Bool {
+        lock.withLock { process?.isRunning ?? false }
+    }
+
     var onLog: ((String) -> Void)?
     var onUnexpectedExit: ((Int32) -> Void)?
 

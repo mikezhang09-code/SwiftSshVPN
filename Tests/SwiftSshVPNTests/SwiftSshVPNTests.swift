@@ -373,6 +373,10 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: wifi, to: wifi))
         XCTAssertEqual(wifiAndEthernet.summary, "up:en0,en7")
 
+        let upNoUplink = NetworkPathSnapshot(isUp: true, interfaces: [])
+        XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: wifi, to: upNoUplink), "do not refresh while no physical uplink exists")
+        XCTAssertTrue(NetworkPathSnapshot.requiresWorkerRefresh(from: upNoUplink, to: wifi), "must refresh when physical uplink returns even while utun kept isUp true")
+
         let filtered = NetworkPathSnapshot.uplinkInterfaces(
             from: ["lo0", "awdl0", "llw0", "ap1", "nan0", "anpi0", "bridge0", "utun2", "en0", "en7", "pdp_ip0"]
         )

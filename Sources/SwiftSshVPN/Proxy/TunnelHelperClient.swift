@@ -64,6 +64,7 @@ final class TunnelHelperClient: @unchecked Sendable {
 
     var onLog: ((String) -> Void)?
     var onUnexpectedStop: ((String) -> Void)?
+    var onNetworkRefresh: (() -> Void)?
 
     static func findResource(named name: String) -> URL? {
         if let url = Bundle.main.url(forResource: name, withExtension: nil) {
@@ -285,7 +286,11 @@ final class TunnelHelperClient: @unchecked Sendable {
                 if let poll = try? Self.sendSocketRequest(DaemonRequest(cmd: "poll", offset: lastOffset)) {
                     if let delta = poll.logDelta, !delta.isEmpty {
                         for line in delta.split(separator: "\n") {
-                            self.onLog?(String(line))
+                            let text = String(line)
+                            self.onLog?(text)
+                            if text.contains("[helper] network refresh complete") {
+                                self.onNetworkRefresh?()
+                            }
                         }
                     }
                     lastOffset = poll.nextOffset ?? lastOffset
@@ -308,11 +313,10 @@ final class TunnelHelperClient: @unchecked Sendable {
         }
         defer { Darwin.close(fd) }
 
-        // The helper closes its end on teardown, during a reinstall, and when shedding load.
-        // Without this, writing to that closed socket raises SIGPIPE and kills the app instead
-        // of failing with EPIPE. Set per-socket so it holds regardless of signal disposition.
-        var noSigPipe: Int32 = 1
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        // Bound client send/receive operations so a wedged helper cannot freeze disconnectSync,
+        // and set SO_NOSIGPIPE so writing to a closed daemon socket returns EPIPE.
+        // Receive timeout exceeds the helper's 3.5s stop-cleanup window.
+        HelperSocket.applyIoTimeouts(fd: fd, seconds: 6.0)
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
