@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Show toolchain
@@ -23,7 +23,7 @@ jobs:
         run: swift build -c release
 
   validate-resources:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Bundled resources exist and are executable
@@ -51,7 +51,7 @@ jobs:
           lipo -info Sources/SwiftSshVPN/Resources/hev-socks5-tunnel | grep -q x86_64
 
   app-bundle:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Build release binaries
