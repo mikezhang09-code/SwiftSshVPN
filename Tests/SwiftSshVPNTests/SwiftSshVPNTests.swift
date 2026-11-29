@@ -193,6 +193,24 @@ final class SwiftSshVPNTests: XCTestCase {
         }
     }
 
+    func testNetworkPathChangeRefreshPolicy() {
+        let wifi = NetworkPathSnapshot(isUp: true, interfaces: ["en0"])
+        let wifiAndEthernet = NetworkPathSnapshot(isUp: true, interfaces: ["en0", "en7"])
+        let ethernet = NetworkPathSnapshot(isUp: true, interfaces: ["en7"])
+        let down = NetworkPathSnapshot(isUp: false, interfaces: [])
+
+        // Gaining an interface keeps existing connections usable.
+        XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: wifi, to: wifiAndEthernet))
+        // Losing an interface may strand workers bound to it.
+        XCTAssertTrue(NetworkPathSnapshot.requiresWorkerRefresh(from: wifiAndEthernet, to: ethernet))
+        XCTAssertTrue(NetworkPathSnapshot.requiresWorkerRefresh(from: wifi, to: ethernet))
+        // Nothing to do while offline; refresh once the path returns.
+        XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: wifi, to: down))
+        XCTAssertTrue(NetworkPathSnapshot.requiresWorkerRefresh(from: down, to: wifi))
+        XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: wifi, to: wifi))
+        XCTAssertEqual(wifiAndEthernet.summary, "up:en0,en7")
+    }
+
     func testBuildConnectPacket() {
         let v4 = Socks5Dialer.buildConnectPacket(host: "1.2.3.4", port: 443)
         XCTAssertEqual(v4, Data([0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0x01, 0xbb]))
