@@ -191,6 +191,11 @@ final class SwiftSshVPNTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(d, 24.0)
             XCTAssertLessThanOrEqual(d, 36.0)
         }
+
+        XCTAssertTrue(VPNManager.shouldAcceptRespawnedWorker(canMaintain: true, expectedEpoch: 2, currentEpoch: 2, activeCount: 1, targetCount: 2))
+        XCTAssertFalse(VPNManager.shouldAcceptRespawnedWorker(canMaintain: true, expectedEpoch: 1, currentEpoch: 2, activeCount: 1, targetCount: 2), "stale respawn from before pool refresh must be rejected")
+        XCTAssertFalse(VPNManager.shouldAcceptRespawnedWorker(canMaintain: true, expectedEpoch: 2, currentEpoch: 2, activeCount: 2, targetCount: 2), "must not overshoot pool capacity after await")
+        XCTAssertFalse(VPNManager.shouldAcceptRespawnedWorker(canMaintain: false, expectedEpoch: 2, currentEpoch: 2, activeCount: 1, targetCount: 2))
     }
 
     func testNetworkPathChangeRefreshPolicy() {

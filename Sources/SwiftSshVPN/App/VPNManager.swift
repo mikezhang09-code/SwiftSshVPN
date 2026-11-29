@@ -156,6 +156,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private var lastPathSnapshot: NetworkPathSnapshot?
     /// True while a fresh worker pool is starting alongside the existing one after a network change.
     private var isRefreshingPool = false
+    /// Monotonically incremented whenever the entire worker pool is replaced or torn down so late
+    /// respawned workers from a previous pool cannot be added after a swap.
+    private var poolEpoch: UInt64 = 0
     private var connectionAttemptId = UUID()
     private let probeQueue = DispatchQueue(label: "com.swiftsshvpn.probe", qos: .userInitiated)
 
@@ -415,6 +418,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         isReconnecting = false
         respawnsInFlight = 0
         isRefreshingPool = false
+        poolEpoch &+= 1
         reconnectTask?.cancel()
         reconnectTask = nil
         throughputTimer?.invalidate()
@@ -675,19 +679,27 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             } catch {
                 guard self.connectionAttemptId == attemptId else { return }
                 self.isRefreshingPool = false
-                self.appendLog("[ssh] fresh workers failed (\(error.localizedDescription)); keeping existing workers")
-                if (self.openSshPool?.count ?? 0) == 0, self.activeProfile?.autoReconnect == true {
-                    self.startReconnectLoop(config: config, attemptId: attemptId)
+                if (self.openSshPool?.count ?? 0) == 0 {
+                    if self.activeProfile?.autoReconnect == true {
+                        self.appendLog("[ssh] fresh workers failed (\(error.localizedDescription)); no existing workers remain — auto-reconnecting")
+                        self.startReconnectLoop(config: config, attemptId: attemptId)
+                    } else {
+                        self.appendLog("[ssh] fresh workers failed (\(error.localizedDescription)); no existing workers remain")
+                        self.disconnectSync(nextState: .error("OpenSSH exited: \(error.localizedDescription)"))
+                    }
                 } else {
+                    self.appendLog("[ssh] fresh workers failed (\(error.localizedDescription)); keeping existing workers")
                     self.ensurePoolCapacity(config: config, attemptId: attemptId)
                 }
                 return
             }
-            guard self.connectionAttemptId == attemptId, !self.isReconnecting else {
+            guard self.connectionAttemptId == attemptId, self.state.isConnected, !self.isReconnecting else {
                 fresh.forEach { $0.stop() }
                 return
             }
             self.isRefreshingPool = false
+            self.poolEpoch &+= 1
+            self.respawnsInFlight = 0
             let retired = self.openSshProcesses
             self.openSshProcesses = fresh
             self.openSshPool?.replaceAll(ports: fresh.map(\.socksPort))
@@ -695,6 +707,16 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             self.appendLog("[ssh] network refresh complete (\(fresh.count) fresh workers, \(retired.count) retired)")
             self.ensurePoolCapacity(config: config, attemptId: attemptId)
         }
+    }
+
+    nonisolated static func shouldAcceptRespawnedWorker(
+        canMaintain: Bool,
+        expectedEpoch: UInt64,
+        currentEpoch: UInt64,
+        activeCount: Int,
+        targetCount: Int
+    ) -> Bool {
+        canMaintain && expectedEpoch == currentEpoch && activeCount < targetCount
     }
 
     /// Launches replacement workers until the pool is back at its configured size. Workers already being
@@ -710,10 +732,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
     private func respawnWorker(config: ActiveOpenSshConfig, attemptId: UUID) {
         let knownHosts = [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]
+        let respawnEpoch = poolEpoch
         respawnsInFlight += 1
         Task { @MainActor in
             defer {
-                if self.connectionAttemptId == attemptId {
+                if self.connectionAttemptId == attemptId && self.poolEpoch == respawnEpoch {
                     self.respawnsInFlight = max(0, self.respawnsInFlight - 1)
                 }
             }
@@ -721,8 +744,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             while true {
                 let delay = Self.workerRespawnDelay(attempt: attempt)
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                guard self.canMaintainPool(attemptId: attemptId),
-                      (self.openSshPool?.count ?? 0) < config.poolSize else { return }
+                guard Self.shouldAcceptRespawnedWorker(
+                    canMaintain: self.canMaintainPool(attemptId: attemptId),
+                    expectedEpoch: respawnEpoch,
+                    currentEpoch: self.poolEpoch,
+                    activeCount: self.openSshPool?.count ?? 0,
+                    targetCount: config.poolSize
+                ) else { return }
                 let needsControlMaster = self.openSshProcesses.allSatisfy { $0.controlSocketPath == nil }
                 do {
                     let proc = try await self.launchSingleOpenSshWorker(
@@ -731,7 +759,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         isPrimary: needsControlMaster,
                         attemptId: attemptId
                     )
-                    guard self.canMaintainPool(attemptId: attemptId) else {
+                    guard Self.shouldAcceptRespawnedWorker(
+                        canMaintain: self.canMaintainPool(attemptId: attemptId),
+                        expectedEpoch: respawnEpoch,
+                        currentEpoch: self.poolEpoch,
+                        activeCount: self.openSshPool?.count ?? 0,
+                        targetCount: config.poolSize
+                    ) else {
                         proc.stop()
                         return
                     }
@@ -777,6 +811,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         procs.forEach { $0.stop() }
                         return
                     }
+                    self.poolEpoch &+= 1
+                    self.respawnsInFlight = 0
                     self.openSshProcesses = procs
                     self.openSshPool?.replaceAll(ports: procs.map(\.socksPort))
                     self.socksServer?.setKillSwitchBlocking(false)
