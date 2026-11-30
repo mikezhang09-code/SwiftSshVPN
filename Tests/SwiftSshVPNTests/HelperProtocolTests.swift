@@ -112,6 +112,17 @@ final class HelperProtocolTests: XCTestCase {
         }
     }
 
+    func testPfKillSwitchPolicyExtractsConcreteUtunInterfaceFromStatus() {
+        XCTAssertEqual(PfKillSwitchPolicy.utunInterface(fromStatus: "running:utun10"), "utun10")
+        XCTAssertEqual(PfKillSwitchPolicy.utunInterface(fromStatus: " running:utun0\n"), "utun0")
+        XCTAssertNil(PfKillSwitchPolicy.utunInterface(fromStatus: "running:utun"))
+        XCTAssertNil(PfKillSwitchPolicy.utunInterface(fromStatus: "running:en0"))
+        XCTAssertNil(PfKillSwitchPolicy.utunInterface(fromStatus: "running:utun10;drop"))
+        XCTAssertNil(PfKillSwitchPolicy.utunInterface(fromStatus: "starting"))
+        XCTAssertNil(PfKillSwitchPolicy.utunInterface(fromStatus: "stopped"))
+        XCTAssertNil(PfKillSwitchPolicy.utunInterface(fromStatus: "error:failed"))
+    }
+
     func testParseNetworkRefreshFingerprint() {
         XCTAssertEqual(
             TunnelHelperClient.parseNetworkRefreshFingerprint(from: "[helper] network refresh complete (en0/172.20.10.1)"),

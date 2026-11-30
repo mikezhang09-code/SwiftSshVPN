@@ -3,7 +3,7 @@ import Foundation
 /// Shared control protocol contract and policy models between `SwiftSshVPN`,
 /// `SwiftSshVPNHelper`, and the unit test suite.
 public enum HelperProtocol {
-    public static let version = "6"
+    public static let version = "7"
 
     /// Validates that a decoded request carries the expected protocol version.
     /// Read-only `info` requests bypass version checking so an older or mismatched app
@@ -200,6 +200,18 @@ public enum PfKillSwitchPolicy {
     /// Nested under macOS `/etc/pf.conf`'s built-in `anchor "com.apple/*"` so rules enforce
     /// atomically via `pfctl -a` + `pfctl -E`/`-X` without modifying `/etc/pf.conf`.
     public static let anchorName = "com.apple/swiftsshvpn.killswitch"
+
+    /// Extracts a concrete tunnel interface name (such as `utun10`) from a helper status string
+    /// like `running:utun10`. Rejects non-concrete names or characters unsafe for PF rules.
+    public static func utunInterface(fromStatus status: String) -> String? {
+        let trimmed = status.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("running:") else { return nil }
+        let iface = String(trimmed.dropFirst("running:".count))
+        guard iface.hasPrefix("utun"), iface.count > 4 else { return nil }
+        let suffix = iface.dropFirst(4)
+        guard suffix.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return iface
+    }
 
     /// Generates PF rules that allow loopback, DHCP, SSH transport to `vpsIP:sshPort`,
     /// configured bypass CIDRs, and `utun` tunnel traffic (when `utunInterface` is present),

@@ -15,12 +15,20 @@ private let authorizedClientPath = "\(helperInstallDir)/\(HelperAuthorization.re
 private let lifecycleQueue = DispatchQueue(label: "com.swiftsshvpn.helper.lifecycle")
 
 private final class HelperDaemonState {
+    private struct PfConfig {
+        let vpsIP: String
+        let sshPort: Int
+        let bypassCidrs: [String]
+    }
+
     private let lock = NSLock()
     private var activeRunId: String?
     private var activeRunDir: String?
     private var activeProcess: Process?
+    private var activeUtunInterface: String?
     private var pfEnableToken: String?
     private var pfKillSwitchActive = false
+    private var pfConfig: PfConfig?
 
     func currentSession(requestedRunId: String?) -> (runId: String, runDir: String)? {
         lock.withLock {
@@ -38,6 +46,38 @@ private final class HelperDaemonState {
             activeRunId = runId
             activeRunDir = runDir
             activeProcess = process
+            activeUtunInterface = nil
+        }
+    }
+
+    func currentUtunInterface() -> String? {
+        lock.withLock { activeUtunInterface }
+    }
+
+    func needsUtunKillSwitchSync(runId: String, utunInterface: String) -> Bool {
+        lock.withLock {
+            activeRunId == runId && pfKillSwitchActive && activeUtunInterface != utunInterface
+        }
+    }
+
+    /// Re-renders the PF kill-switch anchor once `vpn-helper.sh` reports the concrete `utunN`
+    /// interface (macOS PF treats literal `utun` as an interface name, not a wildcard/group).
+    func bindUtunInterfaceIfNeeded(runId: String, utunInterface: String) {
+        let work: (PfConfig, Bool)? = lock.withLock {
+            guard activeRunId == runId else { return nil }
+            let changed = (activeUtunInterface != utunInterface)
+            activeUtunInterface = utunInterface
+            guard changed, pfKillSwitchActive, let config = pfConfig else { return nil }
+            return (config, true)
+        }
+        guard let (config, _) = work else { return }
+        if let err = enableSystemKillSwitch(
+            vpsIP: config.vpsIP,
+            sshPort: config.sshPort,
+            utunInterface: utunInterface,
+            bypassCidrs: config.bypassCidrs
+        ) {
+            fputs("[helper] Warning: failed updating PF anchor for \(utunInterface): \(err)\n", stderr)
         }
     }
 
@@ -56,7 +96,11 @@ private final class HelperDaemonState {
             return "pfctl failed loading anchor: \(loadResult.stderr)"
         }
 
-        let needsToken = lock.withLock { pfEnableToken == nil }
+        let config = PfConfig(vpsIP: vpsIP, sshPort: sshPort, bypassCidrs: bypassCidrs)
+        let needsToken = lock.withLock { () -> Bool in
+            pfConfig = config
+            return pfEnableToken == nil
+        }
         if needsToken {
             let enableRes = runPfctl(arguments: ["-E"], stdinText: nil)
             // `pfctl -E` prints "Token : <number>" to stderr.
@@ -81,6 +125,7 @@ private final class HelperDaemonState {
             let t = pfEnableToken
             pfEnableToken = nil
             pfKillSwitchActive = false
+            pfConfig = nil
             return t
         }
         _ = runPfctl(arguments: ["-a", PfKillSwitchPolicy.anchorName, "-F", "all"], stdinText: nil)
@@ -115,6 +160,7 @@ private final class HelperDaemonState {
             activeRunId = nil
             activeRunDir = nil
             activeProcess = nil
+            activeUtunInterface = nil
             return (true, currentId, d, p)
         }
         let shouldDisablePf = HelperRunOwnership.shouldDisableKillSwitchOnStop(
@@ -500,7 +546,7 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
                     if let pfErr = state.enableSystemKillSwitch(
                         vpsIP: vpsIP,
                         sshPort: req.sshPort ?? 22,
-                        utunInterface: "utun",
+                        utunInterface: nil,
                         bypassCidrs: validatedBypass
                     ) {
                         _ = state.stopActive(expectedRunId: runId, preserveKillSwitch: true)
@@ -523,6 +569,12 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
         }
         let status = (try? String(contentsOfFile: "\(dir)/status", encoding: .utf8))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "starting"
+        if let utunIf = PfKillSwitchPolicy.utunInterface(fromStatus: status),
+           state.needsUtunKillSwitchSync(runId: activeRunId, utunInterface: utunIf) {
+            lifecycleQueue.sync {
+                state.bindUtunInterfaceIfNeeded(runId: activeRunId, utunInterface: utunIf)
+            }
+        }
         var delta = ""
         var nextOffset = req.offset ?? 0
         if let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: "\(dir)/helper.log")) {
@@ -549,7 +601,7 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
                 if let err = state.enableSystemKillSwitch(
                     vpsIP: vpsIP,
                     sshPort: req.sshPort ?? 22,
-                    utunInterface: "utun",
+                    utunInterface: state.currentUtunInterface(),
                     bypassCidrs: validatedBypass
                 ) {
                     return HelperControlResponse(ok: false, error: err)
