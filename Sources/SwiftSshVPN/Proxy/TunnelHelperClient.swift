@@ -510,11 +510,25 @@ final class TunnelHelperClient: @unchecked Sendable {
         }
     }
 
-    private static func sendSocketRequestAsync(_ req: HelperControlRequest) async throws -> HelperControlResponse {
+    static func defaultTimeoutSeconds(forCommand cmd: String) -> TimeInterval {
+        switch cmd {
+        case "start":
+            return 12.0
+        case "stop", "killswitch":
+            return 8.0
+        default:
+            return 4.0
+        }
+    }
+
+    private static func sendSocketRequestAsync(
+        _ req: HelperControlRequest,
+        timeoutSeconds: TimeInterval? = nil
+    ) async throws -> HelperControlResponse {
         try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    cont.resume(returning: try sendSocketRequest(req))
+                    cont.resume(returning: try sendSocketRequest(req, timeoutSeconds: timeoutSeconds))
                 } catch {
                     cont.resume(throwing: error)
                 }
@@ -522,7 +536,12 @@ final class TunnelHelperClient: @unchecked Sendable {
         }
     }
 
-    static func sendSocketRequest(_ req: HelperControlRequest, socketPath path: String = socketPath) throws -> HelperControlResponse {
+    static func sendSocketRequest(
+        _ req: HelperControlRequest,
+        socketPath path: String = socketPath,
+        timeoutSeconds: TimeInterval? = nil
+    ) throws -> HelperControlResponse {
+        let effectiveTimeout = max(0.05, timeoutSeconds ?? defaultTimeoutSeconds(forCommand: req.cmd))
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw NSError(domain: "TunnelHelperClient", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "Unix socket creation failed"])
@@ -531,8 +550,7 @@ final class TunnelHelperClient: @unchecked Sendable {
 
         // Bound client send/receive operations so a wedged helper cannot freeze disconnectSync,
         // and set SO_NOSIGPIPE so writing to a closed daemon socket returns EPIPE.
-        // Receive timeout exceeds the helper's 3.5s stop-cleanup window.
-        HelperSocket.applyIoTimeouts(fd: fd, seconds: 6.0)
+        HelperSocket.applyIoTimeouts(fd: fd, seconds: effectiveTimeout)
 
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -578,6 +596,7 @@ final class TunnelHelperClient: @unchecked Sendable {
 
         var responseData = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
+        var readErrno: Int32 = 0
         while true {
             let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
             if n > 0 {
@@ -588,6 +607,7 @@ final class TunnelHelperClient: @unchecked Sendable {
             } else if errno == EINTR {
                 continue
             } else {
+                readErrno = errno
                 break
             }
         }
@@ -595,6 +615,23 @@ final class TunnelHelperClient: @unchecked Sendable {
             responseData = responseData[..<nl]
         }
         guard !responseData.isEmpty else {
+            if readErrno == EAGAIN || readErrno == EWOULDBLOCK {
+                let secsText = effectiveTimeout >= 1.0
+                    ? "\(Int(effectiveTimeout.rounded()))s"
+                    : String(format: "%.1fs", effectiveTimeout)
+                throw NSError(
+                    domain: "TunnelHelperClient",
+                    code: Int(readErrno),
+                    userInfo: [NSLocalizedDescriptionKey: "Helper daemon timed out after \(secsText) waiting for '\(req.cmd)' response"]
+                )
+            }
+            if readErrno != 0 {
+                throw NSError(
+                    domain: "TunnelHelperClient",
+                    code: Int(readErrno),
+                    userInfo: [NSLocalizedDescriptionKey: "Failed reading helper '\(req.cmd)' response (errno \(readErrno))"]
+                )
+            }
             throw NSError(
                 domain: "TunnelHelperClient",
                 code: 6,

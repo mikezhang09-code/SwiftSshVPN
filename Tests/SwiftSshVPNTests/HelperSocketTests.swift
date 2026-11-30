@@ -1,5 +1,6 @@
 import XCTest
 import Darwin
+@testable import SwiftSshVPN
 import HelperAuthorization
 
 final class HelperSocketTests: XCTestCase {
@@ -218,5 +219,79 @@ final class HelperSocketTests: XCTestCase {
         XCTAssertLessThanOrEqual(HelperSocket.maxConcurrentClients, 64)
         XCTAssertGreaterThan(HelperSocket.requestDeadlineSeconds, HelperSocket.ioTimeoutSeconds)
         XCTAssertGreaterThanOrEqual(HelperSocket.maxRequestBytes, 1_048_576)
+    }
+
+    func testTunnelHelperClientCommandTimeouts() {
+        XCTAssertEqual(TunnelHelperClient.defaultTimeoutSeconds(forCommand: "start"), 12.0)
+        XCTAssertEqual(TunnelHelperClient.defaultTimeoutSeconds(forCommand: "stop"), 8.0)
+        XCTAssertEqual(TunnelHelperClient.defaultTimeoutSeconds(forCommand: "killswitch"), 8.0)
+        XCTAssertEqual(TunnelHelperClient.defaultTimeoutSeconds(forCommand: "poll"), 4.0)
+        XCTAssertEqual(TunnelHelperClient.defaultTimeoutSeconds(forCommand: "info"), 4.0)
+    }
+
+    func testSendSocketRequestDistinguishesTimeoutFromServerClose() throws {
+        let sockPath = NSTemporaryDirectory() + "swiftsshvpn-test-\(UUID().uuidString).sock"
+        defer { unlink(sockPath) }
+
+        let listenFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFd, 0)
+        defer { Darwin.close(listenFd) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        _ = sockPath.withCString { cstr in
+            withUnsafeMutablePointer(to: &addr.sun_path.0) { dst in
+                strncpy(dst, cstr, maxLen - 1)
+            }
+        }
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRes, 0)
+        XCTAssertEqual(Darwin.listen(listenFd, 4), 0)
+
+        let ready = DispatchSemaphore(value: 0)
+        let releaseStalledClient = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            // Connection 1: accept and stall past client timeout without writing/closing.
+            let stalledFd = Darwin.accept(listenFd, nil, nil)
+            ready.signal()
+            _ = releaseStalledClient.wait(timeout: .now() + 5.0)
+            if stalledFd >= 0 { Darwin.close(stalledFd) }
+
+            // Connection 2: accept, consume the request line, then close without writing a response.
+            let closedFd = Darwin.accept(listenFd, nil, nil)
+            if closedFd >= 0 {
+                HelperSocket.applyIoTimeouts(fd: closedFd, seconds: 1.0)
+                _ = HelperSocket.readRequestLine(fd: closedFd, deadline: Date().addingTimeInterval(2.0))
+                Darwin.close(closedFd)
+            }
+        }
+
+        XCTAssertThrowsError(
+            try TunnelHelperClient.sendSocketRequest(
+                HelperControlRequest(cmd: "start"),
+                socketPath: sockPath,
+                timeoutSeconds: 0.2
+            )
+        ) { error in
+            XCTAssertTrue(error.localizedDescription.contains("timed out"), "Unexpected timeout message: \(error.localizedDescription)")
+            XCTAssertFalse(error.localizedDescription.contains("closed the connection"))
+        }
+        _ = ready.wait(timeout: .now() + 1.0)
+        releaseStalledClient.signal()
+
+        XCTAssertThrowsError(
+            try TunnelHelperClient.sendSocketRequest(
+                HelperControlRequest(cmd: "start"),
+                socketPath: sockPath,
+                timeoutSeconds: 1.0
+            )
+        ) { error in
+            XCTAssertEqual(error.localizedDescription, "Helper daemon closed the connection without a response")
+        }
     }
 }

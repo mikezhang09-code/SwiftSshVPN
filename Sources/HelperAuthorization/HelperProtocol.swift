@@ -3,7 +3,7 @@ import Foundation
 /// Shared control protocol contract and policy models between `SwiftSshVPN`,
 /// `SwiftSshVPNHelper`, and the unit test suite.
 public enum HelperProtocol {
-    public static let version = "5"
+    public static let version = "6"
 
     /// Validates that a decoded request carries the expected protocol version.
     /// Read-only `info` requests bypass version checking so an older or mismatched app
@@ -229,10 +229,28 @@ public enum PfKillSwitchPolicy {
             lines.append("pass out quick on \(utun) all")
         }
 
+        var validBypass: [String] = []
+        validBypass.reserveCapacity(bypassCidrs.count)
         for raw in bypassCidrs {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if isValidAddressOrCIDR(trimmed) {
-                lines.append("pass out quick from any to \(trimmed)")
+                validBypass.append(trimmed)
+            }
+        }
+
+        // Using a single PF `const` table for large lists (e.g. ~5,500 China IPv4 CIDRs) keeps
+        // payload size small and parses in ~15ms vs ~5s for 5,500 individual filter rules.
+        if validBypass.count > 16 {
+            let chunkSize = 128
+            for start in stride(from: 0, to: validBypass.count, by: chunkSize) {
+                let end = min(start + chunkSize, validBypass.count)
+                let joined = validBypass[start..<end].joined(separator: ", ")
+                lines.append("table <swiftsshvpn_bypass> const { \(joined) }")
+            }
+            lines.append("pass out quick from any to <swiftsshvpn_bypass>")
+        } else {
+            for cidr in validBypass {
+                lines.append("pass out quick from any to \(cidr)")
             }
         }
 

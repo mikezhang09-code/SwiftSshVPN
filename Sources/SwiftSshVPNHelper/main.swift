@@ -162,7 +162,7 @@ private final class HelperDaemonState {
         return cleanExit ? .stopped : .stopTimedOut("vpn-helper.sh did not report stopped within 3.5s")
     }
 
-    private func runPfctl(arguments: [String], stdinText: String?) -> (exitCode: Int32, stdout: String, stderr: String) {
+    private func runPfctl(arguments: [String], stdinText: String?, timeoutSeconds: TimeInterval = 10.0) -> (exitCode: Int32, stdout: String, stderr: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/sbin/pfctl")
         proc.arguments = arguments
@@ -170,19 +170,73 @@ private final class HelperDaemonState {
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+
+        // Write large rule sets (e.g. China bypass CIDRs) via a temp file instead of calling
+        // `Pipe.fileHandleForWriting.write(...)` synchronously before `proc.run()`, which deadlocks
+        // once stdin exceeds the kernel pipe buffer (~16-64 KB).
+        var tempStdinURL: URL?
+        var tempStdinHandle: FileHandle?
         if let stdinText {
-            let inPipe = Pipe()
-            proc.standardInput = inPipe
-            inPipe.fileHandleForWriting.write(Data(stdinText.utf8))
-            try? inPipe.fileHandleForWriting.close()
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("swiftsshvpn-pfctl-\(UUID().uuidString).conf")
+            do {
+                try Data(stdinText.utf8).write(to: url, options: .atomic)
+                chmod(url.path, 0o600)
+                let handle = try FileHandle(forReadingFrom: url)
+                proc.standardInput = handle
+                tempStdinURL = url
+                tempStdinHandle = handle
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                return (-1, "", error.localizedDescription)
+            }
         } else {
             proc.standardInput = FileHandle.nullDevice
         }
+
+        defer {
+            try? tempStdinHandle?.close()
+            if let tempStdinURL {
+                try? FileManager.default.removeItem(at: tempStdinURL)
+            }
+        }
+
         do {
+            let exited = DispatchSemaphore(value: 0)
+            proc.terminationHandler = { _ in
+                exited.signal()
+            }
             try proc.run()
+
+            // Drain stdout and stderr concurrently so large `pfctl` output can never fill a pipe
+            // buffer and stall before termination.
+            let drainGroup = DispatchGroup()
+            var outData = Data()
+            var errData = Data()
+
+            drainGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                drainGroup.leave()
+            }
+
+            drainGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                drainGroup.leave()
+            }
+
+            if exited.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+                proc.terminate()
+                _ = exited.wait(timeout: .now() + 1.0)
+                _ = drainGroup.wait(timeout: .now() + 1.0)
+                return (-1, String(data: outData, encoding: .utf8) ?? "", "pfctl timed out after \(Int(timeoutSeconds))s")
+            }
+
             proc.waitUntilExit()
-            let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            let err = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            _ = drainGroup.wait(timeout: .now() + 2.0)
+            let out = String(data: outData, encoding: .utf8) ?? ""
+            let err = String(data: errData, encoding: .utf8) ?? ""
             return (proc.terminationStatus, out, err)
         } catch {
             return (-1, "", error.localizedDescription)

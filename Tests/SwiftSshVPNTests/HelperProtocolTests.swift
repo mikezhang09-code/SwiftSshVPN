@@ -72,6 +72,46 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertNil(PfKillSwitchPolicy.renderAnchorRules(vpsIP: "1.2.3.4", sshPort: 70000))
     }
 
+    func testPfKillSwitchPolicyUsesConstTableForLargeBypassLists() throws {
+        var cidrs: [String] = []
+        cidrs.reserveCapacity(5_504)
+        for a in 1...22 {
+            for b in 0..<250 where cidrs.count < 5_499 {
+                cidrs.append("\(a).\(b).0.0/16")
+            }
+        }
+        cidrs.append(contentsOf: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10"])
+
+        let rules = PfKillSwitchPolicy.renderAnchorRules(
+            vpsIP: "168.138.193.187",
+            sshPort: 22,
+            utunInterface: "utun",
+            bypassCidrs: cidrs
+        )
+        XCTAssertNotNil(rules)
+        let rendered = try XCTUnwrap(rules)
+        XCTAssertTrue(rendered.contains("table <swiftsshvpn_bypass> const {"))
+        XCTAssertTrue(rendered.contains("pass out quick from any to <swiftsshvpn_bypass>"))
+        XCTAssertFalse(rendered.contains("pass out quick from any to 1.0.0.0/16"))
+        XCTAssertTrue(rendered.hasSuffix("block drop out all\n"))
+
+        if FileManager.default.isExecutableFile(atPath: "/sbin/pfctl") {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/sbin/pfctl")
+            proc.arguments = ["-n", "-a", PfKillSwitchPolicy.anchorName, "-f", "-"]
+            let tmpURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("swiftsshvpn-test-pf-\(UUID().uuidString).conf")
+            try Data(rendered.utf8).write(to: tmpURL)
+            defer { try? FileManager.default.removeItem(at: tmpURL) }
+            proc.standardInput = try FileHandle(forReadingFrom: tmpURL)
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            try proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0)
+        }
+    }
+
     func testParseNetworkRefreshFingerprint() {
         XCTAssertEqual(
             TunnelHelperClient.parseNetworkRefreshFingerprint(from: "[helper] network refresh complete (en0/172.20.10.1)"),
