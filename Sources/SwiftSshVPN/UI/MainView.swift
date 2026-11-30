@@ -70,7 +70,7 @@ struct MainView: View {
                 Divider()
                 HStack {
                     Button {
-                        editingProfile = VPNProfile()
+                        editingProfile = VPNProfile.recommendedDefault()
                     } label: {
                         Label("Add VPS", systemImage: "plus")
                     }
@@ -354,7 +354,7 @@ struct MainView: View {
                 .font(.subheadline)
                 .foregroundColor(.secondary)
             Button("Add VPS") {
-                editingProfile = VPNProfile()
+                editingProfile = VPNProfile.recommendedDefault()
             }
             .buttonStyle(.borderedProminent)
         }
@@ -723,6 +723,38 @@ struct ProfileEditorSheet: View {
                         SecureField("Key Passphrase (optional)", text: $passphrase)
                     } else {
                         SecureField("Password", text: $password)
+                    }
+                }
+
+                Section("Recommended Presets") {
+                    HStack(spacing: 6) {
+                        ForEach(VPNProfilePreset.allCases) { preset in
+                            let selected = profile.matchingPreset == preset
+                            Button(preset.shortLabel) {
+                                profile.apply(preset: preset)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(selected ? .accentColor : Color(NSColor.controlColor))
+                            .foregroundColor(selected ? .white : .primary)
+                            .controlSize(.small)
+                        }
+                    }
+                    Text(profile.matchingPreset?.summary ?? "Custom toggle setup. Choose a preset above for balanced speed, China split-tunneling, or strict PF leak protection.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    let warnings = profile.configurationWarnings()
+                    if !warnings.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(warnings, id: \.self) { warning in
+                                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
+                            }
+                        }
+                        .padding(6)
+                        .background(Color.orange.opacity(0.08))
+                        .cornerRadius(6)
                     }
                 }
 

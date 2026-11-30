@@ -11,7 +11,7 @@ struct SshConfigHostEntry: Identifiable, Hashable {
     let identityAgent: String
 
     func toVPNProfile(socksPort: Int = 1088, httpProxyPort: Int = 1089) -> VPNProfile {
-        var profile = VPNProfile()
+        var profile = VPNProfile.recommendedDefault()
         profile.name = alias
         profile.hostname = hostname
         profile.port = port

@@ -11,6 +11,38 @@ enum ProxyMode: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Curated configuration profiles so users do not have to guess 10+ low-level toggles.
+enum VPNProfilePreset: String, CaseIterable, Identifiable {
+    case recommended = "Recommended (Fast + Tailscale-Safe)"
+    case chinaSplitTunnel = "China Split Tunnel"
+    case strictKillSwitch = "Strict Kill Switch"
+    case systemProxy = "System Proxy (No Root)"
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .recommended: return "Recommended"
+        case .chinaSplitTunnel: return "China Split"
+        case .strictKillSwitch: return "Strict PF"
+        case .systemProxy: return "System Proxy"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .recommended:
+            return "Full VPN with fast HTTP/2 TCP (UDP relay OFF), instant IPv4 DNS, Proxy Kill Switch, LAN bypass, and Tailscale peer (100.x) compatibility."
+        case .chinaSplitTunnel:
+            return "Recommended Full VPN settings plus APNIC China IP bypass so domestic traffic goes direct while international traffic uses the tunnel."
+        case .strictKillSwitch:
+            return "Full VPN with PF firewall System Kill Switch enabled to prevent non-tunnel leaks during reconnects (blocks Tailscale 100.x peers while active)."
+        case .systemProxy:
+            return "Configures macOS HTTP/SOCKS proxy without admin prompts or utun routes; preserves full Tailscale access."
+        }
+    }
+}
+
 struct PortForwardRule: Codable, Identifiable, Equatable, Hashable {
     var id = UUID()
     var localPort: Int = 18080
@@ -153,6 +185,78 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         try c.encode(proxyJump, forKey: .proxyJump)
         try c.encode(identityAgent, forKey: .identityAgent)
         try c.encode(portForwards, forKey: .portForwards)
+    }
+
+    /// Returns a new profile initialized with the recommended fast & Tailscale-safe configuration.
+    static func recommendedDefault() -> VPNProfile {
+        var profile = VPNProfile()
+        profile.apply(preset: .recommended)
+        return profile
+    }
+
+    /// Applies a curated preset without altering server credentials, ports, DNS servers, or custom CIDRs.
+    mutating func apply(preset: VPNProfilePreset) {
+        sshPoolSize = 2
+        autoReconnect = true
+        killSwitch = true
+        allowPacDirectFallback = false
+        enableUdpRelay = false
+        blockIPv6Dns = true
+        bypassLAN = true
+
+        switch preset {
+        case .recommended:
+            proxyMode = .fullVPN
+            systemKillSwitch = false
+            bypassChinaIPs = false
+        case .chinaSplitTunnel:
+            proxyMode = .fullVPN
+            systemKillSwitch = false
+            bypassChinaIPs = true
+        case .strictKillSwitch:
+            proxyMode = .fullVPN
+            systemKillSwitch = true
+            bypassChinaIPs = false
+        case .systemProxy:
+            proxyMode = .systemProxy
+            systemKillSwitch = false
+            bypassChinaIPs = false
+        }
+    }
+
+    /// Identifies which preset matches the profile's current connection/tuning toggles, if any.
+    var matchingPreset: VPNProfilePreset? {
+        VPNProfilePreset.allCases.first { preset in
+            var copy = self
+            copy.apply(preset: preset)
+            return copy.proxyMode == proxyMode
+                && copy.autoReconnect == autoReconnect
+                && copy.killSwitch == killSwitch
+                && copy.systemKillSwitch == systemKillSwitch
+                && copy.allowPacDirectFallback == allowPacDirectFallback
+                && copy.enableUdpRelay == enableUdpRelay
+                && copy.blockIPv6Dns == blockIPv6Dns
+                && copy.bypassLAN == bypassLAN
+                && copy.bypassChinaIPs == bypassChinaIPs
+        }
+    }
+
+    /// Highlights manual toggle combinations known to slow web browsing or conflict with Tailscale.
+    func configurationWarnings() -> [String] {
+        var warnings: [String] = []
+        if enableUdpRelay {
+            warnings.append("Full UDP Relay forces Chrome/Safari HTTP/3 QUIC over a single TCP stream, which can slow web browsing. Leave OFF unless an app requires non-DNS UDP.")
+        }
+        if proxyMode == .fullVPN && systemKillSwitch {
+            warnings.append("System Kill Switch blocks Tailscale peer IPs (100.64.0.0/10) and non-tunnel IPv6 while connected.")
+        }
+        if proxyMode == .fullVPN && !blockIPv6Dns {
+            warnings.append("Block IPv6 DNS is recommended on IPv4-only VPSes so lookups do not wait on AAAA queries.")
+        }
+        if killSwitch && allowPacDirectFallback {
+            warnings.append("Allow PAC DIRECT fallback can bypass Proxy Kill Switch for PAC clients during SSH reconnects.")
+        }
+        return warnings
     }
 }
 

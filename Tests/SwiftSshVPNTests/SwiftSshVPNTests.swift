@@ -468,6 +468,45 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertFalse(china.contains("8.8.8.8/32"))
     }
 
+    func testVPNProfilePresetsAndConfigurationWarnings() {
+        var profile = VPNProfile.recommendedDefault()
+        XCTAssertEqual(profile.matchingPreset, .recommended)
+        XCTAssertEqual(profile.proxyMode, .fullVPN)
+        XCTAssertTrue(profile.autoReconnect)
+        XCTAssertTrue(profile.killSwitch)
+        XCTAssertFalse(profile.systemKillSwitch)
+        XCTAssertFalse(profile.allowPacDirectFallback)
+        XCTAssertFalse(profile.enableUdpRelay)
+        XCTAssertTrue(profile.blockIPv6Dns)
+        XCTAssertTrue(profile.bypassLAN)
+        XCTAssertFalse(profile.bypassChinaIPs)
+        XCTAssertTrue(profile.configurationWarnings().isEmpty)
+
+        profile.apply(preset: .chinaSplitTunnel)
+        XCTAssertEqual(profile.matchingPreset, .chinaSplitTunnel)
+        XCTAssertTrue(profile.bypassChinaIPs)
+        XCTAssertFalse(profile.systemKillSwitch)
+        XCTAssertTrue(profile.configurationWarnings().isEmpty)
+
+        profile.apply(preset: .strictKillSwitch)
+        XCTAssertEqual(profile.matchingPreset, .strictKillSwitch)
+        XCTAssertTrue(profile.systemKillSwitch)
+        XCTAssertTrue(profile.configurationWarnings().contains { $0.contains("Tailscale") })
+
+        profile.apply(preset: .systemProxy)
+        XCTAssertEqual(profile.matchingPreset, .systemProxy)
+        XCTAssertEqual(profile.proxyMode, .systemProxy)
+        XCTAssertTrue(profile.configurationWarnings().isEmpty)
+
+        profile.apply(preset: .recommended)
+        profile.enableUdpRelay = true
+        profile.blockIPv6Dns = false
+        profile.allowPacDirectFallback = true
+        XCTAssertNil(profile.matchingPreset)
+        let warnings = profile.configurationWarnings()
+        XCTAssertEqual(warnings.count, 3)
+    }
+
     func testSshConfigParser() {
         let cfg = """
         # Global defaults
