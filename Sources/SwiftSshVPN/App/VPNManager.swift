@@ -127,13 +127,15 @@ struct NetworkPathSnapshot: Equatable {
 
     /// Whether live workers or an active CSSH session may be stranded: the network came back
     /// after being down (or having no physical uplink while a utun held `isUp == true`), an
-    /// interface that was present disappeared while at least one uplink remains, or the resolved
-    /// default gateway / route fingerprint changed on the same interface. Returns false when no
-    /// physical uplink exists yet, so we wait for a usable interface rather than launching into `up:`.
+    /// interface that was present disappeared while at least one uplink remains, the expensive-path
+    /// status flipped (e.g., Wi-Fi <-> Personal Hotspot), or the resolved default gateway / route
+    /// fingerprint changed on the same interface. Returns false when no physical uplink exists yet,
+    /// so we wait for a usable interface rather than launching into `up:`.
     static func requiresWorkerRefresh(from previous: NetworkPathSnapshot, to current: NetworkPathSnapshot) -> Bool {
         guard current.isUp, !current.interfaces.isEmpty else { return false }
         if !previous.isUp || previous.interfaces.isEmpty { return true }
         if !previous.interfaces.isSubset(of: current.interfaces) { return true }
+        if previous.isExpensive != current.isExpensive { return true }
         if let prevRoute = previous.routeFingerprint,
            let curRoute = current.routeFingerprint,
            prevRoute != curRoute {
@@ -141,6 +143,58 @@ struct NetworkPathSnapshot: Equatable {
         }
         return false
     }
+
+    static func parseRouteOutput(_ output: String) -> String? {
+        var iface: String?
+        var gateway: String?
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("interface:") {
+                let value = line.dropFirst("interface:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty { iface = value }
+            } else if line.hasPrefix("gateway:") {
+                let value = line.dropFirst("gateway:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty { gateway = value }
+            }
+        }
+        guard let iface else { return nil }
+        if let gateway, !gateway.isEmpty {
+            return "\(iface)/\(gateway)"
+        }
+        return iface
+    }
+
+    static func currentDefaultRouteFingerprint() -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/sbin/route")
+        proc.arguments = ["-n", "get", "default"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else { return nil }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            guard let text = String(data: data, encoding: .utf8) else { return nil }
+            return parseRouteOutput(text)
+        } catch {
+            return nil
+        }
+    }
+}
+
+enum LibsshFailureClass: String, Equatable, Sendable {
+    case hostKeyMismatch = "host_key_mismatch"
+    case authenticationFailed = "auth_failed"
+    case userCancelled = "user_cancelled"
+    case timedOut = "timed_out"
+    case networkFailure = "network_failure"
+}
+
+enum LibsshConnectOutcome {
+    case connected(session: SocketSession, remoteIP: String)
+    case failed(classification: LibsshFailureClass, reason: String)
 }
 
 /// One-shot holder for the outcome of a libssh2 session created during reconnect.
@@ -152,6 +206,7 @@ struct NetworkPathSnapshot: Equatable {
 final class LibsshConnectAwaiter {
     private var continuation: CheckedContinuation<String?, Never>?
     private var finished = false
+    private(set) var failureReason: String?
 
     func park(_ continuation: CheckedContinuation<String?, Never>) {
         guard !finished else {
@@ -163,12 +218,17 @@ final class LibsshConnectAwaiter {
 
     /// Resumes the waiting loop with the remote IP on success, or nil on failure or timeout.
     /// Safe to call more than once; later calls are ignored.
-    func finish(remoteIP: String?) {
+    func finish(remoteIP: String?, failureReason: String? = nil) {
         guard !finished else { return }
         finished = true
+        self.failureReason = remoteIP == nil ? failureReason : nil
         let cont = continuation
         continuation = nil
         cont?.resume(returning: remoteIP)
+    }
+
+    func finishFailure(reason: String) {
+        finish(remoteIP: nil, failureReason: reason)
     }
 }
 
@@ -275,6 +335,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         metricsCollector.reset()
         connectionAttemptId = attemptId
         supervisor.beginAttempt(id: attemptId)
+        poolEpoch = supervisor.poolEpoch
         activeProfile = profile
         bytesSent = 0
         bytesReceived = 0
@@ -543,6 +604,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             let pool = OpenSshPortPool(ports: procs.map(\.socksPort))
             self.openSshProcesses = procs
             self.openSshPool = pool
+            self.installSupervisorPool(procs, attemptId: attemptId)
             appendLog("[ssh] OpenSSH direct pool ready (\(procs.count) multiplexed connections)")
             let transport = TunnelTransport.openSsh(pool: pool) { [weak self] line in
                 Task { @MainActor in self?.appendLog(line) }
@@ -651,8 +713,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         helperRepairsAttempted = 0
         isRepairingHelper = false
         isRefreshingPool = false
-        poolEpoch &+= 1
-        supervisor.resetToIdle()
+        if case .error(let message) = nextState {
+            supervisor.markFailed(message)
+        } else {
+            supervisor.resetToIdle()
+        }
+        poolEpoch = supervisor.poolEpoch
         debouncedRefreshTask?.cancel()
         debouncedRefreshTask = nil
         pathDebouncer.reset()
@@ -661,7 +727,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         cancelPendingPrompts(reason: nextState.statusText)
         // Release any CSSH reconnect attempt still parked on its connect outcome, and make sure
         // its delegate callbacks can no longer be mistaken for the live session.
-        libsshReconnectAwaiter?.finish(remoteIP: nil)
+        libsshReconnectAwaiter?.finishFailure(reason: nextState.statusText)
         libsshReconnectAwaiter = nil
         if let pending = libsshReconnectSession {
             libsshReconnectSession = nil
@@ -823,7 +889,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         await MainActor.run {
             if self.libsshReconnectSession === session {
                 self.appendLog("[CSSH] Reconnect attempt failed: \(reason)")
-                self.libsshReconnectAwaiter?.finish(remoteIP: nil)
+                self.libsshReconnectAwaiter?.finishFailure(reason: reason)
                 return
             }
             guard self.sshSession === session else { return }
@@ -850,6 +916,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
     // MARK: - Proxy + utun bring-up
 
+    private func installSupervisorPool(_ procs: [OpenSshTunnelProcess], attemptId: UUID) {
+        if let installed = supervisor.installReplacementPool(newHandles: procs, attemptId: attemptId) {
+            poolEpoch = installed.epoch
+        } else {
+            poolEpoch &+= 1
+        }
+        respawnsInFlight = 0
+    }
+
     private func launchSingleOpenSshWorker(
         config: ActiveOpenSshConfig,
         knownHosts: [String],
@@ -858,7 +933,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         expectedEpoch: UInt64? = nil
     ) async throws -> OpenSshTunnelProcess {
         let proc = try OpenSshTunnelProcess()
-        let boundEpoch = expectedEpoch ?? poolEpoch
+        let boundEpoch = expectedEpoch ?? supervisor.poolEpoch
+        supervisor.registerLaunchingWorker(handle: proc, attemptId: attemptId, epoch: boundEpoch, isPrimary: isPrimary)
         proc.onLog = { [weak self] line in
             if isPrimary || line.localizedCaseInsensitiveContains("error") || line.localizedCaseInsensitiveContains("failed") {
                 Task { @MainActor in self?.appendLog(line) }
@@ -875,21 +951,33 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 )
             }
         }
-        try await proc.start(
-            hostname: config.hostname,
-            port: config.port,
-            username: config.username,
-            keyPath: config.keyPath,
-            secret: config.secret,
-            knownHostsFiles: knownHosts,
-            hostKeyChecking: config.hostKeyChecking,
-            forceIPv4: config.forceIPv4,
-            enableControlMaster: isPrimary,
-            allowPubkeyAgent: config.allowPubkeyAgent,
-            proxyJump: config.proxyJump,
-            identityAgent: config.identityAgent
-        )
-        return proc
+        do {
+            try await proc.start(
+                hostname: config.hostname,
+                port: config.port,
+                username: config.username,
+                keyPath: config.keyPath,
+                secret: config.secret,
+                knownHostsFiles: knownHosts,
+                hostKeyChecking: config.hostKeyChecking,
+                forceIPv4: config.forceIPv4,
+                enableControlMaster: isPrimary,
+                allowPubkeyAgent: config.allowPubkeyAgent,
+                proxyJump: config.proxyJump,
+                identityAgent: config.identityAgent
+            )
+            _ = supervisor.markWorkerReady(workerId: proc.workerId, attemptId: attemptId, epoch: boundEpoch)
+            return proc
+        } catch {
+            _ = supervisor.handleWorkerExit(
+                workerId: proc.workerId,
+                attemptId: attemptId,
+                epoch: boundEpoch,
+                port: proc.socksPort,
+                code: -1
+            )
+            throw error
+        }
     }
 
     private func launchOpenSshPool(
@@ -956,6 +1044,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
         openSshProcesses.removeAll { $0 === proc }
         openSshPool?.remove(port: proc.socksPort)
+        _ = supervisor.handleWorkerExit(
+            workerId: proc.workerId,
+            attemptId: attemptId,
+            epoch: expectedEpoch ?? supervisor.poolEpoch,
+            port: proc.socksPort,
+            code: code
+        )
         let remaining = openSshPool?.count ?? 0
         let stderrReason = OpenSshErrorClassifier.classify(stderr: proc.lastErrorLine ?? "")
         recordEvent(
@@ -1004,6 +1099,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     }
 
     private func reconcileDeadPoolWorkers() {
+        _ = supervisor.reconcileDeadWorkers()
         let dead = openSshProcesses.filter { !$0.isRunning }
         guard !dead.isEmpty else { return }
         for proc in dead {
@@ -1047,6 +1143,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         guard connectionAttemptId == attemptId, state.isConnected, !isReconnecting, !isRefreshingPool,
               openSshPool != nil else { return }
         isRefreshingPool = true
+        supervisor.markRefreshing()
         appendLog("[ssh] \(reason); starting fresh workers before retiring existing ones")
         recordInterruptionLog(event: "pool_refresh", reason: reason)
         recordEvent(category: .pool, eventName: "pool_refresh_started", reasonCode: reason)
@@ -1067,6 +1164,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         self.disconnectSync(nextState: .error("OpenSSH exited: \(error.localizedDescription)"))
                     }
                 } else {
+                    self.supervisor.markConnected()
                     self.appendLog("[ssh] fresh workers failed (\(error.localizedDescription)); keeping existing workers")
                     self.ensurePoolCapacity(config: config, attemptId: attemptId)
                 }
@@ -1077,12 +1175,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 return
             }
             self.isRefreshingPool = false
-            self.poolEpoch &+= 1
-            self.respawnsInFlight = 0
             self.consecutiveAllQuarantinedTicks = 0
             let retired = self.openSshProcesses
             self.openSshProcesses = fresh
             self.openSshPool?.replaceAll(ports: fresh.map(\.socksPort))
+            self.installSupervisorPool(fresh, attemptId: attemptId)
+            self.supervisor.markConnected()
             let graceSeconds: TimeInterval = reason.contains("sleep") ? 1.5 : 0.4
             self.supervisor.retireWorkers(
                 retired,
@@ -1150,11 +1248,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let knownHosts = [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]
         let respawnEpoch = poolEpoch
         respawnsInFlight += 1
+        supervisor.incrementRespawnsInFlight()
         Task { @MainActor in
             defer {
                 if self.connectionAttemptId == attemptId && self.poolEpoch == respawnEpoch {
                     self.respawnsInFlight = max(0, self.respawnsInFlight - 1)
                 }
+                self.supervisor.decrementRespawnsInFlight(expectedAttemptId: attemptId, expectedEpoch: respawnEpoch)
             }
             var attempt = 0
             while true {
@@ -1183,6 +1283,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         activeCount: self.openSshPool?.count ?? 0,
                         targetCount: config.poolSize
                     ) else {
+                        _ = self.supervisor.handleWorkerExit(
+                            workerId: proc.workerId,
+                            attemptId: attemptId,
+                            epoch: respawnEpoch,
+                            port: proc.socksPort,
+                            code: 0
+                        )
                         proc.stop()
                         return
                     }
@@ -1217,6 +1324,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private func startReconnectLoop(config: ActiveOpenSshConfig, attemptId: UUID) {
         guard !isReconnecting else { return }
         isReconnecting = true
+        supervisor.markReconnecting()
         if activeProfile?.killSwitch == true {
             setProxyKillSwitchBlocking(true)
             appendLog("[VPN] Kill switch engaged while reconnecting SSH")
@@ -1247,10 +1355,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         procs.forEach { $0.stop() }
                         return
                     }
-                    self.poolEpoch &+= 1
-                    self.respawnsInFlight = 0
                     self.openSshProcesses = procs
                     self.openSshPool?.replaceAll(ports: procs.map(\.socksPort))
+                    self.installSupervisorPool(procs, attemptId: attemptId)
+                    self.supervisor.markConnected()
                     self.setProxyKillSwitchBlocking(false)
                     self.isReconnecting = false
                     self.metricsCollector.incrementSuccessfulRecoveries()
@@ -1285,9 +1393,34 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// holds a specific `SocketSession`, so a replacement session requires new proxy servers on
     /// the same ports. A helper-managed utun stays running throughout and reconnects to the SOCKS
     /// listener once it is back.
+    nonisolated static func classifyLibsshFailure(reason: String) -> LibsshFailureClass {
+        let lower = reason.lowercased()
+        if lower.contains("host key")
+            && (lower.contains("mismatch") || lower.contains("changed") || lower.contains("verification") || lower.contains("rejected") || lower.contains("not approved")) {
+            return .hostKeyMismatch
+        }
+        if lower.contains("cancel") || lower.contains("declined") {
+            return .userCancelled
+        }
+        if lower.contains("auth")
+            || lower.contains("permission denied")
+            || lower.contains("password")
+            || lower.contains("passphrase")
+            || lower.contains("publickey")
+            || lower.contains("public key")
+            || lower.contains("credential") {
+            return .authenticationFailed
+        }
+        if lower.contains("timed out") || lower.contains("timeout") {
+            return .timedOut
+        }
+        return .networkFailure
+    }
+
     private func startLibsshReconnectLoop(config: SshTargetConfig, attemptId: UUID) {
         guard !isReconnecting else { return }
         isReconnecting = true
+        supervisor.markReconnecting()
         if activeProfile?.killSwitch == true {
             setProxyKillSwitchBlocking(true)
             appendLog("[VPN] Kill switch engaged while reconnecting the CSSH session")
@@ -1305,10 +1438,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
         let maxDelay = activeProfile?.reconnectMaxDelaySeconds ?? 12
         let failoverThreshold = activeProfile?.autoFailoverAfterAttempts ?? 3
+        let authRetryLimit = (activeProfile?.authMode == .sshKey) ? 1 : 2
 
         reconnectTask?.cancel()
         reconnectTask = Task { @MainActor in
             var attempt = 0
+            var consecutiveAuthFailures = 0
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
                 let waitSec = Self.reconnectDelaySeconds(attempt: attempt, maxDelaySeconds: maxDelay)
                 attempt += 1
@@ -1317,13 +1452,67 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 guard !Task.isCancelled, self.connectionAttemptId == attemptId, self.isReconnecting else { return }
 
                 self.state = .reconnecting("Reconnecting SSH session (attempt #\(attempt))...")
-                let session = await self.attemptLibsshConnect(config: config, attemptId: attemptId)
+                let outcome = await self.attemptLibsshConnect(config: config, attemptId: attemptId)
                 guard self.connectionAttemptId == attemptId, self.isReconnecting else {
-                    session?.session.shutdown()
+                    if case .connected(let session, _) = outcome {
+                        session.shutdown()
+                    }
                     return
                 }
 
-                guard let session else {
+                switch outcome {
+                case .connected(let session, let remoteIP):
+                    guard let profile = self.activeProfile else {
+                        session.shutdown()
+                        return
+                    }
+                    self.sshSession = session
+                    self.metricsCollector.incrementSuccessfulRecoveries()
+                    self.rebindLibsshTransport(
+                        session: session,
+                        remoteIP: remoteIP,
+                        profile: profile,
+                        attemptId: attemptId
+                    )
+                    return
+
+                case .failed(let classification, let reason):
+                    self.recordEvent(
+                        category: .cssh,
+                        eventName: "cssh_reconnect_attempt_failed",
+                        reasonCode: classification.rawValue,
+                        detail: reason,
+                        retryNumber: attempt
+                    )
+                    switch classification {
+                    case .hostKeyMismatch:
+                        self.appendLog("[CSSH] Reconnect aborted: \(reason)")
+                        self.disconnectSync(nextState: .error("Host key verification failed: \(reason)"))
+                        return
+                    case .userCancelled:
+                        self.appendLog("[CSSH] Reconnect cancelled by user")
+                        self.disconnectSync(nextState: .disconnected)
+                        return
+                    case .authenticationFailed:
+                        consecutiveAuthFailures += 1
+                        if consecutiveAuthFailures >= authRetryLimit {
+                            if self.store.autoFailover,
+                               self.store.profiles.count > 1,
+                               let nextProfile = self.nextFailoverProfile(after: self.activeProfile?.id) {
+                                self.appendLog("[VPN] CSSH auth failed (\(reason)); failing over to \(nextProfile.name)")
+                                self.store.selectedProfileId = nextProfile.id
+                                self.disconnectSync(nextState: .disconnected)
+                                self.connect(profile: nextProfile)
+                                return
+                            }
+                            self.appendLog("[CSSH] Reconnect stopped due to authentication failure: \(reason)")
+                            self.disconnectSync(nextState: .error("SSH authentication failed: \(reason)"))
+                            return
+                        }
+                    case .networkFailure, .timedOut:
+                        consecutiveAuthFailures = 0
+                    }
+
                     if attempt >= failoverThreshold,
                        self.store.autoFailover,
                        self.store.profiles.count > 1,
@@ -1334,22 +1523,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         self.connect(profile: nextProfile)
                         return
                     }
-                    continue
                 }
-
-                guard let profile = self.activeProfile else {
-                    session.session.shutdown()
-                    return
-                }
-                self.sshSession = session.session
-                self.metricsCollector.incrementSuccessfulRecoveries()
-                self.rebindLibsshTransport(
-                    session: session.session,
-                    remoteIP: session.remoteIP,
-                    profile: profile,
-                    attemptId: attemptId
-                )
-                return
             }
         }
     }
@@ -1358,7 +1532,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private func attemptLibsshConnect(
         config: SshTargetConfig,
         attemptId: UUID
-    ) async -> (session: SocketSession, remoteIP: String)? {
+    ) async -> LibsshConnectOutcome {
         let awaiter = LibsshConnectAwaiter()
         // Assigned before any suspension point, so the delegate cannot report back first.
         let session = SocketSession(config: config, knownHostsPath: store.knownHostsPath, delegate: self)
@@ -1367,7 +1541,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
         let timeout = Task { @MainActor in
             try? await Task.sleep(nanoseconds: Self.libsshConnectTimeoutSeconds * 1_000_000_000)
-            awaiter.finish(remoteIP: nil)
+            awaiter.finishFailure(reason: "CSSH reconnect timed out after \(Self.libsshConnectTimeoutSeconds)s")
         }
 
         let remoteIP = await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
@@ -1382,15 +1556,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             libsshReconnectSession = nil
         }
 
-        // Guard against a session that dropped after `sessionConnected` finished the awaiter
-        // but before this task resumed on the main actor.
-        guard connectionAttemptId == attemptId, let remoteIP, !session.isClosed else {
-            resolveHostKeyPrompt(accepted: false)
-            resolveSecretPrompt(value: nil)
-            session.shutdown()
-            return nil
+        if let remoteIP, connectionAttemptId == attemptId, !session.isClosed {
+            return .connected(session: session, remoteIP: remoteIP)
         }
-        return (session, remoteIP)
+        let reason = awaiter.failureReason
+            ?? (remoteIP != nil ? "session closed immediately after connect" : "CSSH reconnect failed")
+        resolveHostKeyPrompt(accepted: false)
+        resolveSecretPrompt(value: nil)
+        session.shutdown()
+        return .failed(classification: Self.classifyLibsshFailure(reason: reason), reason: reason)
     }
 
     /// Points the proxy layer at a replacement CSSH session. When local listeners are already
@@ -1411,6 +1585,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             box.replace(with: session)
             activeRemoteIP = remoteIP
             isReconnecting = false
+            supervisor.markConnected()
             setProxyKillSwitchBlocking(false)
             let socksPort = Int(socksServer?.port ?? UInt16(profile.socksPort))
             state = .connected(
@@ -1447,6 +1622,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         do {
             let started = try startLocalProxies(transport: transport, profile: profile)
             isReconnecting = false
+            supervisor.markConnected()
             setProxyKillSwitchBlocking(false)
             state = .connected(
                 utunName: activeUtunName,
@@ -1511,6 +1687,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 let pool = OpenSshPortPool(ports: procs.map(\.socksPort))
                 self.openSshProcesses = procs
                 self.openSshPool = pool
+                self.installSupervisorPool(procs, attemptId: attemptId)
                 appendLog("[ssh] OpenSSH pool ready (\(procs.count) multiplexed connections)")
                 transport = .openSsh(pool: pool) { [weak self] line in
                     Task { @MainActor in self?.appendLog(line) }
@@ -1631,6 +1808,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         case .localOnly:
             self.activeUtunName = nil
             state = .connected(utunName: nil, remoteIP: remoteIP, socksPort: Int(port))
+            supervisor.markConnected()
             startConnectivityObservers(attemptId: attemptId)
             return
 
@@ -1646,6 +1824,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 self.systemProxyActive = true
                 appendLog("[System Proxy] Configured macOS proxies on \(systemProxyManager.appliedServicesDescription)")
                 state = .connected(utunName: nil, remoteIP: remoteIP, socksPort: Int(port))
+                supervisor.markConnected()
                 startConnectivityObservers(attemptId: attemptId)
             } catch {
                 appendLog("Failed to configure System Proxy: \(error.localizedDescription)")
@@ -1693,6 +1872,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 self.activeUtunName = utunName
                 self.appendLog("System-wide VPN active on \(utunName) (bypassing \(remoteIP))")
                 self.state = .connected(utunName: utunName, remoteIP: remoteIP, socksPort: Int(port))
+                self.supervisor.markConnected()
                 self.reconcileDeadPoolWorkers()
                 if let cfg = self.activeOpenSshConfig {
                     self.ensurePoolCapacity(config: cfg, attemptId: attemptId)
@@ -1865,26 +2045,42 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let monitor = NWPathMonitor()
         lastPathSnapshot = nil
         monitor.pathUpdateHandler = { [weak self] path in
+            let isUp = path.status == .satisfied
+            let uplinks = NetworkPathSnapshot.uplinkInterfaces(from: path.availableInterfaces.map(\.name))
+            let probedRoute = (isUp && !uplinks.isEmpty) ? NetworkPathSnapshot.currentDefaultRouteFingerprint() : nil
             let snapshot = NetworkPathSnapshot(
-                isUp: path.status == .satisfied,
-                interfaces: NetworkPathSnapshot.uplinkInterfaces(from: path.availableInterfaces.map(\.name)),
+                isUp: isUp,
+                interfaces: uplinks,
                 isExpensive: path.isExpensive,
-                isConstrained: path.isConstrained
+                isConstrained: path.isConstrained,
+                routeFingerprint: probedRoute
             )
             Task { @MainActor [weak self] in
                 guard let self, self.connectionAttemptId == attemptId else { return }
-                guard let previous = self.lastPathSnapshot else {
-                    self.lastPathSnapshot = snapshot
-                    return
-                }
-                guard snapshot != previous else { return }
-                let preservedRoute = snapshot.interfaces == previous.interfaces ? previous.routeFingerprint : nil
-                let merged = NetworkPathSnapshot(
+                let effectiveSnapshot = NetworkPathSnapshot(
                     isUp: snapshot.isUp,
                     interfaces: snapshot.interfaces,
                     isExpensive: snapshot.isExpensive,
                     isConstrained: snapshot.isConstrained,
-                    routeFingerprint: preservedRoute
+                    routeFingerprint: self.tunnelHelper == nil ? snapshot.routeFingerprint : nil
+                )
+                guard let previous = self.lastPathSnapshot else {
+                    self.lastPathSnapshot = effectiveSnapshot
+                    return
+                }
+                guard effectiveSnapshot != previous else { return }
+                let resolvedRoute: String?
+                if self.tunnelHelper != nil {
+                    resolvedRoute = effectiveSnapshot.interfaces == previous.interfaces ? previous.routeFingerprint : nil
+                } else {
+                    resolvedRoute = effectiveSnapshot.routeFingerprint
+                }
+                let merged = NetworkPathSnapshot(
+                    isUp: effectiveSnapshot.isUp,
+                    interfaces: effectiveSnapshot.interfaces,
+                    isExpensive: effectiveSnapshot.isExpensive,
+                    isConstrained: effectiveSnapshot.isConstrained,
+                    routeFingerprint: resolvedRoute
                 )
                 self.lastPathSnapshot = merged
                 self.appendLog("[Network] Path changed (\(merged.summary))")

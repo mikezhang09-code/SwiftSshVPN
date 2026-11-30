@@ -299,19 +299,28 @@ apply_physical_bindings() {
     # Keep physical-interface scoped split routes intact so apps binding via IP_BOUND_IF
     # (such as Tailscale NEPacketTunnelProvider) do not hit ENETUNREACH when 0/1 + 128/1 are active.
     if [ -n "$GATEWAY" ]; then
-        /sbin/route -n add -ifscope "$IFACE" -net 0.0.0.0/1 "$GATEWAY" >/dev/null 2>&1 && \
-        /sbin/route -n add -ifscope "$IFACE" -net 128.0.0.0/1 "$GATEWAY" >/dev/null 2>&1 && \
-        IFSCOPE_ROUTES_ADDED=1
+        if /sbin/route -n add -ifscope "$IFACE" -net 0.0.0.0/1 "$GATEWAY" >/dev/null 2>&1 && \
+           /sbin/route -n add -ifscope "$IFACE" -net 128.0.0.0/1 "$GATEWAY" >/dev/null 2>&1; then
+            IFSCOPE_ROUTES_ADDED=1
+        else
+            echo "[helper] Warning: failed to add -ifscope $IFACE split routes via $GATEWAY"
+        fi
     else
-        /sbin/route -n add -ifscope "$IFACE" -net 0.0.0.0/1 -interface "$IFACE" >/dev/null 2>&1 && \
-        /sbin/route -n add -ifscope "$IFACE" -net 128.0.0.0/1 -interface "$IFACE" >/dev/null 2>&1 && \
-        IFSCOPE_ROUTES_ADDED=1
+        if /sbin/route -n add -ifscope "$IFACE" -net 0.0.0.0/1 -interface "$IFACE" >/dev/null 2>&1 && \
+           /sbin/route -n add -ifscope "$IFACE" -net 128.0.0.0/1 -interface "$IFACE" >/dev/null 2>&1; then
+            IFSCOPE_ROUTES_ADDED=1
+        else
+            echo "[helper] Warning: failed to add -ifscope $IFACE split routes via interface"
+        fi
     fi
 
     if [ -n "$GATEWAY6" ]; then
-        /sbin/route -n add -inet6 -ifscope "$IFACE" -net ::/1 "$GATEWAY6" >/dev/null 2>&1 && \
-        /sbin/route -n add -inet6 -ifscope "$IFACE" -net 8000::/1 "$GATEWAY6" >/dev/null 2>&1 && \
-        IFSCOPE6_ROUTES_ADDED=1
+        if /sbin/route -n add -inet6 -ifscope "$IFACE" -net ::/1 "$GATEWAY6" >/dev/null 2>&1 && \
+           /sbin/route -n add -inet6 -ifscope "$IFACE" -net 8000::/1 "$GATEWAY6" >/dev/null 2>&1; then
+            IFSCOPE6_ROUTES_ADDED=1
+        else
+            echo "[helper] Warning: failed to add IPv6 -ifscope $IFACE split routes via $GATEWAY6"
+        fi
     fi
 
     # Prevent mDNSResponder (scoped en0 queries) or any IP_BOUND_IF($IFACE) socket from sending
@@ -319,17 +328,43 @@ apply_physical_bindings() {
     local dns_ip
     for dns_ip in 1.1.1.1 8.8.8.8 1.0.0.1 8.8.4.4 $DNS_SERVERS; do
         /sbin/route -n add -ifscope "$IFACE" -host "$dns_ip" -interface "$IFACE" -reject >/dev/null 2>&1 || \
-        /sbin/route -n add -ifscope "$IFACE" -host "$dns_ip" 127.0.0.1 -reject >/dev/null 2>&1 || true
+        /sbin/route -n add -ifscope "$IFACE" -host "$dns_ip" 127.0.0.1 -reject >/dev/null 2>&1 || \
+        echo "[helper] Warning: failed to install scoped DNS reject route for $dns_ip on $IFACE"
     done
 
     if [ -n "$SERVICE" ]; then
         # shellcheck disable=SC2086
-        /usr/sbin/networksetup -setdnsservers "$SERVICE" $DNS_SERVERS >/dev/null 2>&1 && DNS_CHANGED=1
+        if /usr/sbin/networksetup -setdnsservers "$SERVICE" $DNS_SERVERS >/dev/null 2>&1; then
+            DNS_CHANGED=1
+        else
+            echo "[helper] Warning: failed to set DNS servers ($DNS_SERVERS) on service $SERVICE"
+        fi
         /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
         /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
     fi
 
     apply_bypass_cidrs
+}
+
+verify_full_vpn_routing() {
+    local bypass_line traffic_line bypass_if traffic_if dns_probe
+    if echo "$VPS_IP" | grep -q ":"; then
+        bypass_line="$(/sbin/route -n get -inet6 "$VPS_IP" 2>/dev/null || true)"
+    else
+        bypass_line="$(/sbin/route -n get "$VPS_IP" 2>/dev/null || true)"
+    fi
+    bypass_if="$(printf '%s\n' "$bypass_line" | awk '/interface:/{print $2; exit}')"
+
+    dns_probe="$(echo "$DNS_SERVERS" | awk '{for(i=1;i<=NF;i++) if ($i !~ /:/) {print $i; exit}}')"
+    [ -z "$dns_probe" ] && dns_probe="1.1.1.1"
+    traffic_line="$(/sbin/route -n get "$dns_probe" 2>/dev/null || true)"
+    traffic_if="$(printf '%s\n' "$traffic_line" | awk '/interface:/{print $2; exit}')"
+
+    if [ "$bypass_if" = "$IFACE" ] && [ "$traffic_if" = "$UTUN_IF" ]; then
+        echo "[helper] route verification passed (vps=$VPS_IP->$bypass_if, traffic($dns_probe)->$traffic_if)"
+    else
+        echo "[helper] Warning: route verification mismatch (vps=$VPS_IP->${bypass_if:-none} expected=${IFACE:-none}; traffic($dns_probe)->${traffic_if:-none} expected=${UTUN_IF:-none})"
+    fi
 }
 
 apply_bypass_cidrs() {
@@ -611,6 +646,7 @@ done
 /sbin/route -n add -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
 /sbin/route -n add -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
 apply_proxy_cidrs
+verify_full_vpn_routing
 
 echo "running:$UTUN_IF" > "$STATUS_FILE"
 echo "[helper] VPN active on $UTUN_IF"
@@ -646,6 +682,7 @@ while true; do
             GATEWAY6="$CUR_GATEWAY6"
             SERVICE="$CUR_SERVICE"
             apply_physical_bindings "keep_vps"
+            verify_full_vpn_routing
             echo "[helper] network refresh complete ($IFACE/$GATEWAY)"
         fi
     fi

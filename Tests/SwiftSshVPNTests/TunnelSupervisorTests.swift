@@ -263,4 +263,57 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertEqual(profile.hostname, "35.207.22.72")
         XCTAssertEqual(profile.username, "ubuntu")
     }
+
+    func testParseRouteOutputAndExpensivePathDetection() {
+        let macosRoute = """
+           route to: default
+        destination: default
+               mask: default
+            gateway: 172.20.10.1
+          interface: en0
+              flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+        """
+        XCTAssertEqual(NetworkPathSnapshot.parseRouteOutput(macosRoute), "en0/172.20.10.1")
+
+        let noGatewayRoute = """
+           route to: default
+          interface: utun4
+        """
+        XCTAssertEqual(NetworkPathSnapshot.parseRouteOutput(noGatewayRoute), "utun4")
+        XCTAssertNil(NetworkPathSnapshot.parseRouteOutput("route: writing to routing socket: not in table"))
+
+        let wifiHome = NetworkPathSnapshot(isUp: true, interfaces: ["en0"], isExpensive: false, routeFingerprint: "en0/192.168.1.1")
+        let wifiOfficeSameIface = NetworkPathSnapshot(isUp: true, interfaces: ["en0"], isExpensive: false, routeFingerprint: "en0/10.0.0.1")
+        let hotspotSameIface = NetworkPathSnapshot(isUp: true, interfaces: ["en0"], isExpensive: true, routeFingerprint: nil)
+        XCTAssertTrue(NetworkPathSnapshot.requiresWorkerRefresh(from: wifiHome, to: wifiOfficeSameIface))
+        XCTAssertTrue(NetworkPathSnapshot.requiresWorkerRefresh(from: wifiHome, to: hotspotSameIface))
+        XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: wifiHome, to: wifiHome))
+    }
+
+    func testClassifyLibsshFailure() {
+        XCTAssertEqual(
+            VPNManager.classifyLibsshFailure(reason: "Host key mismatch detected for server"),
+            .hostKeyMismatch
+        )
+        XCTAssertEqual(
+            VPNManager.classifyLibsshFailure(reason: "Host key verification cancelled or failed"),
+            .hostKeyMismatch
+        )
+        XCTAssertEqual(
+            VPNManager.classifyLibsshFailure(reason: "User cancelled prompt"),
+            .userCancelled
+        )
+        XCTAssertEqual(
+            VPNManager.classifyLibsshFailure(reason: "Permission denied (publickey)"),
+            .authenticationFailed
+        )
+        XCTAssertEqual(
+            VPNManager.classifyLibsshFailure(reason: "CSSH reconnect timed out after 90s"),
+            .timedOut
+        )
+        XCTAssertEqual(
+            VPNManager.classifyLibsshFailure(reason: "Connection reset by peer"),
+            .networkFailure
+        )
+    }
 }
