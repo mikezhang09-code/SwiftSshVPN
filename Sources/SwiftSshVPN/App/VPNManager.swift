@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import Network
 import AppKit
+import CFNetwork
 
 enum VPNState: Equatable {
     case disconnected
@@ -290,6 +291,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     @Published var activeForwardIds: Set<UUID> = []
     @Published var isTestingTunnel = false
     @Published var tunnelTestResult: String?
+    @Published var isTestingWebsites = false
+    @Published var websiteCheckResults: [WebsiteCheckResult] = []
     @Published var activeHttpPort: Int?
     @Published var systemProxyActive = false
     @Published var helperStatus: PrivilegedHelperStatus = TunnelHelperClient.daemonStatus()
@@ -810,6 +813,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         activeForwardIds.removeAll()
         tunnelTestResult = nil
         isTestingTunnel = false
+        isTestingWebsites = false
+        websiteCheckResults.removeAll()
 
         for proc in openSshProcesses {
             proc.stop()
@@ -2406,6 +2411,190 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
     }
 
+    static let defaultWebsiteTargets: [(host: String, label: String)] = [
+        ("google.com", "Google"),
+        ("apple.com", "Apple"),
+        ("claude.ai", "Claude"),
+        ("chatgpt.com", "ChatGPT"),
+        ("microsoft.com", "Microsoft"),
+        ("github.com", "GitHub"),
+        ("cloudflare.com", "Cloudflare"),
+        ("youtube.com", "YouTube"),
+        ("wikipedia.org", "Wikipedia"),
+        ("amazon.com", "Amazon")
+    ]
+
+    nonisolated static func normalizeWebsiteHost(_ raw: String) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("://"), let url = URL(string: trimmed), let host = url.host, !host.isEmpty {
+            trimmed = host
+        } else {
+            if let slash = trimmed.firstIndex(of: "/") {
+                trimmed = String(trimmed[..<slash])
+            }
+            if let colon = trimmed.firstIndex(of: ":") {
+                trimmed = String(trimmed[..<colon])
+            }
+        }
+        let lower = trimmed.lowercased()
+        guard !lower.isEmpty,
+              lower.contains("."),
+              lower.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }) else {
+            return nil
+        }
+        return lower
+    }
+
+    nonisolated static func isWebsiteHttpStatusReachable(_ statusCode: Int) -> Bool {
+        (200...499).contains(statusCode)
+    }
+
+    private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    func runWebsiteConnectivityTests(customDomain: String = "") {
+        guard let server = socksServer, !isTestingWebsites else { return }
+        let socksPort = server.port
+        let attemptId = connectionAttemptId
+
+        var targets = Self.defaultWebsiteTargets
+        if let customHost = Self.normalizeWebsiteHost(customDomain),
+           !targets.contains(where: { $0.host == customHost }) {
+            targets.append((customHost, customHost))
+        }
+
+        isTestingWebsites = true
+        websiteCheckResults = targets.map {
+            WebsiteCheckResult(
+                host: $0.host,
+                label: $0.label,
+                status: .pending,
+                httpStatusCode: nil,
+                latencyMs: nil,
+                detail: "Testing…"
+            )
+        }
+        appendLog("[Verify] Probing \(targets.count) common websites via SOCKS5 :\(socksPort)...")
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 6.0
+            config.timeoutIntervalForResource = 7.0
+            config.httpShouldSetCookies = false
+            config.urlCache = nil
+            config.connectionProxyDictionary = [
+                kCFNetworkProxiesSOCKSEnable as String: 1,
+                kCFNetworkProxiesSOCKSProxy as String: "127.0.0.1",
+                kCFNetworkProxiesSOCKSPort as String: Int(socksPort)
+            ]
+            let delegate = NoRedirectSessionDelegate()
+            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            defer { session.invalidateAndCancel() }
+
+            await withTaskGroup(of: WebsiteCheckResult.self) { group in
+                for target in targets {
+                    group.addTask {
+                        await Self.probeHttpsWebsite(target: target, session: session)
+                    }
+                }
+                for await res in group {
+                    guard self.connectionAttemptId == attemptId else { return }
+                    if let idx = self.websiteCheckResults.firstIndex(where: { $0.host == res.host }) {
+                        self.websiteCheckResults[idx] = res
+                    }
+                }
+            }
+
+            guard self.connectionAttemptId == attemptId else { return }
+            self.isTestingWebsites = false
+            let reachableCount = self.websiteCheckResults.filter { $0.status == .reachable }.count
+            let latencies = self.websiteCheckResults.compactMap(\.latencyMs)
+            let avgMs = latencies.isEmpty ? 0 : (latencies.reduce(0, +) / latencies.count)
+            self.appendLog("[Verify] Website checks complete: \(reachableCount)/\(self.websiteCheckResults.count) reachable (avg \(avgMs)ms)")
+            self.recordEvent(
+                category: .control,
+                eventName: "website_diagnostics",
+                reasonCode: reachableCount == self.websiteCheckResults.count ? "all_reachable" : "partial_failure",
+                detail: "\(reachableCount)/\(self.websiteCheckResults.count) avg=\(avgMs)ms"
+            )
+        }
+    }
+
+    nonisolated private static func probeHttpsWebsite(
+        target: (host: String, label: String),
+        session: URLSession
+    ) async -> WebsiteCheckResult {
+        guard let url = URL(string: "https://\(target.host)/") else {
+            return WebsiteCheckResult(
+                host: target.host,
+                label: target.label,
+                status: .failed,
+                httpStatusCode: nil,
+                latencyMs: nil,
+                detail: "Invalid URL"
+            )
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
+        request.httpMethod = "HEAD"
+        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+
+        let start = Date()
+        do {
+            let (_, response) = try await session.data(for: request)
+            let elapsedMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
+            if let http = response as? HTTPURLResponse {
+                if isWebsiteHttpStatusReachable(http.statusCode) {
+                    return WebsiteCheckResult(
+                        host: target.host,
+                        label: target.label,
+                        status: .reachable,
+                        httpStatusCode: http.statusCode,
+                        latencyMs: elapsedMs,
+                        detail: "HTTP \(http.statusCode) · \(elapsedMs)ms"
+                    )
+                } else {
+                    return WebsiteCheckResult(
+                        host: target.host,
+                        label: target.label,
+                        status: .failed,
+                        httpStatusCode: http.statusCode,
+                        latencyMs: elapsedMs,
+                        detail: "HTTP \(http.statusCode) · \(elapsedMs)ms"
+                    )
+                }
+            }
+            return WebsiteCheckResult(
+                host: target.host,
+                label: target.label,
+                status: .reachable,
+                httpStatusCode: nil,
+                latencyMs: elapsedMs,
+                detail: "OK · \(elapsedMs)ms"
+            )
+        } catch {
+            let elapsedMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
+            return WebsiteCheckResult(
+                host: target.host,
+                label: target.label,
+                status: .failed,
+                httpStatusCode: nil,
+                latencyMs: elapsedMs,
+                detail: "\(error.localizedDescription)"
+            )
+        }
+    }
+
     private func startThroughputSampler() {
         throughputTimer?.invalidate()
         lastSampledTx = bytesSent
@@ -2920,7 +3109,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             utunName: activeUtunName,
             snapshot: snapshot,
             events: eventBuffer.snapshot(),
-            logs: logs
+            logs: logs,
+            websiteChecks: websiteCheckResults
         )
     }
 

@@ -395,4 +395,41 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertEqual(swap?.accepted.map(\.workerId), [live.workerId, freshLive.workerId])
         XCTAssertTrue(swap?.retired.isEmpty == true, "re-accepted handles must not appear in retired set")
     }
+
+    @MainActor
+    func testWebsiteDiagnosticTargetsNormalizationAndSupportBundle() throws {
+        let hosts = Set(VPNManager.defaultWebsiteTargets.map(\.host))
+        for required in ["google.com", "apple.com", "claude.ai", "chatgpt.com", "microsoft.com", "github.com"] {
+            XCTAssertTrue(hosts.contains(required), "missing diagnostic target \(required)")
+        }
+
+        XCTAssertEqual(VPNManager.normalizeWebsiteHost("  https://Claude.AI/chats "), "claude.ai")
+        XCTAssertEqual(VPNManager.normalizeWebsiteHost("x.com:443/home"), "x.com")
+        XCTAssertNil(VPNManager.normalizeWebsiteHost("localhost"))
+        XCTAssertNil(VPNManager.normalizeWebsiteHost("   "))
+        XCTAssertNil(VPNManager.normalizeWebsiteHost("bad host.com"))
+
+        XCTAssertTrue(VPNManager.isWebsiteHttpStatusReachable(200))
+        XCTAssertTrue(VPNManager.isWebsiteHttpStatusReachable(301))
+        XCTAssertTrue(VPNManager.isWebsiteHttpStatusReachable(403))
+        XCTAssertFalse(VPNManager.isWebsiteHttpStatusReachable(502))
+
+        let checks = [
+            WebsiteCheckResult(host: "google.com", label: "Google", status: .reachable, httpStatusCode: 301, latencyMs: 88, detail: "HTTP 301 · 88ms"),
+            WebsiteCheckResult(host: "chatgpt.com", label: "ChatGPT", status: .failed, httpStatusCode: nil, latencyMs: 6000, detail: "Timed out")
+        ]
+        let data = try SupportBundleExporter.exportJSON(
+            profileName: "Tokyo",
+            endpoint: "ubuntu@1.2.3.4:22",
+            mode: "fullVPN",
+            utunName: "utun9",
+            snapshot: .empty,
+            events: [],
+            logs: [],
+            websiteChecks: checks
+        )
+        let json = String(data: data, encoding: .utf8) ?? ""
+        XCTAssertTrue(json.contains("\"websiteChecks\""))
+        XCTAssertTrue(json.contains("\"chatgpt.com\""))
+    }
 }

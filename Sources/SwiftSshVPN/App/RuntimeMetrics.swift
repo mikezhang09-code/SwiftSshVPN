@@ -295,6 +295,22 @@ enum OpenSshErrorClassifier {
     }
 }
 
+struct WebsiteCheckResult: Identifiable, Codable, Equatable, Sendable {
+    enum Status: String, Codable, Equatable, Sendable {
+        case pending
+        case reachable
+        case failed
+    }
+
+    var id: String { host }
+    let host: String
+    let label: String
+    var status: Status
+    var httpStatusCode: Int?
+    var latencyMs: Int?
+    var detail: String
+}
+
 struct SupportBundleExporter {
     static func exportJSON(
         profileName: String?,
@@ -303,7 +319,8 @@ struct SupportBundleExporter {
         utunName: String?,
         snapshot: RuntimeMetricsSnapshot,
         events: [ConnectionEvent],
-        logs: [String]
+        logs: [String],
+        websiteChecks: [WebsiteCheckResult] = []
     ) throws -> Data {
         struct BundlePayload: Encodable {
             let exportedAt: Date
@@ -312,6 +329,7 @@ struct SupportBundleExporter {
             let mode: String
             let utunName: String
             let counters: [String: UInt64]
+            let websiteChecks: [WebsiteCheckResult]
             let events: [ConnectionEvent]
             let recentLogs: [String]
         }
@@ -340,6 +358,7 @@ struct SupportBundleExporter {
                 "udpBytesSent": snapshot.udpBytesSent,
                 "udpBytesReceived": snapshot.udpBytesReceived
             ],
+            websiteChecks: websiteChecks,
             events: events,
             recentLogs: sanitizedLogs
         )

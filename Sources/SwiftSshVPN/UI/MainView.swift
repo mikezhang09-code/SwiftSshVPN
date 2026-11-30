@@ -34,6 +34,7 @@ struct MainView: View {
     @State private var logCategory: LogCategory = .all
     @State private var secretInput = ""
     @State private var detailTab: DetailTab = .logs
+    @State private var customWebsiteHost = ""
 
     var body: some View {
         NavigationSplitView {
@@ -519,6 +520,68 @@ struct MainView: View {
                     .background(Color(NSColor.textBackgroundColor))
                     .cornerRadius(8)
                 }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("Website Connectivity")
+                            .font(.caption.bold())
+                            .foregroundColor(.secondary)
+                        if !vpn.websiteCheckResults.isEmpty {
+                            let okCount = vpn.websiteCheckResults.filter { $0.status == .reachable }.count
+                            let latencies = vpn.websiteCheckResults.compactMap(\.latencyMs)
+                            let avgMs = latencies.isEmpty ? 0 : (latencies.reduce(0, +) / latencies.count)
+                            Text("\(okCount)/\(vpn.websiteCheckResults.count) reachable · avg \(avgMs)ms")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        TextField("Custom domain (e.g. x.com)", text: $customWebsiteHost)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                            .frame(width: 170)
+                        Button(vpn.isTestingWebsites ? "Testing…" : "Test Websites") {
+                            vpn.runWebsiteConnectivityTests(customDomain: customWebsiteHost)
+                        }
+                        .font(.caption)
+                        .disabled(!vpn.state.isConnected || vpn.isTestingWebsites)
+                    }
+
+                    if vpn.websiteCheckResults.isEmpty {
+                        Text("Tests HTTPS reachability & latency through SOCKS5 for google.com, apple.com, claude.ai, chatgpt.com, microsoft.com, github.com, cloudflare.com, youtube.com, wikipedia.org, and amazon.com.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    } else {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], alignment: .leading, spacing: 6) {
+                            ForEach(vpn.websiteCheckResults) { item in
+                                HStack(spacing: 6) {
+                                    Image(systemName: item.status == .reachable
+                                        ? "checkmark.circle.fill"
+                                        : (item.status == .pending ? "hourglass" : "exclamationmark.triangle.fill"))
+                                        .font(.caption)
+                                        .foregroundColor(item.status == .reachable
+                                            ? .green
+                                            : (item.status == .pending ? .orange : .red))
+                                    Text(item.host)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text(item.detail)
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundColor(item.status == .failed ? .red : .secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
+                                .cornerRadius(5)
+                            }
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color(NSColor.textBackgroundColor))
+                .cornerRadius(8)
 
                 if !vpn.diagnosticEvents.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
