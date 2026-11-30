@@ -711,6 +711,9 @@ struct ProfileEditorSheet: View {
                 Button("Cancel") { dismiss() }
                 Spacer()
                 Button("Save") {
+                    profile.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    profile.hostname = profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+                    profile.username = profile.username.trimmingCharacters(in: .whitespacesAndNewlines)
                     profile.customBypassCIDRs = SplitTunnelCIDR.parseList(customBypassText)
                     profile.customProxyCIDRs = SplitTunnelCIDR.parseList(customProxyText)
                     let parsedDns = SplitTunnelCIDR.parseIPList(dnsServersText)

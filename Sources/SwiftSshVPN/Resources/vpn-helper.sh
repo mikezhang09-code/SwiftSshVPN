@@ -41,6 +41,8 @@ CLEANED=0
 TAILSCALE_BIN=""
 TAILSCALE_UID="$(/bin/ps -o uid= -p "$APP_PID" 2>/dev/null | /usr/bin/tr -d ' ' || true)"
 TAILSCALE_DNS_MANAGED=0
+TAILSCALE_EXIT_NODE_MANAGED=0
+TAILSCALE_SAVED_EXIT_NODE=""
 ACTIVE_BYPASS4_FILE="$CONTROL_DIR/active_bypass4"
 ACTIVE_BYPASS6_FILE="$CONTROL_DIR/active_bypass6"
 BYPASS_CIDRS_APPLIED=0
@@ -167,6 +169,53 @@ restore_tailscale_magicdns() {
         echo "[helper] Restored Tailscale MagicDNS (--accept-dns=true)"
     else
         echo "[helper] Warning: failed to restore Tailscale MagicDNS (--accept-dns=true)"
+    fi
+}
+
+pause_tailscale_exit_node_if_active() {
+    local status_json prefs_json saved_exit
+    if ! /usr/bin/pgrep -qf '[Tt]ailscale|io\.tailscale\.ipn'; then
+        return 0
+    fi
+    if ! find_tailscale_bin; then
+        return 0
+    fi
+    status_json="$(run_tailscale status --json || true)"
+    if ! printf '%s\n' "$status_json" | /usr/bin/grep -qE '"BackendState"[[:space:]]*:[[:space:]]*"Running"'; then
+        return 0
+    fi
+    prefs_json="$(run_tailscale debug prefs || true)"
+    saved_exit="$(printf '%s\n' "$prefs_json" | /usr/bin/sed -nE 's/^[[:space:]]*"ExitNodeID"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | /usr/bin/head -n 1)"
+    if [ -z "$saved_exit" ] || [ "$saved_exit" = "0" ]; then
+        saved_exit="$(printf '%s\n' "$prefs_json" | /usr/bin/sed -nE 's/^[[:space:]]*"ExitNodeIP"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | /usr/bin/head -n 1)"
+        if [ "$saved_exit" = "0.0.0.0" ] || [ "$saved_exit" = "::" ]; then
+            saved_exit=""
+        fi
+    fi
+    if [ -z "$saved_exit" ]; then
+        return 0
+    fi
+    if run_tailscale set --exit-node= >/dev/null; then
+        TAILSCALE_EXIT_NODE_MANAGED=1
+        TAILSCALE_SAVED_EXIT_NODE="$saved_exit"
+        sleep 0.25
+        echo "[helper] Temporarily paused Tailscale Exit Node ($saved_exit) to prevent utun routing conflict; will restore on disconnect"
+    else
+        echo "[helper] Warning: detected active Tailscale Exit Node ($saved_exit) but failed to pause (--exit-node=)"
+    fi
+}
+
+restore_tailscale_exit_node() {
+    local saved_exit="$TAILSCALE_SAVED_EXIT_NODE"
+    if [ "$TAILSCALE_EXIT_NODE_MANAGED" -ne 1 ] || [ -z "$saved_exit" ]; then
+        return 0
+    fi
+    TAILSCALE_EXIT_NODE_MANAGED=0
+    TAILSCALE_SAVED_EXIT_NODE=""
+    if run_tailscale set --exit-node="$saved_exit" >/dev/null; then
+        echo "[helper] Restored Tailscale Exit Node (--exit-node=$saved_exit)"
+    else
+        echo "[helper] Warning: failed to restore Tailscale Exit Node (--exit-node=$saved_exit)"
     fi
 }
 
@@ -456,6 +505,7 @@ cleanup() {
 
     remove_physical_bindings
     restore_tailscale_magicdns
+    restore_tailscale_exit_node
 
     if [ -n "$HEV_PID" ] && kill -0 "$HEV_PID" 2>/dev/null; then
         kill -TERM "$HEV_PID" 2>/dev/null || true
@@ -541,6 +591,7 @@ fi
 echo "[helper] utun interface up: $UTUN_IF"
 
 disable_tailscale_magicdns_if_active
+pause_tailscale_exit_node_if_active
 apply_physical_bindings
 
 # Split default routes (0/1 + 128/1) keep the underlying default route intact as a safety net

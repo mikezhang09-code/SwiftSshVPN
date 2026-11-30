@@ -54,13 +54,13 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
             "-D", "127.0.0.1:\(socksPort)",
             "-p", "\(port)",
             "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=4",
+            "-o", "ServerAliveInterval=8",
+            "-o", "ServerAliveCountMax=3",
             "-o", "TCPKeepAlive=yes",
             "-o", "Compression=no",
             "-o", "IPQoS=throughput",
             "-o", "Ciphers=^aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com",
-            "-o", "ConnectTimeout=10",
+            "-o", "ConnectTimeout=8",
             "-o", "StrictHostKeyChecking=\(hostKeyChecking.rawValue)"
         ]
         let cleanJump = proxyJump.trimmingCharacters(in: .whitespacesAndNewlines)

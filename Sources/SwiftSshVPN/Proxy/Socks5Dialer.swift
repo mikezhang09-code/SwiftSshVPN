@@ -118,6 +118,14 @@ final class OpenSshPortPool: @unchecked Sendable {
         lock.withLock { isQuarantinedLocked(port, now: now) }
     }
 
+    /// Returns `true` when the pool has at least one worker and every worker is currently
+    /// quarantined, indicating an in-band blackhole before SSH keepalive exits occur.
+    func areAllWorkersQuarantined(now: Date = Date()) -> Bool {
+        lock.withLock {
+            !ports.isEmpty && ports.allSatisfy { isQuarantinedLocked($0, now: now) }
+        }
+    }
+
     /// Chooses a worker for DNS queries by health and load rather than pinning pool index 1.
     /// Quarantined workers are avoided unless every worker is unhealthy; among equally idle healthy
     /// workers, non-primary indices still win tie-breaks to stay clear of primary bulk setup work.

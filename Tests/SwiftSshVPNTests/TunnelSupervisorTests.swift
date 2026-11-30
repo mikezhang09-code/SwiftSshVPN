@@ -212,4 +212,55 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertTrue(jsonText.contains("\"reconnectAttempts\" : 1"))
         XCTAssertFalse(jsonText.contains("mysecret"))
     }
+
+    func testAreAllWorkersQuarantined() {
+        let t0 = Date()
+        let empty = OpenSshPortPool(ports: [])
+        XCTAssertFalse(empty.areAllWorkersQuarantined(now: t0))
+
+        let pool = OpenSshPortPool(ports: [5101, 5102])
+        XCTAssertFalse(pool.areAllWorkersQuarantined(now: t0))
+
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            pool.recordDialFailure(on: 5101, now: t0)
+        }
+        XCTAssertFalse(pool.areAllWorkersQuarantined(now: t0))
+
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            pool.recordDialFailure(on: 5102, now: t0)
+        }
+        XCTAssertTrue(pool.areAllWorkersQuarantined(now: t0))
+
+        pool.recordDialSuccess(on: 5101)
+        XCTAssertFalse(pool.areAllWorkersQuarantined(now: t0))
+
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            pool.recordDialFailure(on: 5101, now: t0)
+        }
+        XCTAssertTrue(pool.areAllWorkersQuarantined(now: t0))
+        let expired = t0.addingTimeInterval(OpenSshPortPool.quarantineSeconds + 1)
+        XCTAssertFalse(pool.areAllWorkersQuarantined(now: expired))
+    }
+
+    func testShouldEscalateStalledPool() {
+        XCTAssertFalse(VPNManager.shouldEscalateStalledPool(respawnAttempts: 1, allWorkersQuarantined: true, autoReconnect: true))
+        XCTAssertFalse(VPNManager.shouldEscalateStalledPool(respawnAttempts: 2, allWorkersQuarantined: false, autoReconnect: true))
+        XCTAssertFalse(VPNManager.shouldEscalateStalledPool(respawnAttempts: 3, allWorkersQuarantined: true, autoReconnect: false))
+        XCTAssertTrue(VPNManager.shouldEscalateStalledPool(respawnAttempts: 2, allWorkersQuarantined: true, autoReconnect: true))
+    }
+
+    func testVPNProfileTrimsHostnameAndUsernameOnDecode() throws {
+        let json = """
+        {
+          "name": "  Tokyo VPS ",
+          "hostname": " 35.207.22.72 \\n",
+          "port": 22,
+          "username": " ubuntu "
+        }
+        """
+        let profile = try JSONDecoder().decode(VPNProfile.self, from: Data(json.utf8))
+        XCTAssertEqual(profile.name, "Tokyo VPS")
+        XCTAssertEqual(profile.hostname, "35.207.22.72")
+        XCTAssertEqual(profile.username, "ubuntu")
+    }
 }

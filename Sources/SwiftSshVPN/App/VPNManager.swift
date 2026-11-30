@@ -235,6 +235,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private var reconnectTask: Task<Void, Never>?
     /// Replacement workers currently being launched for `connectionAttemptId` outside the full reconnect loop.
     private var respawnsInFlight = 0
+    private var consecutiveAllQuarantinedTicks = 0
     /// Number of component-local HEV/helper repairs attempted during the current connection attempt.
     private var helperRepairsAttempted = 0
     private var isRepairingHelper = false
@@ -646,6 +647,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         connectionAttemptId = UUID()
         isReconnecting = false
         respawnsInFlight = 0
+        consecutiveAllQuarantinedTicks = 0
         helperRepairsAttempted = 0
         isRepairingHelper = false
         isRefreshingPool = false
@@ -903,6 +905,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         await withTaskGroup(of: Result<OpenSshTunnelProcess, Error>.self) { group in
             for idx in 0..<poolCount {
                 group.addTask {
+                    if idx > 0 {
+                        // Stagger secondary SSH dials slightly so servers with strict
+                        // MaxStartups / SYN limits do not reset concurrent handshakes.
+                        try? await Task.sleep(nanoseconds: UInt64(idx) * 200_000_000)
+                    }
                     do {
                         let proc = try await self.launchSingleOpenSshWorker(
                             config: config,
@@ -1072,6 +1079,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             self.isRefreshingPool = false
             self.poolEpoch &+= 1
             self.respawnsInFlight = 0
+            self.consecutiveAllQuarantinedTicks = 0
             let retired = self.openSshProcesses
             self.openSshProcesses = fresh
             self.openSshPool?.replaceAll(ports: fresh.map(\.socksPort))
@@ -1099,6 +1107,32 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         targetCount: Int
     ) -> Bool {
         canMaintain && expectedEpoch == currentEpoch && activeCount < targetCount
+    }
+
+    nonisolated static func shouldEscalateStalledPool(
+        respawnAttempts: Int,
+        allWorkersQuarantined: Bool,
+        autoReconnect: Bool
+    ) -> Bool {
+        respawnAttempts >= 2 && allWorkersQuarantined && autoReconnect
+    }
+
+    private func escalateStalledOpenSshPoolToReconnect(
+        config: ActiveOpenSshConfig,
+        attemptId: UUID,
+        reason: String
+    ) {
+        guard canMaintainPool(attemptId: attemptId), activeProfile?.autoReconnect == true else { return }
+        consecutiveAllQuarantinedTicks = 0
+        poolEpoch &+= 1
+        respawnsInFlight = 0
+        let zombies = openSshProcesses
+        openSshProcesses = []
+        openSshPool?.replaceAll(ports: [])
+        zombies.forEach { $0.stop() }
+        appendLog("[ssh] \(reason); retiring \(zombies.count) unresponsive worker(s) and escalating to full reconnect")
+        recordEvent(category: .pool, eventName: "zombie_pool_escalated", reasonCode: reason, detail: "retired=\(zombies.count)")
+        startReconnectLoop(config: config, attemptId: attemptId)
     }
 
     /// Launches replacement workers until the pool is back at its configured size. Workers already being
@@ -1159,6 +1193,20 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 } catch {
                     guard self.canMaintainPool(attemptId: attemptId) else { return }
                     attempt += 1
+                    let allQuarantined = self.openSshPool?.areAllWorkersQuarantined() == true
+                    if Self.shouldEscalateStalledPool(
+                        respawnAttempts: attempt,
+                        allWorkersQuarantined: allQuarantined,
+                        autoReconnect: self.activeProfile?.autoReconnect == true
+                    ) {
+                        self.appendLog("[ssh] worker respawn #\(attempt) failed (\(error.localizedDescription)) while remaining workers are quarantined")
+                        self.escalateStalledOpenSshPoolToReconnect(
+                            config: config,
+                            attemptId: attemptId,
+                            reason: "all remaining pool workers quarantined during failed respawns"
+                        )
+                        return
+                    }
                     let next = Self.workerRespawnDelay(attempt: attempt, jitter: 0)
                     self.appendLog("[ssh] worker respawn attempt #\(attempt) failed: \(error.localizedDescription); retrying in ~\(Int(next.rounded()))s")
                 }
@@ -1173,6 +1221,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             setProxyKillSwitchBlocking(true)
             appendLog("[VPN] Kill switch engaged while reconnecting SSH")
         }
+        consecutiveAllQuarantinedTicks = 0
         state = .reconnecting("SSH tunnel lost, retrying...")
         recordInterruptionLog(event: "openssh_reconnect_start", reason: "all OpenSSH workers exited")
         metricsCollector.incrementReconnectAttempts()
@@ -1649,6 +1698,21 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     self.ensurePoolCapacity(config: cfg, attemptId: attemptId)
                 }
                 self.startConnectivityObservers(attemptId: attemptId)
+                if helper.tailscaleExitNodePausedOnStart {
+                    if let cfg = self.activeOpenSshConfig {
+                        self.refreshOpenSshPool(
+                            config: cfg,
+                            attemptId: attemptId,
+                            reason: "Tailscale Exit Node paused; moving SSH sockets to physical uplink"
+                        )
+                    } else if self.isLibsshTransportActive {
+                        self.scheduleDebouncedNetworkRecovery(
+                            attemptId: attemptId,
+                            reason: "Tailscale Exit Node paused; moving SSH session to physical uplink",
+                            forceImmediate: true
+                        )
+                    }
+                }
             } catch {
                 guard self.connectionAttemptId == attemptId else { return }
                 self.refreshHelperStatus()
@@ -1992,6 +2056,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         lastSampledTx = bytesSent
         lastSampledRx = bytesReceived
         throughputSamples = []
+        consecutiveAllQuarantinedTicks = 0
         throughputTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -2011,6 +2076,23 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     workers: self.currentWorkerMetricSnapshots()
                 )
                 self.diagnosticEvents = self.eventBuffer.snapshot()
+                if self.state.isConnected,
+                   !self.isReconnecting,
+                   !self.isRefreshingPool,
+                   self.openSshPool?.areAllWorkersQuarantined() == true {
+                    self.consecutiveAllQuarantinedTicks += 1
+                    if self.consecutiveAllQuarantinedTicks >= 4,
+                       self.activeProfile?.autoReconnect == true,
+                       let cfg = self.activeOpenSshConfig {
+                        self.escalateStalledOpenSshPoolToReconnect(
+                            config: cfg,
+                            attemptId: self.connectionAttemptId,
+                            reason: "all pool workers stayed quarantined in-band for 4s"
+                        )
+                    }
+                } else {
+                    self.consecutiveAllQuarantinedTicks = 0
+                }
             }
         }
     }

@@ -39,6 +39,7 @@ final class TunnelHelperClient: @unchecked Sendable {
     private var monitorTask: Task<Void, Never>?
     private var stopping = false
     private var activeRunId: String?
+    private(set) var tailscaleExitNodePausedOnStart = false
 
     var onLog: ((String) -> Void)?
     var onUnexpectedStop: ((String) -> Void)?
@@ -235,6 +236,7 @@ final class TunnelHelperClient: @unchecked Sendable {
             )
         }
 
+        tailscaleExitNodePausedOnStart = false
         var logOffset: UInt64 = 0
         let deadline = Date().addingTimeInterval(15)
         while Date() < deadline {
@@ -243,7 +245,11 @@ final class TunnelHelperClient: @unchecked Sendable {
             )
             if let delta = poll.logDelta, !delta.isEmpty {
                 for line in delta.split(separator: "\n") {
-                    onLog?(String(line))
+                    let text = String(line)
+                    if text.contains("[helper] Temporarily paused Tailscale Exit Node") {
+                        tailscaleExitNodePausedOnStart = true
+                    }
+                    onLog?(text)
                 }
             }
             logOffset = poll.nextOffset ?? logOffset
@@ -353,12 +359,24 @@ final class TunnelHelperClient: @unchecked Sendable {
                 if let poll = try? await Self.sendSocketRequestAsync(
                     HelperControlRequest(cmd: "poll", runId: runId, offset: lastOffset)
                 ) {
+                    if !poll.ok {
+                        let message = poll.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "helper poll failed"
+                        if message.hasPrefix("Unauthorized") || message.contains("mismatch") {
+                            let isStopping = self.lock.withLock { self.stopping }
+                            if !isStopping {
+                                self.onUnexpectedStop?("error:\(message)")
+                            }
+                            return
+                        }
+                    }
                     if let delta = poll.logDelta, !delta.isEmpty {
                         for line in delta.split(separator: "\n") {
                             let text = String(line)
                             self.onLog?(text)
                             if text.contains("[helper] network refresh complete") {
                                 self.onNetworkRefresh?(Self.parseNetworkRefreshFingerprint(from: text))
+                            } else if text.contains("[helper] Temporarily paused Tailscale Exit Node") {
+                                self.onNetworkRefresh?(nil)
                             }
                         }
                     }

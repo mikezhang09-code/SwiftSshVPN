@@ -77,10 +77,13 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "My VPS"
-        hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? ""
+        name = (try c.decodeIfPresent(String.self, forKey: .name) ?? "My VPS")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        hostname = (try c.decodeIfPresent(String.self, forKey: .hostname) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 22
-        username = try c.decodeIfPresent(String.self, forKey: .username) ?? "root"
+        username = (try c.decodeIfPresent(String.self, forKey: .username) ?? "root")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         authMode = try c.decodeIfPresent(AuthMode.self, forKey: .authMode) ?? .sshKey
         privateKeyPath = try c.decodeIfPresent(String.self, forKey: .privateKeyPath) ?? ""
         let decodedSocks = try c.decodeIfPresent(Int.self, forKey: .socksPort) ?? 1088
