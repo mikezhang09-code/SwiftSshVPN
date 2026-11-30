@@ -1908,11 +1908,19 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             Task { @MainActor in
                 // Ignore late stats tasks queued by a previous server before stop()/rebind.
                 guard let self, let expected = serverRef.value, self.socksServer === expected else { return }
-                self.activeConnections = conns
                 // Counters are offset so a listener rebind during reconnect does not appear
                 // to the user as the session's totals resetting to zero.
-                self.bytesSent = self.trafficBaseTx &+ tx
-                self.bytesReceived = self.trafficBaseRx &+ rx
+                let nextTx = self.trafficBaseTx &+ tx
+                let nextRx = self.trafficBaseRx &+ rx
+                if self.activeConnections != conns {
+                    self.activeConnections = conns
+                }
+                if self.bytesSent != nextTx {
+                    self.bytesSent = nextTx
+                }
+                if self.bytesReceived != nextRx {
+                    self.bytesReceived = nextRx
+                }
             }
         }
         serverRef.value = server
@@ -2636,6 +2644,27 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
     }
 
+    nonisolated static func updatedThroughputSamples(
+        _ current: [ThroughputSample],
+        txBytesPerSec: Double,
+        rxBytesPerSec: Double,
+        timestamp: Date = Date(),
+        maxSamples: Int = 45
+    ) -> [ThroughputSample]? {
+        if txBytesPerSec == 0,
+           rxBytesPerSec == 0,
+           current.count >= 2,
+           current.allSatisfy({ $0.txBytesPerSec == 0 && $0.rxBytesPerSec == 0 }) {
+            return nil
+        }
+        var next = current
+        next.append(ThroughputSample(timestamp: timestamp, txBytesPerSec: txBytesPerSec, rxBytesPerSec: rxBytesPerSec))
+        if next.count > maxSamples {
+            next.removeFirst(next.count - maxSamples)
+        }
+        return next
+    }
+
     private func startThroughputSampler() {
         throughputTimer?.invalidate()
         lastSampledTx = bytesSent
@@ -2649,18 +2678,31 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 let rxDelta = self.bytesReceived >= self.lastSampledRx ? Double(self.bytesReceived - self.lastSampledRx) : 0
                 self.lastSampledTx = self.bytesSent
                 self.lastSampledRx = self.bytesReceived
-                self.currentTxRateBps = txDelta
-                self.currentRxRateBps = rxDelta
-                self.throughputSamples.append(ThroughputSample(timestamp: Date(), txBytesPerSec: txDelta, rxBytesPerSec: rxDelta))
-                if self.throughputSamples.count > 45 {
-                    self.throughputSamples.removeFirst(self.throughputSamples.count - 45)
+                if self.currentTxRateBps != txDelta {
+                    self.currentTxRateBps = txDelta
                 }
-                self.runtimeMetrics = self.metricsCollector.buildSnapshot(
+                if self.currentRxRateBps != rxDelta {
+                    self.currentRxRateBps = rxDelta
+                }
+                if let nextSamples = Self.updatedThroughputSamples(
+                    self.throughputSamples,
+                    txBytesPerSec: txDelta,
+                    rxBytesPerSec: rxDelta
+                ) {
+                    self.throughputSamples = nextSamples
+                }
+                let nextMetrics = self.metricsCollector.buildSnapshot(
                     bytesSent: self.bytesSent,
                     bytesReceived: self.bytesReceived,
                     workers: self.currentWorkerMetricSnapshots()
                 )
-                self.diagnosticEvents = self.eventBuffer.snapshot()
+                if self.runtimeMetrics != nextMetrics {
+                    self.runtimeMetrics = nextMetrics
+                }
+                let nextEvents = self.eventBuffer.snapshot()
+                if self.diagnosticEvents != nextEvents {
+                    self.diagnosticEvents = nextEvents
+                }
                 if self.state.isConnected,
                    !self.isReconnecting,
                    !self.isRefreshingPool,

@@ -534,4 +534,24 @@ final class TunnelSupervisorTests: XCTestCase {
         )
         XCTAssertLessThan(abortTracker.completed.count, 10)
     }
+
+    func testUpdatedThroughputSamplesSkipsIdleZeroChurn() {
+        var samples: [ThroughputSample] = []
+        samples = VPNManager.updatedThroughputSamples(samples, txBytesPerSec: 0, rxBytesPerSec: 0) ?? samples
+        XCTAssertEqual(samples.count, 1)
+        samples = VPNManager.updatedThroughputSamples(samples, txBytesPerSec: 0, rxBytesPerSec: 0) ?? samples
+        XCTAssertEqual(samples.count, 2)
+
+        // Once flat at zero (>=2 zero samples), further idle ticks must return nil to skip SwiftUI redraws.
+        XCTAssertNil(VPNManager.updatedThroughputSamples(samples, txBytesPerSec: 0, rxBytesPerSec: 0))
+
+        // Active traffic appends and respects maxSamples, and zeroes keep shifting until flat again.
+        samples = VPNManager.updatedThroughputSamples(samples, txBytesPerSec: 1024, rxBytesPerSec: 2048, maxSamples: 3) ?? samples
+        XCTAssertEqual(samples.count, 3)
+        XCTAssertNotNil(VPNManager.updatedThroughputSamples(samples, txBytesPerSec: 0, rxBytesPerSec: 0, maxSamples: 3))
+        samples = VPNManager.updatedThroughputSamples(samples, txBytesPerSec: 0, rxBytesPerSec: 0, maxSamples: 3) ?? samples
+        samples = VPNManager.updatedThroughputSamples(samples, txBytesPerSec: 0, rxBytesPerSec: 0, maxSamples: 3) ?? samples
+        samples = VPNManager.updatedThroughputSamples(samples, txBytesPerSec: 0, rxBytesPerSec: 0, maxSamples: 3) ?? samples
+        XCTAssertNil(VPNManager.updatedThroughputSamples(samples, txBytesPerSec: 0, rxBytesPerSec: 0, maxSamples: 3))
+    }
 }

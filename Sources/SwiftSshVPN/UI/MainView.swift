@@ -126,13 +126,15 @@ struct MainView: View {
                 .labelsHidden()
 
                 ZStack {
-                    logPanel
-                        .opacity(detailTab == .logs ? 1 : 0)
-                        .allowsHitTesting(detailTab == .logs)
-
-                    diagnosticsPanel
-                        .opacity(detailTab == .diagnostics ? 1 : 0)
-                        .allowsHitTesting(detailTab == .diagnostics)
+                    // Only keep SocksBrowserView mounted off-tab so its WKWebView session survives tab switches;
+                    // stateless tabs render conditionally to avoid redundant hidden AppKit layout passes.
+                    if detailTab == .logs {
+                        logPanel
+                    } else if detailTab == .diagnostics {
+                        diagnosticsPanel
+                    } else if detailTab == .forwards {
+                        PortForwardsView(store: store, vpn: vpn)
+                    }
 
                     SocksBrowserView(
                         vpn: vpn,
@@ -140,10 +142,6 @@ struct MainView: View {
                     )
                     .opacity(detailTab == .browser ? 1 : 0)
                     .allowsHitTesting(detailTab == .browser)
-
-                    PortForwardsView(store: store, vpn: vpn)
-                        .opacity(detailTab == .forwards ? 1 : 0)
-                        .allowsHitTesting(detailTab == .forwards)
                 }
             }
             .padding()
