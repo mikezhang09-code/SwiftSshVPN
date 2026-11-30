@@ -414,6 +414,18 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertTrue(VPNManager.isWebsiteHttpStatusReachable(403))
         XCTAssertFalse(VPNManager.isWebsiteHttpStatusReachable(502))
 
+        let cf310 = NSError(domain: kCFErrorDomainCFNetwork as String, code: 310, userInfo: nil)
+        XCTAssertEqual(
+            VPNManager.formatWebsiteDiagnosticError(cf310),
+            "SOCKS5/TLS handshake failed or timed out (CFNetwork 310)"
+        )
+        let timedOut = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorTimedOut,
+            userInfo: [NSLocalizedDescriptionKey: "The request timed out."]
+        )
+        XCTAssertEqual(VPNManager.formatWebsiteDiagnosticError(timedOut), "The request timed out.")
+
         let checks = [
             WebsiteCheckResult(host: "google.com", label: "Google", status: .reachable, httpStatusCode: 301, latencyMs: 88, detail: "HTTP 301 · 88ms"),
             WebsiteCheckResult(host: "chatgpt.com", label: "ChatGPT", status: .failed, httpStatusCode: nil, latencyMs: 6000, detail: "Timed out")
@@ -458,5 +470,68 @@ final class TunnelSupervisorTests: XCTestCase {
         pool.recordUpstreamProgress(on: 5301)
         XCTAssertFalse(pool.isQuarantined(5301, now: t0))
         XCTAssertEqual(pool.workerHealth(on: 5301)?.consecutiveStalls, 0)
+    }
+
+    @MainActor
+    func testRunBoundedDiagnosticProbesCapsConcurrencyAndStopsWhenCancelled() async {
+        final class Tracker: @unchecked Sendable {
+            private let lock = NSLock()
+            private var inFlight = 0
+            private(set) var maxObserved = 0
+            private(set) var completed: [Int] = []
+
+            func enter() {
+                lock.lock()
+                inFlight += 1
+                maxObserved = max(maxObserved, inFlight)
+                lock.unlock()
+            }
+
+            func exit(value: Int) {
+                lock.lock()
+                inFlight -= 1
+                completed.append(value)
+                lock.unlock()
+            }
+        }
+
+        let fullTracker = Tracker()
+        var received: [Int] = []
+        await VPNManager.runBoundedDiagnosticProbes(
+            targets: Array(1...10),
+            maxConcurrency: VPNManager.maxWebsiteDiagnosticConcurrency,
+            probe: { item in
+                fullTracker.enter()
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                fullTracker.exit(value: item)
+                return item
+            },
+            onResult: { item in
+                received.append(item)
+                return true
+            }
+        )
+        XCTAssertEqual(VPNManager.maxWebsiteDiagnosticConcurrency, 3)
+        XCTAssertLessThanOrEqual(fullTracker.maxObserved, 3)
+        XCTAssertEqual(Set(received), Set(1...10))
+
+        // When onResult returns false early, remaining queued targets must not be launched.
+        let abortTracker = Tracker()
+        var abortedCount = 0
+        await VPNManager.runBoundedDiagnosticProbes(
+            targets: Array(1...10),
+            maxConcurrency: 3,
+            probe: { item in
+                abortTracker.enter()
+                try? await Task.sleep(nanoseconds: 25_000_000)
+                abortTracker.exit(value: item)
+                return item
+            },
+            onResult: { _ in
+                abortedCount += 1
+                return abortedCount < 2
+            }
+        )
+        XCTAssertLessThan(abortTracker.completed.count, 10)
     }
 }

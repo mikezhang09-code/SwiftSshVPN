@@ -2446,8 +2446,47 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         return lower
     }
 
+    nonisolated static let maxWebsiteDiagnosticConcurrency = 3
+
     nonisolated static func isWebsiteHttpStatusReachable(_ statusCode: Int) -> Bool {
         (200...499).contains(statusCode)
+    }
+
+    nonisolated static func formatWebsiteDiagnosticError(_ error: Error) -> String {
+        let nsError = error as NSError
+        if nsError.domain == (kCFErrorDomainCFNetwork as String), nsError.code == 310 {
+            return "SOCKS5/TLS handshake failed or timed out (CFNetwork 310)"
+        }
+        return error.localizedDescription
+    }
+
+    static func runBoundedDiagnosticProbes<Target: Sendable, Result: Sendable>(
+        targets: [Target],
+        maxConcurrency: Int = maxWebsiteDiagnosticConcurrency,
+        probe: @escaping @Sendable (Target) async -> Result,
+        onResult: (Result) -> Bool
+    ) async {
+        guard !targets.isEmpty else { return }
+        let limit = max(1, min(maxConcurrency, targets.count))
+        var nextIndex = 0
+        await withTaskGroup(of: Result.self) { group in
+            while nextIndex < limit {
+                let target = targets[nextIndex]
+                nextIndex += 1
+                group.addTask { await probe(target) }
+            }
+            for await result in group {
+                guard onResult(result) else {
+                    group.cancelAll()
+                    return
+                }
+                if nextIndex < targets.count {
+                    let target = targets[nextIndex]
+                    nextIndex += 1
+                    group.addTask { await probe(target) }
+                }
+            }
+        }
     }
 
     private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -2490,7 +2529,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             guard let self else { return }
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 10.0
-            config.timeoutIntervalForResource = 12.0
+            config.timeoutIntervalForResource = 15.0
             config.httpShouldSetCookies = false
             config.urlCache = nil
             config.connectionProxyDictionary = [
@@ -2502,19 +2541,21 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
             defer { session.invalidateAndCancel() }
 
-            await withTaskGroup(of: WebsiteCheckResult.self) { group in
-                for target in targets {
-                    group.addTask {
-                        await Self.probeHttpsWebsite(target: target, session: session)
-                    }
-                }
-                for await res in group {
-                    guard self.connectionAttemptId == attemptId else { return }
+            // Cap concurrent HTTPS probes so diagnostics do not self-congest high-RTT SSH workers.
+            await Self.runBoundedDiagnosticProbes(
+                targets: targets,
+                maxConcurrency: Self.maxWebsiteDiagnosticConcurrency,
+                probe: { target in
+                    await Self.probeHttpsWebsite(target: target, session: session)
+                },
+                onResult: { res in
+                    guard self.connectionAttemptId == attemptId else { return false }
                     if let idx = self.websiteCheckResults.firstIndex(where: { $0.host == res.host }) {
                         self.websiteCheckResults[idx] = res
                     }
+                    return true
                 }
-            }
+            )
 
             guard self.connectionAttemptId == attemptId else { return }
             self.isTestingWebsites = false
@@ -2590,7 +2631,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 status: .failed,
                 httpStatusCode: nil,
                 latencyMs: elapsedMs,
-                detail: "\(error.localizedDescription)"
+                detail: Self.formatWebsiteDiagnosticError(error)
             )
         }
     }
