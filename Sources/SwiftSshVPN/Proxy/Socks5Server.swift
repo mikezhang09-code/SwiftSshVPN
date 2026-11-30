@@ -845,7 +845,7 @@ private final class DnsTcpPool: @unchecked Sendable {
         }
     }
 
-    func query(host: String, query: Data, attempt: Int = 0, completion: @escaping (Data?) -> Void) {
+    func query(host: String, query: Data, excludingPort: UInt16? = nil, attempt: Int = 0, completion: @escaping (Data?) -> Void) {
         queue.async { [weak self] in
             guard let self, !self.stopped else {
                 completion(nil)
@@ -862,6 +862,9 @@ private final class DnsTcpPool: @unchecked Sendable {
                     conn.close(reason: "idle refresh")
                     return false
                 }
+                if let excludingPort, conn.socksPort == excludingPort {
+                    return false
+                }
                 return true
             }
 
@@ -870,7 +873,7 @@ private final class DnsTcpPool: @unchecked Sendable {
                leastLoaded.activeQueryCount < Self.maxInFlightBeforeScale || list.count >= Self.maxConnectionsPerHost {
                 conn = leastLoaded
             } else {
-                guard let socksPort = pool.dnsPort() else {
+                guard let socksPort = pool.dnsPort(excluding: excludingPort) else {
                     self.pools[host] = list
                     completion(nil)
                     return
@@ -883,9 +886,18 @@ private final class DnsTcpPool: @unchecked Sendable {
                 list.append(created)
                 conn = created
             }
-            self.pools[host] = list
+            if excludingPort == nil {
+                self.pools[host] = list
+            } else {
+                var fullList = (self.pools[host] ?? []).filter { !$0.isClosed }
+                if !fullList.contains(where: { $0 === conn }) {
+                    fullList.append(conn)
+                }
+                self.pools[host] = fullList
+            }
 
             let startNs = DispatchTime.now().uptimeNanoseconds
+            let usedWorkerPort = conn.socksPort
             conn.enqueue(query: query) { [weak self] result in
                 guard let self else {
                     completion(nil)
@@ -911,7 +923,7 @@ private final class DnsTcpPool: @unchecked Sendable {
                         let fallbackHost = self.resolverHealth.selectResolver(preferredHint: nil, excluding: host)
                             ?? self.dnsServers.first(where: { $0 != host })
                             ?? (host == "1.1.1.1" ? "8.8.8.8" : "1.1.1.1")
-                        self.query(host: fallbackHost, query: query, attempt: attempt + 1, completion: completion)
+                        self.query(host: fallbackHost, query: query, excludingPort: usedWorkerPort, attempt: attempt + 1, completion: completion)
                     } else {
                         completion(nil)
                     }
@@ -940,7 +952,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
     }
 
     private let host: String
-    private let socksPort: UInt16
+    let socksPort: UInt16
     private let pool: OpenSshPortPool
     private let queue: DispatchQueue
     private let onTrace: (String) -> Void
@@ -1075,6 +1087,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
             let quietForNs = now &- self.lastRxNs
             item.completion(.failure(retryable: true))
             if quietForNs >= 2_500_000_000 {
+                self.pool.recordPostConnectStall(on: self.socksPort)
                 self.close(reason: "DNS TCP stalled (\(quietForNs / 1_000_000)ms without upstream rx)", retryable: true)
             } else {
                 self.onTrace("[DNS] query \(wireId) on \(self.host):53 timed out after 2500ms (conn active); failing over")
@@ -1112,6 +1125,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
                 let now = DispatchTime.now().uptimeNanoseconds
                 lastActivityNs = now
                 lastRxNs = now
+                pool.recordUpstreamProgress(on: socksPort)
                 rxBuffer.append(contentsOf: rxScratch[0..<n])
                 drainFrames()
             } else if n == 0 {
@@ -1499,6 +1513,11 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private var clientReadEOF = false
     private var holdsIPv6Probe = false
     private var flowLease: PoolFlowLease?
+    private weak var openSshPool: OpenSshPortPool?
+    private var openSshRelayPort: UInt16?
+    private var relayStartedNs: UInt64 = 0
+    private var relaySentAnyByte = false
+    private var relayReceivedAnyByte = false
 
     private var dialStream: PosixStream?
     private var relay: PosixRelay?
@@ -1704,12 +1723,13 @@ private final class Socks5TcpConnection: @unchecked Sendable {
             return
         }
 
+        let dialTimeout: TimeInterval = (attempt == 0 && pool.count > 1) ? 3.0 : 7.0
         dialStream = Socks5Dialer.dialPosix(
             to: host,
             port: port,
             viaSocksPort: upPort,
             queue: queue,
-            timeoutSeconds: 8.0
+            timeoutSeconds: dialTimeout
         ) { [weak self] result in
             guard let self else { return }
             self.dialStream = nil
@@ -1727,6 +1747,14 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                 self.phase = .relaying
                 pool.recordDialSuccess(on: upPort)
                 self.flowLease = pool.beginFlow(on: upPort)
+                self.openSshPool = pool
+                self.openSshRelayPort = upPort
+                self.relayStartedNs = DispatchTime.now().uptimeNanoseconds
+                self.relaySentAnyByte = !self.rxBuffer.isEmpty
+                self.relayReceivedAnyByte = !leftover.isEmpty
+                if !leftover.isEmpty {
+                    pool.recordUpstreamProgress(on: upPort)
+                }
                 var clientHead: [UInt8] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
                 if !leftover.isEmpty {
                     self.onTraffic(0, UInt64(leftover.count))
@@ -1753,7 +1781,15 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                     client: self.clientStream,
                     upstream: upstream,
                     onBytes: { [weak self] sent, received in
-                        self?.onTraffic(UInt64(sent), UInt64(received))
+                        guard let self else { return }
+                        if sent > 0 {
+                            self.relaySentAnyByte = true
+                        }
+                        if received > 0, !self.relayReceivedAnyByte {
+                            self.relayReceivedAnyByte = true
+                            pool.recordUpstreamProgress(on: upPort)
+                        }
+                        self.onTraffic(UInt64(sent), UInt64(received))
                     },
                     onClose: { [weak self] in
                         self?.closeOnQueue()
@@ -1938,6 +1974,16 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private func closeOnQueue() {
         guard phase != .closed else { return }
         phase = .closed
+        if let pool = openSshPool,
+           let upPort = openSshRelayPort,
+           relaySentAnyByte,
+           !relayReceivedAnyByte,
+           relayStartedNs > 0,
+           (DispatchTime.now().uptimeNanoseconds &- relayStartedNs) >= 2_000_000_000 {
+            pool.recordPostConnectStall(on: upPort)
+        }
+        openSshPool = nil
+        openSshRelayPort = nil
         if holdsIPv6Probe {
             holdsIPv6Probe = false
             ipv6Capability.releaseProbeIfCancelled()

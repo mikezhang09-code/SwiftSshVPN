@@ -432,4 +432,31 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertTrue(json.contains("\"websiteChecks\""))
         XCTAssertTrue(json.contains("\"chatgpt.com\""))
     }
+
+    func testPortPoolDeprioritizesStalledWorkersAndExcludesOnDnsRetry() {
+        let t0 = Date()
+        let pool = OpenSshPortPool(ports: [5301, 5302])
+
+        // Worker 5302 is busy with 1 healthy flow while 5301 has 0 active flows,
+        // yet after 5301 suffers a post-CONNECT stall, nextPort() must steer traffic to 5302.
+        let healthyLease = pool.beginFlow(on: 5302)
+        defer { healthyLease.end() }
+        pool.recordPostConnectStall(on: 5301, now: t0)
+
+        for _ in 0..<5 {
+            XCTAssertEqual(pool.nextPort(now: t0), 5302)
+        }
+        XCTAssertEqual(pool.dnsPort(now: t0), 5302)
+        XCTAssertEqual(pool.dnsPort(excluding: 5302, now: t0), 5301)
+
+        // Two more post-CONNECT stalls quarantine 5301 cleanly.
+        pool.recordPostConnectStall(on: 5301, now: t0)
+        pool.recordPostConnectStall(on: 5301, now: t0)
+        XCTAssertTrue(pool.isQuarantined(5301, now: t0))
+
+        // Upstream bytes arriving recover worker 5301.
+        pool.recordUpstreamProgress(on: 5301)
+        XCTAssertFalse(pool.isQuarantined(5301, now: t0))
+        XCTAssertEqual(pool.workerHealth(on: 5301)?.consecutiveStalls, 0)
+    }
 }

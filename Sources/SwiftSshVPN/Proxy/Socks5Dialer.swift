@@ -98,6 +98,7 @@ final class OpenSshPortPool: @unchecked Sendable {
     struct WorkerHealth: Equatable {
         var consecutiveFailures = 0
         var consecutiveTimeouts = 0
+        var consecutiveStalls = 0
         var lastFailureAt: Date?
         var dials: UInt64 = 0
         var failures: UInt64 = 0
@@ -149,11 +150,14 @@ final class OpenSshPortPool: @unchecked Sendable {
             let count = usable.count
             let start = nextIndex % count
             var bestPort = usable[start]
+            var bestPenalty = workerPenaltyLocked(bestPort, now: now)
             var bestLoad = activeFlows[bestPort, default: 0]
             for offset in 1..<count {
                 let candidate = usable[(start + offset) % count]
+                let penalty = workerPenaltyLocked(candidate, now: now)
                 let load = activeFlows[candidate, default: 0]
-                if load < bestLoad {
+                if penalty < bestPenalty || (penalty == bestPenalty && load < bestLoad) {
+                    bestPenalty = penalty
                     bestLoad = load
                     bestPort = candidate
                 }
@@ -164,9 +168,18 @@ final class OpenSshPortPool: @unchecked Sendable {
     }
 
     /// Caller must hold `lock`.
+    private func workerPenaltyLocked(_ port: UInt16, now: Date) -> Int {
+        guard let h = health[port] else { return 0 }
+        if let last = h.lastFailureAt, now.timeIntervalSince(last) >= Self.quarantineSeconds {
+            return 0
+        }
+        return (h.consecutiveFailures * 10) + (h.consecutiveStalls * 4) + h.consecutiveTimeouts
+    }
+
+    /// Caller must hold `lock`.
     private func isQuarantinedLocked(_ port: UInt16, now: Date) -> Bool {
         guard let h = health[port],
-              h.consecutiveFailures >= Self.dialFailureThreshold,
+              (h.consecutiveFailures >= Self.dialFailureThreshold || h.consecutiveStalls >= Self.dialFailureThreshold),
               let last = h.lastFailureAt else {
             return false
         }
@@ -207,6 +220,30 @@ final class OpenSshPortPool: @unchecked Sendable {
         }
     }
 
+    /// Records that a post-CONNECT flow received at least one upstream byte, clearing stall suspicion.
+    func recordUpstreamProgress(on port: UInt16) {
+        lock.withLock {
+            guard var h = health[port] else { return }
+            h.consecutiveFailures = 0
+            h.consecutiveTimeouts = 0
+            h.consecutiveStalls = 0
+            h.lastFailureAt = nil
+            health[port] = h
+        }
+    }
+
+    /// Records that a connection sent client data after SOCKS5 `CONNECT` succeeded, then stalled
+    /// without receiving a single upstream byte (a classic blackholed OpenSSH `-D` worker).
+    func recordPostConnectStall(on port: UInt16, now: Date = Date()) {
+        lock.withLock {
+            guard var h = health[port] else { return }
+            h.failures &+= 1
+            h.consecutiveStalls += 1
+            h.lastFailureAt = now
+            health[port] = h
+        }
+    }
+
     func recordDialFailure(on port: UInt16, now: Date = Date()) {
         _ = recordDialFailure(on: port, kind: .localWorkerFailure, now: now)
     }
@@ -234,6 +271,7 @@ final class OpenSshPortPool: @unchecked Sendable {
                 h.dials &+= 1
                 h.failures &+= 1
                 h.consecutiveTimeouts += 1
+                h.lastFailureAt = now
             case .localWorkerFailure, .socksProtocolFailure:
                 h.dials &+= 1
                 h.failures &+= 1
@@ -262,25 +300,33 @@ final class OpenSshPortPool: @unchecked Sendable {
     }
 
     /// Returns `true` when every worker is either quarantined or has accumulated `dialFailureThreshold`
-    /// consecutive ambiguous timeouts without a healthy dial or remote rejection in between.
+    /// consecutive timeouts/stalls without a healthy response in between.
     func areAllWorkersSuspectingBlackhole(now: Date = Date()) -> Bool {
         lock.withLock {
             !ports.isEmpty && ports.allSatisfy { port in
                 isQuarantinedLocked(port, now: now)
-                    || (health[port]?.consecutiveTimeouts ?? 0) >= Self.dialFailureThreshold
+                    || ((health[port]?.consecutiveTimeouts ?? 0) + (health[port]?.consecutiveStalls ?? 0)) >= Self.dialFailureThreshold
             }
         }
     }
 
     /// Chooses a worker for DNS queries by health and load rather than pinning pool index 1.
-    /// Quarantined workers are avoided unless every worker is unhealthy; among equally idle healthy
-    /// workers, non-primary indices still win tie-breaks to stay clear of primary bulk setup work.
-    func dnsPort(now: Date = Date()) -> UInt16? {
+    /// Quarantined/stalled workers are avoided unless every worker is unhealthy; among equally
+    /// healthy idle workers, non-primary indices win tie-breaks away from bulk primary traffic.
+    func dnsPort(excluding excluded: UInt16? = nil, now: Date = Date()) -> UInt16? {
         lock.withLock {
             guard !ports.isEmpty else { return nil }
-            let healthy = ports.filter { !isQuarantinedLocked($0, now: now) }
-            let candidates = healthy.isEmpty ? ports : healthy
+            let basePool = {
+                guard let excluded else { return ports }
+                let filtered = ports.filter { $0 != excluded }
+                return filtered.isEmpty ? ports : filtered
+            }()
+            let healthy = basePool.filter { !isQuarantinedLocked($0, now: now) }
+            let candidates = healthy.isEmpty ? basePool : healthy
             return candidates.min { lhs, rhs in
+                let lhsPenalty = workerPenaltyLocked(lhs, now: now)
+                let rhsPenalty = workerPenaltyLocked(rhs, now: now)
+                if lhsPenalty != rhsPenalty { return lhsPenalty < rhsPenalty }
                 let lhsLoad = activeFlows[lhs, default: 0]
                 let rhsLoad = activeFlows[rhs, default: 0]
                 if lhsLoad != rhsLoad { return lhsLoad < rhsLoad }

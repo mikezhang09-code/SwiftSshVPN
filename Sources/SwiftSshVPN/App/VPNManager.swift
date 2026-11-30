@@ -2489,8 +2489,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 6.0
-            config.timeoutIntervalForResource = 7.0
+            config.timeoutIntervalForRequest = 10.0
+            config.timeoutIntervalForResource = 12.0
             config.httpShouldSetCookies = false
             config.urlCache = nil
             config.connectionProxyDictionary = [
@@ -2545,7 +2545,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 detail: "Invalid URL"
             )
         }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10.0)
         request.httpMethod = "HEAD"
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
 
