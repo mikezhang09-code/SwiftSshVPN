@@ -101,18 +101,8 @@ final class TunnelHelperClient: @unchecked Sendable {
         return .installedAndCurrent
     }
 
-    static func installOrUpdateDaemon() async throws {
-        guard let helperExe = findResource(named: "SwiftSshVPNHelper"),
-              let hevBin = findResource(named: "hev-socks5-tunnel"),
-              let helperSh = findResource(named: "vpn-helper.sh") else {
-            throw NSError(
-                domain: "TunnelHelperClient",
-                code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Bundled SwiftSshVPNHelper, hev-socks5-tunnel, or vpn-helper.sh not found"]
-            )
-        }
-
-        let plistContent = """
+    static func daemonPlistContent() -> String {
+        """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
         <plist version="1.0">
@@ -128,6 +118,8 @@ final class TunnelHelperClient: @unchecked Sendable {
             <true/>
             <key>KeepAlive</key>
             <true/>
+            <key>ThrottleInterval</key>
+            <integer>1</integer>
             <key>StandardOutPath</key>
             <string>/var/log/swiftsshvpn-helper.log</string>
             <key>StandardErrorPath</key>
@@ -135,6 +127,53 @@ final class TunnelHelperClient: @unchecked Sendable {
         </dict>
         </plist>
         """
+    }
+
+    static func installShellCommand(
+        helperExePath: String,
+        hevBinPath: String,
+        helperShPath: String,
+        authPath: String,
+        plistTempPath: String
+    ) -> String {
+        let authInstallPath = "\(installDir)/\(HelperAuthorization.recordFileName)"
+        return """
+        /bin/launchctl bootout system/\(daemonLabel) >/dev/null 2>&1 || true; \
+        for _ in $(seq 1 30); do \
+            /bin/launchctl print system/\(daemonLabel) >/dev/null 2>&1 || break; \
+            /bin/sleep 0.1; \
+        done; \
+        /bin/rm -f \(shellEscape(socketPath)) && \
+        /bin/mkdir -p \(shellEscape(installDir)) && \
+        /bin/chmod 755 \(shellEscape(installDir)) && \
+        /usr/sbin/chown root:wheel \(shellEscape(installDir)) && \
+        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(helperExePath)) \(shellEscape("\(installDir)/SwiftSshVPNHelper")) && \
+        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(hevBinPath)) \(shellEscape("\(installDir)/hev-socks5-tunnel")) && \
+        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(helperShPath)) \(shellEscape("\(installDir)/vpn-helper.sh")) && \
+        /usr/bin/install -m 644 -o root -g wheel \(shellEscape(authPath)) \(shellEscape(authInstallPath)) && \
+        /usr/bin/install -m 644 -o root -g wheel \(shellEscape(plistTempPath)) \(shellEscape(plistPath)) && \
+        /bin/launchctl enable system/\(daemonLabel) >/dev/null 2>&1 || true; \
+        bootstrapped=0; \
+        for _ in 1 2 3; do \
+            if /bin/launchctl bootstrap system \(shellEscape(plistPath)); then bootstrapped=1; break; fi; \
+            /bin/sleep 0.5; \
+        done; \
+        [ "$bootstrapped" -eq 1 ]
+        """
+    }
+
+    static func installOrUpdateDaemon() async throws {
+        guard let helperExe = findResource(named: "SwiftSshVPNHelper"),
+              let hevBin = findResource(named: "hev-socks5-tunnel"),
+              let helperSh = findResource(named: "vpn-helper.sh") else {
+            throw NSError(
+                domain: "TunnelHelperClient",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Bundled SwiftSshVPNHelper, hev-socks5-tunnel, or vpn-helper.sh not found"]
+            )
+        }
+
+        let plistContent = daemonPlistContent()
 
         let tmpPlist = FileManager.default.temporaryDirectory
             .appendingPathComponent("com.swiftsshvpn.helper.\(UUID().uuidString.prefix(6)).plist")
@@ -147,36 +186,31 @@ final class TunnelHelperClient: @unchecked Sendable {
             .appendingPathComponent("com.swiftsshvpn.helper.auth.\(UUID().uuidString.prefix(6)).json")
         try HelperAuthorization.encode(authRecord).write(to: tmpAuth, options: .atomic)
         defer { try? FileManager.default.removeItem(at: tmpAuth) }
-        let authInstallPath = "\(installDir)/\(HelperAuthorization.recordFileName)"
 
-        let shellCmd = """
-        /bin/launchctl bootout system/\(daemonLabel) >/dev/null 2>&1 || true; \
-        /bin/mkdir -p \(shellEscape(installDir)) && \
-        /bin/chmod 755 \(shellEscape(installDir)) && \
-        /usr/sbin/chown root:wheel \(shellEscape(installDir)) && \
-        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(helperExe.path)) \(shellEscape("\(installDir)/SwiftSshVPNHelper")) && \
-        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(hevBin.path)) \(shellEscape("\(installDir)/hev-socks5-tunnel")) && \
-        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(helperSh.path)) \(shellEscape("\(installDir)/vpn-helper.sh")) && \
-        /usr/bin/install -m 644 -o root -g wheel \(shellEscape(tmpAuth.path)) \(shellEscape(authInstallPath)) && \
-        /usr/bin/install -m 644 -o root -g wheel \(shellEscape(tmpPlist.path)) \(shellEscape(plistPath)) && \
-        /bin/launchctl bootstrap system \(shellEscape(plistPath)) && \
-        /bin/launchctl kickstart -k system/\(daemonLabel)
-        """
+        let shellCmd = installShellCommand(
+            helperExePath: helperExe.path,
+            hevBinPath: hevBin.path,
+            helperShPath: helperSh.path,
+            authPath: tmpAuth.path,
+            plistTempPath: tmpPlist.path
+        )
 
         let appleScript = "do shell script \"\(appleScriptEscape(shellCmd))\" with administrator privileges"
         try await runOsascript(appleScript)
 
-        let deadline = Date().addingTimeInterval(5.0)
+        let deadline = Date().addingTimeInterval(10.0)
+        var lastStatus = daemonStatus()
         while Date() < deadline {
-            if daemonStatus().isReady {
+            if lastStatus.isReady {
                 return
             }
             try await Task.sleep(nanoseconds: 100_000_000)
+            lastStatus = daemonStatus()
         }
         throw NSError(
             domain: "TunnelHelperClient",
             code: 5,
-            userInfo: [NSLocalizedDescriptionKey: "Privileged helper installed but did not respond on socket"]
+            userInfo: [NSLocalizedDescriptionKey: "Privileged helper installed but did not respond as ready (\(lastStatus.label))"]
         )
     }
 

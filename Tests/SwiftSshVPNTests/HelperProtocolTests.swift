@@ -80,6 +80,26 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertNil(TunnelHelperClient.parseNetworkRefreshFingerprint(from: "[helper] starting utun"))
     }
 
+    func testDaemonPlistAndInstallCommandAvoidLaunchdThrottle() {
+        let plist = TunnelHelperClient.daemonPlistContent()
+        XCTAssertTrue(plist.contains("<key>ThrottleInterval</key>"))
+        XCTAssertTrue(plist.contains("<integer>1</integer>"))
+        XCTAssertTrue(plist.contains("<key>RunAtLoad</key>"))
+
+        let cmd = TunnelHelperClient.installShellCommand(
+            helperExePath: "/tmp/helper",
+            hevBinPath: "/tmp/hev",
+            helperShPath: "/tmp/vpn.sh",
+            authPath: "/tmp/auth.json",
+            plistTempPath: "/tmp/helper.plist"
+        )
+        XCTAssertTrue(cmd.contains("/bin/launchctl bootout system/\(TunnelHelperClient.daemonLabel)"))
+        XCTAssertTrue(cmd.contains("/bin/launchctl print system/\(TunnelHelperClient.daemonLabel)"))
+        XCTAssertTrue(cmd.contains("/bin/rm -f '\(TunnelHelperClient.socketPath)'"))
+        XCTAssertTrue(cmd.contains("/bin/launchctl bootstrap system"))
+        XCTAssertFalse(cmd.contains("kickstart -k"))
+    }
+
     func testUnixSocketHelperProtocolRoundTripStartPollStop() throws {
         // Exercises info, version rejection, start, poll, run-ID isolation, and stop over AF_UNIX.
         let sockPath = NSTemporaryDirectory() + "swiftsshvpn-test-\(UUID().uuidString.prefix(8)).sock"
