@@ -10,6 +10,9 @@ private let socketPath = "/var/run/com.swiftsshvpn.helper.sock"
 private let runRootDir = "/var/run/swiftsshvpn"
 private let pfTokenFilePath = "\(runRootDir)/pf_killswitch.token"
 private let authorizedClientPath = "\(helperInstallDir)/\(HelperAuthorization.recordFileName)"
+/// Serializes all mutating lifecycle & PF operations (`start`, `stop`, `killswitch`) so
+/// overlapping requests cannot interleave teardown, PF rules, and successor startup.
+private let lifecycleQueue = DispatchQueue(label: "com.swiftsshvpn.helper.lifecycle")
 
 private final class HelperDaemonState {
     private let lock = NSLock()
@@ -101,20 +104,28 @@ private final class HelperDaemonState {
     }
 
     @discardableResult
-    func stopActive(expectedRunId: String? = nil) -> HelperStopOutcome {
-        let (matched, dir, proc) = lock.withLock { () -> (Bool, String?, Process?) in
-            guard HelperRunOwnership.stopShouldProceed(requestedRunId: expectedRunId, activeRunId: activeRunId) else {
-                return (false, nil, nil)
+    func stopActive(expectedRunId: String? = nil, preserveKillSwitch: Bool = false) -> HelperStopOutcome {
+        let (matched, previousRunId, dir, proc) = lock.withLock { () -> (Bool, String?, String?, Process?) in
+            let currentId = activeRunId
+            guard HelperRunOwnership.stopShouldProceed(requestedRunId: expectedRunId, activeRunId: currentId) else {
+                return (false, currentId, nil, nil)
             }
             let d = activeRunDir
             let p = activeProcess
             activeRunId = nil
             activeRunDir = nil
             activeProcess = nil
-            return (true, d, p)
+            return (true, currentId, d, p)
         }
+        let shouldDisablePf = HelperRunOwnership.shouldDisableKillSwitchOnStop(
+            requestedRunId: expectedRunId,
+            activeRunId: previousRunId,
+            preserveKillSwitch: preserveKillSwitch
+        )
         guard matched, let dir else {
-            disableSystemKillSwitch()
+            if shouldDisablePf {
+                disableSystemKillSwitch()
+            }
             return .alreadyStopped
         }
 
@@ -145,7 +156,9 @@ private final class HelperDaemonState {
             }
         }
         try? FileManager.default.removeItem(atPath: dir)
-        disableSystemKillSwitch()
+        if shouldDisablePf {
+            disableSystemKillSwitch()
+        }
         return cleanExit ? .stopped : .stopTimedOut("vpn-helper.sh did not report stopped within 3.5s")
     }
 
@@ -377,8 +390,6 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
             return HelperControlResponse(ok: false, error: "Installed helper binaries missing under \(helperInstallDir)")
         }
 
-        _ = state.stopActive()
-
         let runId = (req.runId?.isEmpty == false ? req.runId : nil) ?? UUID().uuidString
         let validatedBypass = (req.bypassCidrs ?? []).compactMap(normalizeCIDR)
         let validatedProxy = (req.proxyCidrs ?? []).compactMap(normalizeCIDR)
@@ -387,63 +398,69 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
             .filter { isValidIP($0) }
         let dnsArg = (validatedDns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : validatedDns).joined(separator: " ")
         let hevConfig = req.hevConfig ?? .default
+        let keepPf = (req.enableSystemKillSwitch == true) || (req.preserveKillSwitch == true)
 
-        do {
-            let runDir = try ensureRootRunDirectory()
-            let bypassFile = "\(runDir)/bypass_cidrs.txt"
-            let proxyFile = "\(runDir)/proxy_cidrs.txt"
-            try validatedBypass.joined(separator: "\n").appending(validatedBypass.isEmpty ? "" : "\n")
-                .write(toFile: bypassFile, atomically: true, encoding: .utf8)
-            try validatedProxy.joined(separator: "\n").appending(validatedProxy.isEmpty ? "" : "\n")
-                .write(toFile: proxyFile, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: bypassFile)
-            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: proxyFile)
+        return lifecycleQueue.sync {
+            _ = state.stopActive(preserveKillSwitch: keepPf)
+            do {
+                let runDir = try ensureRootRunDirectory()
+                let bypassFile = "\(runDir)/bypass_cidrs.txt"
+                let proxyFile = "\(runDir)/proxy_cidrs.txt"
+                try validatedBypass.joined(separator: "\n").appending(validatedBypass.isEmpty ? "" : "\n")
+                    .write(toFile: bypassFile, atomically: true, encoding: .utf8)
+                try validatedProxy.joined(separator: "\n").appending(validatedProxy.isEmpty ? "" : "\n")
+                    .write(toFile: proxyFile, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: bypassFile)
+                try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: proxyFile)
 
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-            proc.arguments = [
-                vpnHelperShPath,
-                hevInstalledPath,
-                "\(socksPort)",
-                vpsIP,
-                runDir,
-                "\(peerPid)",
-                (req.ipv6TcpEnabled ?? true) ? "1" : "0",
-                validatedBypass.isEmpty ? "" : bypassFile,
-                validatedProxy.isEmpty ? "" : proxyFile,
-                dnsArg
-            ]
-            var env = ProcessInfo.processInfo.environment
-            env["HEV_MTU"] = "\(hevConfig.mtu)"
-            env["HEV_MULTI_QUEUE"] = hevConfig.multiQueue ? "true" : "false"
-            env["HEV_TASK_STACK_SIZE"] = "\(hevConfig.taskStackSize)"
-            env["HEV_TCP_BUFFER_SIZE"] = "\(hevConfig.tcpBufferSize)"
-            env["HEV_CONNECT_TIMEOUT"] = "\(hevConfig.connectTimeoutMs)"
-            env["HEV_RW_TIMEOUT"] = "\(hevConfig.readWriteTimeoutMs)"
-            proc.environment = env
-            proc.standardInput = FileHandle.nullDevice
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+                proc.arguments = [
+                    vpnHelperShPath,
+                    hevInstalledPath,
+                    "\(socksPort)",
+                    vpsIP,
+                    runDir,
+                    "\(peerPid)",
+                    (req.ipv6TcpEnabled ?? true) ? "1" : "0",
+                    validatedBypass.isEmpty ? "" : bypassFile,
+                    validatedProxy.isEmpty ? "" : proxyFile,
+                    dnsArg
+                ]
+                var env = ProcessInfo.processInfo.environment
+                env["HEV_MTU"] = "\(hevConfig.mtu)"
+                env["HEV_MULTI_QUEUE"] = hevConfig.multiQueue ? "true" : "false"
+                env["HEV_TASK_STACK_SIZE"] = "\(hevConfig.taskStackSize)"
+                env["HEV_TCP_BUFFER_SIZE"] = "\(hevConfig.tcpBufferSize)"
+                env["HEV_CONNECT_TIMEOUT"] = "\(hevConfig.connectTimeoutMs)"
+                env["HEV_RW_TIMEOUT"] = "\(hevConfig.readWriteTimeoutMs)"
+                proc.environment = env
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
 
-            try proc.run()
-            state.setActive(runId: runId, runDir: runDir, process: proc)
+                try proc.run()
+                state.setActive(runId: runId, runDir: runDir, process: proc)
 
-            if req.enableSystemKillSwitch == true {
-                if let pfErr = state.enableSystemKillSwitch(
-                    vpsIP: vpsIP,
-                    sshPort: req.sshPort ?? 22,
-                    utunInterface: "utun",
-                    bypassCidrs: validatedBypass
-                ) {
-                    _ = state.stopActive(expectedRunId: runId)
-                    return HelperControlResponse(ok: false, error: pfErr, runId: runId)
+                if req.enableSystemKillSwitch == true {
+                    if let pfErr = state.enableSystemKillSwitch(
+                        vpsIP: vpsIP,
+                        sshPort: req.sshPort ?? 22,
+                        utunInterface: "utun",
+                        bypassCidrs: validatedBypass
+                    ) {
+                        _ = state.stopActive(expectedRunId: runId, preserveKillSwitch: true)
+                        return HelperControlResponse(ok: false, error: pfErr, runId: runId)
+                    }
                 }
-            }
 
-            return HelperControlResponse(ok: true, runDir: runDir, runId: runId)
-        } catch {
-            state.disableSystemKillSwitch()
-            return HelperControlResponse(ok: false, error: error.localizedDescription)
+                return HelperControlResponse(ok: true, runDir: runDir, runId: runId)
+            } catch {
+                if !keepPf {
+                    state.disableSystemKillSwitch()
+                }
+                return HelperControlResponse(ok: false, error: error.localizedDescription)
+            }
         }
 
     case "poll":
@@ -469,34 +486,41 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
         return HelperControlResponse(ok: true, runDir: dir, runId: activeRunId, status: status, logDelta: delta, nextOffset: nextOffset)
 
     case "killswitch":
-        if req.block == true {
-            guard let vpsIP = req.vpsIP?.trimmingCharacters(in: .whitespacesAndNewlines), isValidIP(vpsIP) else {
-                return HelperControlResponse(ok: false, error: "Invalid VPS IP for kill switch")
+        return lifecycleQueue.sync {
+            if req.block == true {
+                guard let vpsIP = req.vpsIP?.trimmingCharacters(in: .whitespacesAndNewlines), isValidIP(vpsIP) else {
+                    return HelperControlResponse(ok: false, error: "Invalid VPS IP for kill switch")
+                }
+                let validatedBypass = (req.bypassCidrs ?? []).compactMap(normalizeCIDR)
+                if let err = state.enableSystemKillSwitch(
+                    vpsIP: vpsIP,
+                    sshPort: req.sshPort ?? 22,
+                    utunInterface: "utun",
+                    bypassCidrs: validatedBypass
+                ) {
+                    return HelperControlResponse(ok: false, error: err)
+                }
+                return HelperControlResponse(ok: true, status: "blocking")
+            } else {
+                state.disableSystemKillSwitch()
+                return HelperControlResponse(ok: true, status: "unblocked")
             }
-            let validatedBypass = (req.bypassCidrs ?? []).compactMap(normalizeCIDR)
-            if let err = state.enableSystemKillSwitch(
-                vpsIP: vpsIP,
-                sshPort: req.sshPort ?? 22,
-                utunInterface: "utun",
-                bypassCidrs: validatedBypass
-            ) {
-                return HelperControlResponse(ok: false, error: err)
-            }
-            return HelperControlResponse(ok: true, status: "blocking")
-        } else {
-            state.disableSystemKillSwitch()
-            return HelperControlResponse(ok: true, status: "unblocked")
         }
 
     case "stop":
-        let outcome = state.stopActive(expectedRunId: req.runId)
-        switch outcome {
-        case .stopped:
-            return HelperControlResponse(ok: true, runId: req.runId, status: "stopped")
-        case .alreadyStopped:
-            return HelperControlResponse(ok: true, runId: req.runId, status: "already_stopped")
-        case .stopTimedOut(let reason):
-            return HelperControlResponse(ok: true, error: reason, runId: req.runId, status: "stop_timed_out")
+        return lifecycleQueue.sync {
+            let outcome = state.stopActive(
+                expectedRunId: req.runId,
+                preserveKillSwitch: req.preserveKillSwitch == true
+            )
+            switch outcome {
+            case .stopped:
+                return HelperControlResponse(ok: true, runId: req.runId, status: "stopped")
+            case .alreadyStopped:
+                return HelperControlResponse(ok: true, runId: req.runId, status: "already_stopped")
+            case .stopTimedOut(let reason):
+                return HelperControlResponse(ok: true, error: reason, runId: req.runId, status: "stop_timed_out")
+            }
         }
 
     default:

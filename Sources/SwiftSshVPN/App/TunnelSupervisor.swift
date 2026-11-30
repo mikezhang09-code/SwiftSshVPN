@@ -174,23 +174,28 @@ final class TunnelSupervisor {
     }
 
     /// Installs a freshly launched set of workers (used on refresh or reconnect), retiring
-    /// previous live workers and returning them so the caller can drain or stop them.
+    /// previous live workers and returning only accepted running workers alongside genuinely retired handles.
+    /// Rejects empty or all-dead replacement sets without disturbing the current live pool.
     func installReplacementPool(
         newHandles: [any TunnelWorkerHandle],
         primaryIndex: Int = 0,
         attemptId: UUID
-    ) -> (epoch: UInt64, retired: [any TunnelWorkerHandle])? {
+    ) -> (epoch: UInt64, accepted: [any TunnelWorkerHandle], retired: [any TunnelWorkerHandle])? {
         guard attemptId == connectionAttemptId else { return nil }
+        let acceptedHandles = newHandles.filter { $0.isRunning }
+        guard !acceptedHandles.isEmpty else { return nil }
+
         poolEpoch &+= 1
         let newEpoch = poolEpoch
         respawnsInFlight = 0
 
-        let previous = Array(handles.values)
+        let acceptedIds = Set(acceptedHandles.map(\.workerId))
+        let previous = Array(handles.values).filter { !acceptedIds.contains($0.workerId) }
         registrations.removeAll()
         handles.removeAll()
 
         let now = Date()
-        for (idx, h) in newHandles.enumerated() where h.isRunning {
+        for (idx, h) in acceptedHandles.enumerated() {
             registrations[h.workerId] = WorkerRegistration(
                 workerId: h.workerId,
                 attemptId: attemptId,
@@ -204,7 +209,7 @@ final class TunnelSupervisor {
             )
             handles[h.workerId] = h
         }
-        return (newEpoch, previous)
+        return (newEpoch, acceptedHandles, previous)
     }
 
     /// Removes any registered workers whose underlying process is no longer running.

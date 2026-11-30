@@ -1028,7 +1028,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
                 }
 
             case .failure(let err):
-                self.pool.recordDialFailure(on: self.socksPort)
+                _ = self.pool.recordDialFailure(on: self.socksPort, error: err)
                 self.onTrace("[DNS] dial \(self.host):53 failed: \(err.localizedDescription)")
                 self.close(reason: err.localizedDescription, retryable: true)
             }
@@ -1764,12 +1764,13 @@ private final class Socks5TcpConnection: @unchecked Sendable {
 
             case .failure(let err):
                 let wasQuarantined = pool.isQuarantined(upPort)
-                pool.recordDialFailure(on: upPort)
+                let failureKind = pool.recordDialFailure(on: upPort, error: err)
                 if !wasQuarantined && pool.isQuarantined(upPort) {
                     self.metricsCollector?.incrementWorkerQuarantines()
                 }
-                // Retry once on another OpenSSH tunnel worker if multiple tunnels exist in the pool.
-                if attempt == 0 && pool.count > 1 {
+                // Retry once on another OpenSSH tunnel worker only when the failure points to the
+                // worker/path rather than a definitive remote destination refusal.
+                if attempt == 0 && pool.count > 1 && failureKind.shouldRetryAlternateWorker {
                     self.metricsCollector?.incrementCrossWorkerRetries()
                     self.dialOpenSshPool(
                         host: host,

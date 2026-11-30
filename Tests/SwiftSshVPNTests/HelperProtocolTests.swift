@@ -211,4 +211,47 @@ final class HelperProtocolTests: XCTestCase {
         let validStop = try TunnelHelperClient.sendSocketRequest(HelperControlRequest(cmd: "stop", runId: "run-2"), socketPath: sockPath)
         XCTAssertEqual(validStop.status, "stopped")
     }
+
+    func testKillSwitchOwnershipPreservesActiveRunAgainstStaleStop() {
+        XCTAssertFalse(
+            HelperRunOwnership.shouldDisableKillSwitchOnStop(
+                requestedRunId: "run-1",
+                activeRunId: "run-2",
+                preserveKillSwitch: false
+            ),
+            "stale stop for run-1 must never disable kill switch for active run-2"
+        )
+        XCTAssertFalse(
+            HelperRunOwnership.shouldDisableKillSwitchOnStop(
+                requestedRunId: "run-1",
+                activeRunId: nil,
+                preserveKillSwitch: false
+            ),
+            "late run-scoped stop after run ended must not clear protection blindly"
+        )
+        XCTAssertFalse(
+            HelperRunOwnership.shouldDisableKillSwitchOnStop(
+                requestedRunId: "run-2",
+                activeRunId: "run-2",
+                preserveKillSwitch: true
+            ),
+            "component replacement stop must preserve kill switch until successor is verified"
+        )
+        XCTAssertTrue(
+            HelperRunOwnership.shouldDisableKillSwitchOnStop(
+                requestedRunId: "run-2",
+                activeRunId: "run-2",
+                preserveKillSwitch: false
+            )
+        )
+    }
+
+    func testHelperHeartbeatLossThresholds() {
+        let t0 = Date(timeIntervalSince1970: 2000)
+        XCTAssertFalse(TunnelHelperClient.shouldReportHeartbeatLoss(consecutiveFailures: 0, firstFailureAt: nil, now: t0))
+        XCTAssertFalse(TunnelHelperClient.shouldReportHeartbeatLoss(consecutiveFailures: 1, firstFailureAt: t0, now: t0.addingTimeInterval(0.3)))
+        XCTAssertFalse(TunnelHelperClient.shouldReportHeartbeatLoss(consecutiveFailures: 3, firstFailureAt: t0, now: t0.addingTimeInterval(0.9)))
+        XCTAssertTrue(TunnelHelperClient.shouldReportHeartbeatLoss(consecutiveFailures: 4, firstFailureAt: t0, now: t0.addingTimeInterval(1.2)))
+        XCTAssertTrue(TunnelHelperClient.shouldReportHeartbeatLoss(consecutiveFailures: 1, firstFailureAt: t0, now: t0.addingTimeInterval(3.1)))
+    }
 }

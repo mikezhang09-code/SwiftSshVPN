@@ -477,9 +477,9 @@ private final class HttpProxyConnection: @unchecked Sendable {
                 self.relay = posixRelay
                 posixRelay.start()
 
-            case .failure:
-                pool.recordDialFailure(on: upPort)
-                if attempt == 0 && pool.count > 1 {
+            case .failure(let err):
+                let failureKind = pool.recordDialFailure(on: upPort, error: err)
+                if attempt == 0 && pool.count > 1 && failureKind.shouldRetryAlternateWorker {
                     self.dialOpenSshPool(
                         host: host,
                         port: port,

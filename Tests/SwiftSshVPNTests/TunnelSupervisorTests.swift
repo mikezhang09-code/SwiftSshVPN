@@ -316,4 +316,83 @@ final class TunnelSupervisorTests: XCTestCase {
             .networkFailure
         )
     }
+
+    func testDialFailureClassificationDoesNotQuarantineDestinationRefusals() {
+        let t0 = Date()
+        let pool = OpenSshPortPool(ports: [5201, 5202])
+
+        for _ in 0..<10 {
+            let k1 = pool.recordDialFailure(
+                on: 5201,
+                error: Socks5DialError.remoteRejected(replyCode: 5, message: "refused"),
+                now: t0
+            )
+            let k2 = pool.recordDialFailure(
+                on: 5202,
+                error: Socks5DialError.remoteRejected(replyCode: 4, message: "host unreachable"),
+                now: t0
+            )
+            XCTAssertEqual(k1, .remoteRejection)
+            XCTAssertEqual(k2, .remoteRejection)
+            XCTAssertFalse(k1.shouldRetryAlternateWorker)
+        }
+        XCTAssertFalse(pool.isQuarantined(5201, now: t0))
+        XCTAssertFalse(pool.isQuarantined(5202, now: t0))
+        XCTAssertFalse(pool.areAllWorkersQuarantined(now: t0))
+        XCTAssertFalse(pool.areAllWorkersSuspectingBlackhole(now: t0))
+        XCTAssertEqual(pool.workerHealth(on: 5201)?.remoteRejections, 10)
+
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            _ = pool.recordDialFailure(on: 5201, error: Socks5DialError.timedOut(message: "timeout"), now: t0)
+            _ = pool.recordDialFailure(on: 5202, error: Socks5DialError.timedOut(message: "timeout"), now: t0)
+        }
+        XCTAssertFalse(pool.areAllWorkersQuarantined(now: t0), "ambiguous timeouts alone must not quarantine workers")
+        XCTAssertTrue(pool.areAllWorkersSuspectingBlackhole(now: t0), "all workers timing out should trigger an independent probe")
+
+        pool.recordDialSuccess(on: 5201)
+        XCTAssertFalse(pool.areAllWorkersSuspectingBlackhole(now: t0))
+
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            _ = pool.recordDialFailure(on: 5201, error: Socks5DialError.localWorkerConnectFailed(code: 61, message: "conn refused"), now: t0)
+            _ = pool.recordDialFailure(on: 5202, error: Socks5DialError.socksProtocolFailed(message: "bad greeting"), now: t0)
+        }
+        XCTAssertTrue(pool.areAllWorkersQuarantined(now: t0))
+    }
+
+    func testPoolEscalationBudgetEnforcesCooldownAndWindowLimit() {
+        var budget = PoolEscalationBudget(cooldownSeconds: 20, windowSeconds: 120, maxEscalationsInWindow: 2)
+        let t0 = Date(timeIntervalSince1970: 1000)
+
+        XCTAssertTrue(budget.canEscalate(now: t0))
+        budget.recordEscalation(now: t0)
+
+        XCTAssertFalse(budget.canEscalate(now: t0.addingTimeInterval(10)), "cooldown must suppress rapid repeat escalation")
+        XCTAssertTrue(budget.canEscalate(now: t0.addingTimeInterval(25)))
+        budget.recordEscalation(now: t0.addingTimeInterval(25))
+
+        XCTAssertFalse(budget.canEscalate(now: t0.addingTimeInterval(60)), "window budget exhausted after 2 escalations")
+        XCTAssertTrue(budget.canEscalate(now: t0.addingTimeInterval(125)), "budget recovers after oldest escalation leaves window")
+    }
+
+    @MainActor
+    func testSupervisorRejectsZeroReadyReplacementAndExcludesAcceptedFromRetired() {
+        let supervisor = TunnelSupervisor()
+        let attempt = UUID()
+        supervisor.beginAttempt(id: attempt)
+        let epoch = supervisor.poolEpoch
+
+        let live = FakeWorkerHandle(port: 44001)
+        supervisor.registerLaunchingWorker(handle: live, attemptId: attempt, epoch: epoch, isPrimary: true)
+        XCTAssertTrue(supervisor.markWorkerReady(workerId: live.workerId, attemptId: attempt, epoch: epoch))
+
+        let deadCandidate = FakeWorkerHandle(port: 44002, isRunning: false)
+        XCTAssertNil(supervisor.installReplacementPool(newHandles: [deadCandidate], attemptId: attempt))
+        XCTAssertEqual(supervisor.activePorts, [44001], "zero-ready replacement must preserve existing live pool")
+
+        let freshLive = FakeWorkerHandle(port: 44003)
+        let swap = supervisor.installReplacementPool(newHandles: [live, freshLive], attemptId: attempt)
+        XCTAssertNotNil(swap)
+        XCTAssertEqual(swap?.accepted.map(\.workerId), [live.workerId, freshLive.workerId])
+        XCTAssertTrue(swap?.retired.isEmpty == true, "re-accepted handles must not appear in retired set")
+    }
 }

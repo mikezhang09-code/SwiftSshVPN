@@ -82,6 +82,7 @@ public struct HelperControlRequest: Codable, Equatable, Sendable {
     public var hevConfig: HevTunnelConfig?
     public var enableSystemKillSwitch: Bool?
     public var block: Bool?
+    public var preserveKillSwitch: Bool?
 
     public init(
         version: String? = HelperProtocol.version,
@@ -97,7 +98,8 @@ public struct HelperControlRequest: Codable, Equatable, Sendable {
         offset: UInt64? = nil,
         hevConfig: HevTunnelConfig? = nil,
         enableSystemKillSwitch: Bool? = nil,
-        block: Bool? = nil
+        block: Bool? = nil,
+        preserveKillSwitch: Bool? = nil
     ) {
         self.version = version
         self.cmd = cmd
@@ -113,6 +115,7 @@ public struct HelperControlRequest: Codable, Equatable, Sendable {
         self.hevConfig = hevConfig
         self.enableSystemKillSwitch = enableSystemKillSwitch
         self.block = block
+        self.preserveKillSwitch = preserveKillSwitch
     }
 }
 
@@ -175,6 +178,20 @@ public enum HelperRunOwnership {
         guard let activeRunId else { return false }
         guard let requestedRunId, !requestedRunId.isEmpty else { return true }
         return requestedRunId == activeRunId
+    }
+
+    /// Ensures stale (mismatched) stop requests have zero side effects on PF protection and
+    /// allows matching stops during helper replacement to hand off PF ownership cleanly.
+    public static func shouldDisableKillSwitchOnStop(
+        requestedRunId: String?,
+        activeRunId: String?,
+        preserveKillSwitch: Bool
+    ) -> Bool {
+        if let requestedRunId, !requestedRunId.isEmpty {
+            guard activeRunId == requestedRunId else { return false }
+            return !preserveKillSwitch
+        }
+        return !preserveKillSwitch
     }
 }
 

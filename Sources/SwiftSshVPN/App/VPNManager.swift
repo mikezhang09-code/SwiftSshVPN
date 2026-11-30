@@ -184,6 +184,44 @@ struct NetworkPathSnapshot: Equatable {
     }
 }
 
+struct PoolEscalationBudget: Equatable, Sendable {
+    let cooldownSeconds: TimeInterval
+    let windowSeconds: TimeInterval
+    let maxEscalationsInWindow: Int
+    private(set) var escalationTimestamps: [Date] = []
+
+    init(
+        cooldownSeconds: TimeInterval = 20,
+        windowSeconds: TimeInterval = 120,
+        maxEscalationsInWindow: Int = 2
+    ) {
+        self.cooldownSeconds = cooldownSeconds
+        self.windowSeconds = windowSeconds
+        self.maxEscalationsInWindow = maxEscalationsInWindow
+    }
+
+    mutating func reset() {
+        escalationTimestamps.removeAll()
+    }
+
+    mutating func canEscalate(now: Date = Date()) -> Bool {
+        prune(now: now)
+        if let last = escalationTimestamps.last, now.timeIntervalSince(last) < cooldownSeconds {
+            return false
+        }
+        return escalationTimestamps.count < maxEscalationsInWindow
+    }
+
+    mutating func recordEscalation(now: Date = Date()) {
+        prune(now: now)
+        escalationTimestamps.append(now)
+    }
+
+    private mutating func prune(now: Date) {
+        escalationTimestamps.removeAll { now.timeIntervalSince($0) >= windowSeconds }
+    }
+}
+
 enum LibsshFailureClass: String, Equatable, Sendable {
     case hostKeyMismatch = "host_key_mismatch"
     case authenticationFailed = "auth_failed"
@@ -293,9 +331,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private var trafficBaseRx: UInt64 = 0
     private var isReconnecting = false
     private var reconnectTask: Task<Void, Never>?
-    /// Replacement workers currently being launched for `connectionAttemptId` outside the full reconnect loop.
-    private var respawnsInFlight = 0
     private var consecutiveAllQuarantinedTicks = 0
+    private var isProbingPoolLiveness = false
+    private var poolEscalationBudget = PoolEscalationBudget()
     /// Number of component-local HEV/helper repairs attempted during the current connection attempt.
     private var helperRepairsAttempted = 0
     private var isRepairingHelper = false
@@ -312,9 +350,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private var attemptStartedAt = Date()
     /// True while a fresh worker pool is starting alongside the existing one after a network change.
     private var isRefreshingPool = false
-    /// Monotonically incremented whenever the entire worker pool is replaced or torn down so late
-    /// respawned workers from a previous pool cannot be added after a swap.
-    private var poolEpoch: UInt64 = 0
+    private var poolEpoch: UInt64 { supervisor.poolEpoch }
+    private var respawnsInFlight: Int { supervisor.respawnsInFlight }
     private var connectionAttemptId = UUID()
     private let probeQueue = DispatchQueue(label: "com.swiftsshvpn.probe", qos: .userInitiated)
 
@@ -335,7 +372,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         metricsCollector.reset()
         connectionAttemptId = attemptId
         supervisor.beginAttempt(id: attemptId)
-        poolEpoch = supervisor.poolEpoch
+        poolEscalationBudget.reset()
         activeProfile = profile
         bytesSent = 0
         bytesReceived = 0
@@ -601,11 +638,16 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 return
             }
             self.activeOpenSshConfig = cfg
-            let pool = OpenSshPortPool(ports: procs.map(\.socksPort))
-            self.openSshProcesses = procs
-            self.openSshPool = pool
-            self.installSupervisorPool(procs, attemptId: attemptId)
-            appendLog("[ssh] OpenSSH direct pool ready (\(procs.count) multiplexed connections)")
+            guard let installed = self.installSupervisorPool(procs, attemptId: attemptId) else {
+                procs.forEach { $0.stop() }
+                throw NSError(
+                    domain: "VPNManager",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "All launched OpenSSH workers exited before tunnel activation"]
+                )
+            }
+            guard let pool = self.openSshPool else { return }
+            appendLog("[ssh] OpenSSH direct pool ready (\(installed.accepted.count) multiplexed connections)")
             let transport = TunnelTransport.openSsh(pool: pool) { [weak self] line in
                 Task { @MainActor in self?.appendLog(line) }
             }
@@ -708,8 +750,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
         connectionAttemptId = UUID()
         isReconnecting = false
-        respawnsInFlight = 0
         consecutiveAllQuarantinedTicks = 0
+        isProbingPoolLiveness = false
+        poolEscalationBudget.reset()
         helperRepairsAttempted = 0
         isRepairingHelper = false
         isRefreshingPool = false
@@ -718,7 +761,6 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         } else {
             supervisor.resetToIdle()
         }
-        poolEpoch = supervisor.poolEpoch
         debouncedRefreshTask?.cancel()
         debouncedRefreshTask = nil
         pathDebouncer.reset()
@@ -916,13 +958,24 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
     // MARK: - Proxy + utun bring-up
 
-    private func installSupervisorPool(_ procs: [OpenSshTunnelProcess], attemptId: UUID) {
-        if let installed = supervisor.installReplacementPool(newHandles: procs, attemptId: attemptId) {
-            poolEpoch = installed.epoch
-        } else {
-            poolEpoch &+= 1
+    @discardableResult
+    private func installSupervisorPool(
+        _ candidates: [OpenSshTunnelProcess],
+        attemptId: UUID
+    ) -> (accepted: [OpenSshTunnelProcess], retired: [OpenSshTunnelProcess])? {
+        guard let swapped = supervisor.installReplacementPool(newHandles: candidates, attemptId: attemptId) else {
+            return nil
         }
-        respawnsInFlight = 0
+        let accepted = swapped.accepted.compactMap { $0 as? OpenSshTunnelProcess }
+        let retired = swapped.retired.compactMap { $0 as? OpenSshTunnelProcess }
+        guard !accepted.isEmpty else { return nil }
+        openSshProcesses = accepted
+        if let pool = openSshPool {
+            pool.replaceAll(ports: accepted.map(\.socksPort))
+        } else {
+            openSshPool = OpenSshPortPool(ports: accepted.map(\.socksPort))
+        }
+        return (accepted, retired)
     }
 
     private func launchSingleOpenSshWorker(
@@ -966,7 +1019,17 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 proxyJump: config.proxyJump,
                 identityAgent: config.identityAgent
             )
-            _ = supervisor.markWorkerReady(workerId: proc.workerId, attemptId: attemptId, epoch: boundEpoch)
+            guard supervisor.markWorkerReady(workerId: proc.workerId, attemptId: attemptId, epoch: boundEpoch) else {
+                _ = supervisor.handleWorkerExit(
+                    workerId: proc.workerId,
+                    attemptId: attemptId,
+                    epoch: boundEpoch,
+                    port: proc.socksPort,
+                    code: -1
+                )
+                proc.stop()
+                throw CancellationError()
+            }
             return proc
         } catch {
             _ = supervisor.handleWorkerExit(
@@ -976,6 +1039,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 port: proc.socksPort,
                 code: -1
             )
+            proc.stop()
             throw error
         }
     }
@@ -1034,35 +1098,35 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     }
 
     private func handleUnexpectedWorkerExit(proc: OpenSshTunnelProcess, code: Int32, attemptId: UUID, expectedEpoch: UInt64? = nil) {
-        // Ignore exits from workers that were never registered in the live pool or belong
-        // to a superseded connection attempt / pool epoch (even if the OS reused a port number).
+        // Let the supervisor validate ownership by (attemptId, epoch, workerId, port) first so exits
+        // during worker bring-up are captured even before the pool array is published.
         guard connectionAttemptId == attemptId,
               (expectedEpoch == nil || expectedEpoch == poolEpoch),
-              openSshProcesses.contains(where: { $0 === proc && $0.workerId == proc.workerId }) else {
+              supervisor.handleWorkerExit(
+                  workerId: proc.workerId,
+                  attemptId: attemptId,
+                  epoch: expectedEpoch ?? supervisor.poolEpoch,
+                  port: proc.socksPort,
+                  code: code
+              ) != nil else {
             metricsCollector.incrementStaleCallbacksIgnored()
             return
         }
+        let wasInstalledInPool = openSshProcesses.contains { $0 === proc }
         openSshProcesses.removeAll { $0 === proc }
         openSshPool?.remove(port: proc.socksPort)
-        _ = supervisor.handleWorkerExit(
-            workerId: proc.workerId,
-            attemptId: attemptId,
-            epoch: expectedEpoch ?? supervisor.poolEpoch,
-            port: proc.socksPort,
-            code: code
-        )
         let remaining = openSshPool?.count ?? 0
         let stderrReason = OpenSshErrorClassifier.classify(stderr: proc.lastErrorLine ?? "")
         recordEvent(
             category: .openSshProcess,
             eventName: "worker_exit",
             reasonCode: stderrReason,
-            detail: "port=:\(proc.socksPort) code=\(code) remaining=\(remaining)",
+            detail: "port=:\(proc.socksPort) code=\(code) remaining=\(remaining)\(wasInstalledInPool ? "" : " launching")",
             workerId: proc.workerId,
             workerPort: proc.socksPort
         )
 
-        guard state.isConnected || isReconnecting else { return }
+        guard wasInstalledInPool, state.isConnected || isReconnecting else { return }
 
         if isRefreshingPool {
             appendLog("[ssh] worker :\(proc.socksPort) exited (code \(code)) during network refresh; \(remaining) active")
@@ -1176,14 +1240,22 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             }
             self.isRefreshingPool = false
             self.consecutiveAllQuarantinedTicks = 0
-            let retired = self.openSshProcesses
-            self.openSshProcesses = fresh
-            self.openSshPool?.replaceAll(ports: fresh.map(\.socksPort))
-            self.installSupervisorPool(fresh, attemptId: attemptId)
+            let previousWorkers = self.openSshProcesses
+            guard let installed = self.installSupervisorPool(fresh, attemptId: attemptId) else {
+                fresh.forEach { $0.stop() }
+                self.supervisor.markConnected()
+                self.appendLog("[ssh] refreshed workers died before activation; keeping existing workers")
+                self.ensurePoolCapacity(config: config, attemptId: attemptId)
+                return
+            }
+            let acceptedIds = Set(installed.accepted.map(\.workerId))
+            let retired = (previousWorkers + installed.retired).filter { !acceptedIds.contains($0.workerId) }
+            var seenRetired = Set<UUID>()
+            let uniqueRetired = retired.filter { seenRetired.insert($0.workerId).inserted }
             self.supervisor.markConnected()
             let graceSeconds: TimeInterval = reason.contains("sleep") ? 1.5 : 0.4
             self.supervisor.retireWorkers(
-                retired,
+                uniqueRetired,
                 activeFlowCount: { self.activeConnections },
                 graceSeconds: graceSeconds
             ) { [weak self] remaining in
@@ -1191,8 +1263,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     self?.metricsCollector.addFlowsClosedOnRefresh(UInt64(remaining))
                 }
             }
-            self.recordEvent(category: .pool, eventName: "pool_refresh_swapped", reasonCode: reason, detail: "fresh=\(fresh.count) retired=\(retired.count)")
-            self.appendLog("[ssh] network refresh complete (\(fresh.count) fresh workers, \(retired.count) retired; existing streams may reconnect)")
+            self.recordEvent(category: .pool, eventName: "pool_refresh_swapped", reasonCode: reason, detail: "fresh=\(installed.accepted.count) retired=\(uniqueRetired.count)")
+            self.appendLog("[ssh] network refresh complete (\(installed.accepted.count) fresh workers, \(uniqueRetired.count) retired; existing streams may reconnect)")
             self.ensurePoolCapacity(config: config, attemptId: attemptId)
         }
     }
@@ -1222,15 +1294,88 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     ) {
         guard canMaintainPool(attemptId: attemptId), activeProfile?.autoReconnect == true else { return }
         consecutiveAllQuarantinedTicks = 0
-        poolEpoch &+= 1
-        respawnsInFlight = 0
         let zombies = openSshProcesses
         openSshProcesses = []
         openSshPool?.replaceAll(ports: [])
-        zombies.forEach { $0.stop() }
+        zombies.forEach {
+            _ = supervisor.handleWorkerExit(
+                workerId: $0.workerId,
+                attemptId: attemptId,
+                epoch: supervisor.poolEpoch,
+                port: $0.socksPort,
+                code: -1
+            )
+            $0.stop()
+        }
         appendLog("[ssh] \(reason); retiring \(zombies.count) unresponsive worker(s) and escalating to full reconnect")
         recordEvent(category: .pool, eventName: "zombie_pool_escalated", reasonCode: reason, detail: "retired=\(zombies.count)")
         startReconnectLoop(config: config, attemptId: attemptId)
+    }
+
+    /// Runs independent probes to multiple endpoints through the OpenSSH pool to confirm whether
+    /// timeouts are caused by a dead SSH tunnel vs blocked destination traffic.
+    private func verifyPoolLivenessAndEscalateIfDead(
+        pool: OpenSshPortPool,
+        config: ActiveOpenSshConfig,
+        attemptId: UUID
+    ) {
+        guard !isProbingPoolLiveness, canMaintainPool(attemptId: attemptId) else { return }
+        guard poolEscalationBudget.canEscalate() else {
+            consecutiveAllQuarantinedTicks = 0
+            recordEvent(
+                category: .pool,
+                eventName: "pool_escalation_suppressed",
+                reasonCode: "escalation_budget_exhausted"
+            )
+            return
+        }
+        isProbingPoolLiveness = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isProbingPoolLiveness = false }
+            let endpoints: [(String, Int)] = [("1.1.1.1", 443), ("8.8.8.8", 443)]
+            var probeSucceeded = false
+            for (host, port) in endpoints {
+                guard self.connectionAttemptId == attemptId, self.canMaintainPool(attemptId: attemptId) else { return }
+                guard let workerPort = pool.nextPort() else { break }
+                do {
+                    let (conn, _) = try await Socks5Dialer.openStream(
+                        to: host,
+                        port: port,
+                        viaSocksPort: workerPort,
+                        queue: self.probeQueue,
+                        timeoutSeconds: 2.5
+                    )
+                    conn.cancel()
+                    pool.recordDialSuccess(on: workerPort)
+                    probeSucceeded = true
+                    break
+                } catch {
+                    let kind = pool.recordDialFailure(on: workerPort, error: error)
+                    if kind == .remoteRejection {
+                        // A SOCKS remote rejection from 1.1.1.1 / 8.8.8.8 still proves the SSH
+                        // worker is forwarding requests cleanly.
+                        probeSucceeded = true
+                        break
+                    }
+                }
+            }
+
+            guard self.connectionAttemptId == attemptId, self.canMaintainPool(attemptId: attemptId) else { return }
+            self.consecutiveAllQuarantinedTicks = 0
+            if probeSucceeded {
+                self.recordEvent(category: .pool, eventName: "pool_probe_passed", reasonCode: "tunnel_alive_dest_issue")
+                self.appendLog("[ssh] Independent liveness probe passed; keeping live SSH pool")
+            } else {
+                self.poolEscalationBudget.recordEscalation()
+                self.recordEvent(category: .pool, eventName: "pool_probe_failed", reasonCode: "all_probes_failed")
+                self.escalateStalledOpenSshPoolToReconnect(
+                    config: config,
+                    attemptId: attemptId,
+                    reason: "independent tunnel liveness probes failed across all workers"
+                )
+            }
+        }
     }
 
     /// Launches replacement workers until the pool is back at its configured size. Workers already being
@@ -1247,13 +1392,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private func respawnWorker(config: ActiveOpenSshConfig, attemptId: UUID) {
         let knownHosts = [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]
         let respawnEpoch = poolEpoch
-        respawnsInFlight += 1
         supervisor.incrementRespawnsInFlight()
         Task { @MainActor in
             defer {
-                if self.connectionAttemptId == attemptId && self.poolEpoch == respawnEpoch {
-                    self.respawnsInFlight = max(0, self.respawnsInFlight - 1)
-                }
                 self.supervisor.decrementRespawnsInFlight(expectedAttemptId: attemptId, expectedEpoch: respawnEpoch)
             }
             var attempt = 0
@@ -1306,13 +1447,21 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         allWorkersQuarantined: allQuarantined,
                         autoReconnect: self.activeProfile?.autoReconnect == true
                     ) {
-                        self.appendLog("[ssh] worker respawn #\(attempt) failed (\(error.localizedDescription)) while remaining workers are quarantined")
-                        self.escalateStalledOpenSshPoolToReconnect(
-                            config: config,
-                            attemptId: attemptId,
-                            reason: "all remaining pool workers quarantined during failed respawns"
+                        if self.poolEscalationBudget.canEscalate() {
+                            self.poolEscalationBudget.recordEscalation()
+                            self.appendLog("[ssh] worker respawn #\(attempt) failed (\(error.localizedDescription)) while remaining workers are quarantined")
+                            self.escalateStalledOpenSshPoolToReconnect(
+                                config: config,
+                                attemptId: attemptId,
+                                reason: "all remaining pool workers quarantined during failed respawns"
+                            )
+                            return
+                        }
+                        self.recordEvent(
+                            category: .pool,
+                            eventName: "pool_escalation_suppressed",
+                            reasonCode: "respawn_escalation_budget_exhausted"
                         )
-                        return
                     }
                     let next = Self.workerRespawnDelay(attempt: attempt, jitter: 0)
                     self.appendLog("[ssh] worker respawn attempt #\(attempt) failed: \(error.localizedDescription); retrying in ~\(Int(next.rounded()))s")
@@ -1355,9 +1504,14 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         procs.forEach { $0.stop() }
                         return
                     }
-                    self.openSshProcesses = procs
-                    self.openSshPool?.replaceAll(ports: procs.map(\.socksPort))
-                    self.installSupervisorPool(procs, attemptId: attemptId)
+                    guard let installed = self.installSupervisorPool(procs, attemptId: attemptId) else {
+                        procs.forEach { $0.stop() }
+                        throw NSError(
+                            domain: "VPNManager",
+                            code: -2,
+                            userInfo: [NSLocalizedDescriptionKey: "Reconnected OpenSSH workers exited before activation"]
+                        )
+                    }
                     self.supervisor.markConnected()
                     self.setProxyKillSwitchBlocking(false)
                     self.isReconnecting = false
@@ -1366,7 +1520,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     let remoteIP = self.activeRemoteIP ?? config.hostname
                     self.state = .connected(utunName: self.activeUtunName, remoteIP: remoteIP, socksPort: socksPort)
                     self.recordEvent(category: .pool, eventName: "reconnect_succeeded", reasonCode: "recovered", retryNumber: retryIdx)
-                    self.appendLog("[ssh] Auto-reconnected OpenSSH pool (\(procs.count) workers)")
+                    self.appendLog("[ssh] Auto-reconnected OpenSSH pool (\(installed.accepted.count) workers)")
                     self.ensurePoolCapacity(config: config, attemptId: attemptId)
                     return
                 } catch {
@@ -1684,11 +1838,16 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     session.shutdown()
                 }
                 self.activeOpenSshConfig = cfg
-                let pool = OpenSshPortPool(ports: procs.map(\.socksPort))
-                self.openSshProcesses = procs
-                self.openSshPool = pool
-                self.installSupervisorPool(procs, attemptId: attemptId)
-                appendLog("[ssh] OpenSSH pool ready (\(procs.count) multiplexed connections)")
+                guard let installed = self.installSupervisorPool(procs, attemptId: attemptId),
+                      let pool = self.openSshPool else {
+                    procs.forEach { $0.stop() }
+                    throw NSError(
+                        domain: "VPNManager",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "All launched OpenSSH workers exited before tunnel activation"]
+                    )
+                }
+                appendLog("[ssh] OpenSSH pool ready (\(installed.accepted.count) multiplexed connections)")
                 transport = .openSsh(pool: pool) { [weak self] line in
                     Task { @MainActor in self?.appendLog(line) }
                 }
@@ -1965,7 +2124,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 appendLog("[helper] Warning: system kill switch activation before repair failed: \(err)")
             }
         }
-        _ = await oldHelper?.stopAsync()
+        _ = await oldHelper?.stopAsync(preserveKillSwitch: profile.systemKillSwitch)
         guard connectionAttemptId == attemptId else { return }
 
         let replacement = configureHelperClient(profile: profile, remoteIP: remoteIP, attemptId: attemptId)
@@ -2275,15 +2434,17 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 if self.state.isConnected,
                    !self.isReconnecting,
                    !self.isRefreshingPool,
-                   self.openSshPool?.areAllWorkersQuarantined() == true {
+                   !self.isProbingPoolLiveness,
+                   let pool = self.openSshPool,
+                   pool.areAllWorkersSuspectingBlackhole() {
                     self.consecutiveAllQuarantinedTicks += 1
                     if self.consecutiveAllQuarantinedTicks >= 4,
                        self.activeProfile?.autoReconnect == true,
                        let cfg = self.activeOpenSshConfig {
-                        self.escalateStalledOpenSshPoolToReconnect(
+                        self.verifyPoolLivenessAndEscalateIfDead(
+                            pool: pool,
                             config: cfg,
-                            attemptId: self.connectionAttemptId,
-                            reason: "all pool workers stayed quarantined in-band for 4s"
+                            attemptId: self.connectionAttemptId
                         )
                     }
                 } else {

@@ -2,6 +2,88 @@ import Foundation
 import Network
 import Darwin
 
+enum Socks5DialFailureKind: String, Equatable, Sendable {
+    /// Local loopback connect to the SSH worker failed or the worker dropped before SOCKS handshake completed.
+    case localWorkerFailure
+    /// Worker returned invalid SOCKS5 framing/greeting.
+    case socksProtocolFailure
+    /// Remote destination refused/unreachable over a working SSH tunnel (`SOCKS5` reply codes 0x01–0x08).
+    case remoteRejection
+    /// Timed out waiting for remote connect / SOCKS reply (ambiguous between slow destination and blackholed SSH).
+    case timeout
+    /// Caller cancelled or flow closed before completion.
+    case cancelled
+
+    var penalizesWorker: Bool {
+        switch self {
+        case .localWorkerFailure, .socksProtocolFailure:
+            return true
+        case .remoteRejection, .timeout, .cancelled:
+            return false
+        }
+    }
+
+    var shouldRetryAlternateWorker: Bool {
+        switch self {
+        case .localWorkerFailure, .socksProtocolFailure, .timeout:
+            return true
+        case .remoteRejection, .cancelled:
+            return false
+        }
+    }
+}
+
+enum Socks5DialError: Error, LocalizedError, CustomNSError, Equatable {
+    case localWorkerConnectFailed(code: Int, message: String)
+    case socksProtocolFailed(message: String)
+    case remoteRejected(replyCode: UInt8, message: String)
+    case timedOut(message: String)
+    case cancelled(message: String)
+
+    static var errorDomain: String { "Socks5Dialer" }
+
+    var errorCode: Int {
+        switch self {
+        case .localWorkerConnectFailed(let code, _):
+            return code
+        case .socksProtocolFailed:
+            return -4
+        case .remoteRejected(let replyCode, _):
+            return Int(replyCode)
+        case .timedOut:
+            return -2
+        case .cancelled:
+            return -9
+        }
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .localWorkerConnectFailed(_, let msg),
+             .socksProtocolFailed(let msg),
+             .remoteRejected(_, let msg),
+             .timedOut(let msg),
+             .cancelled(let msg):
+            return msg
+        }
+    }
+
+    var failureKind: Socks5DialFailureKind {
+        switch self {
+        case .localWorkerConnectFailed:
+            return .localWorkerFailure
+        case .socksProtocolFailed:
+            return .socksProtocolFailure
+        case .remoteRejected:
+            return .remoteRejection
+        case .timedOut:
+            return .timeout
+        case .cancelled:
+            return .cancelled
+        }
+    }
+}
+
 /// Thread-safe round-robin pool of active OpenSSH `-D` loopback ports.
 /// Distributing flows across multiple SSH TCP connections eliminates inter-flow
 /// head-of-line blocking when WAN packet loss occurs.
@@ -15,9 +97,11 @@ final class OpenSshPortPool: @unchecked Sendable {
     /// worker from a broken one — a worker whose dials all fail looks like the best candidate.
     struct WorkerHealth: Equatable {
         var consecutiveFailures = 0
+        var consecutiveTimeouts = 0
         var lastFailureAt: Date?
         var dials: UInt64 = 0
         var failures: UInt64 = 0
+        var remoteRejections: UInt64 = 0
     }
 
     private let lock = NSLock()
@@ -89,24 +173,75 @@ final class OpenSshPortPool: @unchecked Sendable {
         return now.timeIntervalSince(last) < Self.quarantineSeconds
     }
 
+    static func classifyDialError(_ error: Error) -> Socks5DialFailureKind {
+        if let typed = error as? Socks5DialError {
+            return typed.failureKind
+        }
+        if error is CancellationError {
+            return .cancelled
+        }
+        let ns = error as NSError
+        if ns.domain == "Socks5Dialer" {
+            if ns.code == -2 { return .timeout }
+            if (1...8).contains(ns.code) { return .remoteRejection }
+            if ns.code == -3 || ns.code == -4 || ns.code == -5 { return .socksProtocolFailure }
+        }
+        let lower = error.localizedDescription.lowercased()
+        if lower.contains("cancel") { return .cancelled }
+        if lower.contains("timed out") || lower.contains("timeout") { return .timeout }
+        if lower.contains("remote connect rejected") { return .remoteRejection }
+        if lower.contains("greeting failed") || lower.contains("reply version") || lower.contains("reply atyp") {
+            return .socksProtocolFailure
+        }
+        return .localWorkerFailure
+    }
+
     func recordDialSuccess(on port: UInt16) {
         lock.withLock {
             guard var h = health[port] else { return }
             h.dials &+= 1
             h.consecutiveFailures = 0
+            h.consecutiveTimeouts = 0
             h.lastFailureAt = nil
             health[port] = h
         }
     }
 
     func recordDialFailure(on port: UInt16, now: Date = Date()) {
+        _ = recordDialFailure(on: port, kind: .localWorkerFailure, now: now)
+    }
+
+    @discardableResult
+    func recordDialFailure(on port: UInt16, error: Error, now: Date = Date()) -> Socks5DialFailureKind {
+        let kind = Self.classifyDialError(error)
+        return recordDialFailure(on: port, kind: kind, now: now)
+    }
+
+    @discardableResult
+    func recordDialFailure(on port: UInt16, kind: Socks5DialFailureKind, now: Date = Date()) -> Socks5DialFailureKind {
         lock.withLock {
-            guard var h = health[port] else { return }
-            h.dials &+= 1
-            h.failures &+= 1
-            h.consecutiveFailures += 1
-            h.lastFailureAt = now
+            guard var h = health[port] else { return kind }
+            switch kind {
+            case .cancelled:
+                return kind
+            case .remoteRejection:
+                h.dials &+= 1
+                h.remoteRejections &+= 1
+                // A remote rejection proved the SSH worker itself handled the SOCKS request,
+                // so it should not stay marked as timed out or broken.
+                h.consecutiveTimeouts = 0
+            case .timeout:
+                h.dials &+= 1
+                h.failures &+= 1
+                h.consecutiveTimeouts += 1
+            case .localWorkerFailure, .socksProtocolFailure:
+                h.dials &+= 1
+                h.failures &+= 1
+                h.consecutiveFailures += 1
+                h.lastFailureAt = now
+            }
             health[port] = h
+            return kind
         }
     }
 
@@ -119,10 +254,21 @@ final class OpenSshPortPool: @unchecked Sendable {
     }
 
     /// Returns `true` when the pool has at least one worker and every worker is currently
-    /// quarantined, indicating an in-band blackhole before SSH keepalive exits occur.
+    /// quarantined, indicating an in-band worker/socket failure across the entire pool.
     func areAllWorkersQuarantined(now: Date = Date()) -> Bool {
         lock.withLock {
             !ports.isEmpty && ports.allSatisfy { isQuarantinedLocked($0, now: now) }
+        }
+    }
+
+    /// Returns `true` when every worker is either quarantined or has accumulated `dialFailureThreshold`
+    /// consecutive ambiguous timeouts without a healthy dial or remote rejection in between.
+    func areAllWorkersSuspectingBlackhole(now: Date = Date()) -> Bool {
+        lock.withLock {
+            !ports.isEmpty && ports.allSatisfy { port in
+                isQuarantinedLocked(port, now: now)
+                    || (health[port]?.consecutiveTimeouts ?? 0) >= Self.dialFailureThreshold
+            }
         }
     }
 
@@ -824,13 +970,13 @@ enum Socks5Dialer {
         completion: @escaping (Result<(PosixStream, Data), Error>) -> Void
     ) -> PosixStream? {
         guard let req = buildConnectPacket(host: host, port: port) else {
-            completion(.failure(NSError(domain: "Socks5Dialer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid target \(host):\(port)"])))
+            completion(.failure(Socks5DialError.socksProtocolFailed(message: "Invalid target \(host):\(port)")))
             return nil
         }
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            completion(.failure(NSError(domain: "Socks5Dialer", code: Int(errno), userInfo: [NSLocalizedDescriptionKey: "socket() failed"])))
+            completion(.failure(Socks5DialError.localWorkerConnectFailed(code: Int(errno), message: "socket() failed")))
             return nil
         }
 
@@ -849,7 +995,7 @@ enum Socks5Dialer {
         if connectRes != 0 && errno != EINPROGRESS {
             let err = errno
             stream.close()
-            completion(.failure(NSError(domain: "Socks5Dialer", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "connect failed: \(String(cString: strerror(err)))"])))
+            completion(.failure(Socks5DialError.localWorkerConnectFailed(code: Int(err), message: "connect failed: \(String(cString: strerror(err)))")))
             return nil
         }
 
@@ -877,19 +1023,19 @@ enum Socks5Dialer {
 
         timer.schedule(deadline: .now() + timeoutSeconds)
         timer.setEventHandler {
-            finish(.failure(NSError(domain: "Socks5Dialer", code: -2, userInfo: [NSLocalizedDescriptionKey: "SOCKS5 connect to \(host):\(port) timed out"])))
+            finish(.failure(Socks5DialError.timedOut(message: "SOCKS5 connect to \(host):\(port) timed out")))
         }
         timer.resume()
 
         stream.onError = { _, err in
-            finish(.failure(NSError(domain: "Socks5Dialer", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "SOCKS5 upstream error: \(String(cString: strerror(err)))"])))
+            finish(.failure(Socks5DialError.localWorkerConnectFailed(code: Int(err), message: "SOCKS5 upstream error: \(String(cString: strerror(err)))")))
         }
 
         func parseReplyBuffer() {
             if !greetingConsumed {
                 guard rxBuffer.count >= 2 else { return }
                 guard rxBuffer[0] == 0x05, rxBuffer[1] == 0x00 else {
-                    finish(.failure(NSError(domain: "Socks5Dialer", code: -3, userInfo: [NSLocalizedDescriptionKey: "SOCKS5 greeting failed"])))
+                    finish(.failure(Socks5DialError.socksProtocolFailed(message: "SOCKS5 greeting failed")))
                     return
                 }
                 rxBuffer.removeFirst(2)
@@ -898,11 +1044,12 @@ enum Socks5Dialer {
 
             guard rxBuffer.count >= 5 else { return }
             guard rxBuffer[0] == 0x05 else {
-                finish(.failure(NSError(domain: "Socks5Dialer", code: -4, userInfo: [NSLocalizedDescriptionKey: "Invalid SOCKS5 reply version \(rxBuffer[0])"])))
+                finish(.failure(Socks5DialError.socksProtocolFailed(message: "Invalid SOCKS5 reply version \(rxBuffer[0])")))
                 return
             }
             guard rxBuffer[1] == 0x00 else {
-                finish(.failure(NSError(domain: "Socks5Dialer", code: Int(rxBuffer[1]), userInfo: [NSLocalizedDescriptionKey: "SOCKS5 remote connect rejected (code \(rxBuffer[1]))"])))
+                let code = rxBuffer[1]
+                finish(.failure(Socks5DialError.remoteRejected(replyCode: code, message: "SOCKS5 remote connect rejected (code \(code))")))
                 return
             }
 
@@ -912,7 +1059,7 @@ enum Socks5Dialer {
             case 0x04: needed = 22
             case 0x03: needed = 5 + Int(rxBuffer[4]) + 2
             default:
-                finish(.failure(NSError(domain: "Socks5Dialer", code: -5, userInfo: [NSLocalizedDescriptionKey: "Unknown SOCKS5 reply ATYP \(rxBuffer[3])"])))
+                finish(.failure(Socks5DialError.socksProtocolFailed(message: "Unknown SOCKS5 reply ATYP \(rxBuffer[3])")))
                 return
             }
             guard rxBuffer.count >= needed else { return }
@@ -929,7 +1076,7 @@ enum Socks5Dialer {
                     rxBuffer.append(contentsOf: buf[0..<n])
                     parseReplyBuffer()
                 } else if n == 0 {
-                    finish(.failure(NSError(domain: "Socks5Dialer", code: -6, userInfo: [NSLocalizedDescriptionKey: "Unexpected EOF during SOCKS5 handshake"])))
+                    finish(.failure(Socks5DialError.localWorkerConnectFailed(code: -6, message: "Unexpected EOF during SOCKS5 handshake")))
                     return
                 } else {
                     if errno == EAGAIN || errno == EWOULDBLOCK {
@@ -939,7 +1086,7 @@ enum Socks5Dialer {
                         continue
                     }
                     let err = errno
-                    finish(.failure(NSError(domain: "Socks5Dialer", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "recv failed: \(String(cString: strerror(err)))"])))
+                    finish(.failure(Socks5DialError.localWorkerConnectFailed(code: Int(err), message: "recv failed: \(String(cString: strerror(err)))")))
                     return
                 }
             }
@@ -950,7 +1097,7 @@ enum Socks5Dialer {
             var len = socklen_t(MemoryLayout<Int32>.size)
             if Darwin.getsockopt(s.fd, SOL_SOCKET, SO_ERROR, &soError, &len) != 0 || soError != 0 {
                 let err = soError != 0 ? soError : errno
-                finish(.failure(NSError(domain: "Socks5Dialer", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "SOCKS5 upstream connect failed: \(String(cString: strerror(err)))"])))
+                finish(.failure(Socks5DialError.localWorkerConnectFailed(code: Int(err), message: "SOCKS5 upstream connect failed: \(String(cString: strerror(err)))")))
                 return
             }
 
@@ -1015,11 +1162,11 @@ enum Socks5Dialer {
             }
 
             queue.asyncAfter(deadline: .now() + timeoutSeconds) {
-                complete(.failure(NSError(domain: "Socks5Dialer", code: -2, userInfo: [NSLocalizedDescriptionKey: "SOCKS5 connect to \(host):\(port) timed out"])))
+                complete(.failure(Socks5DialError.timedOut(message: "SOCKS5 connect to \(host):\(port) timed out")))
             }
 
-            @Sendable func fail(_ message: String, code: Int = -1) {
-                complete(.failure(NSError(domain: "Socks5Dialer", code: code, userInfo: [NSLocalizedDescriptionKey: message])))
+            @Sendable func fail(_ error: Socks5DialError) {
+                complete(.failure(error))
             }
 
             @Sendable func readAtLeast(_ minBytes: Int, then: @escaping @Sendable () -> Void) {
@@ -1033,9 +1180,9 @@ enum Socks5Dialer {
                         state.lock.withLock { state.rxBuffer.append(data) }
                         readAtLeast(minBytes, then: then)
                     } else if let error {
-                        fail(error.localizedDescription)
+                        fail(.localWorkerConnectFailed(code: -1, message: error.localizedDescription))
                     } else if isComplete {
-                        fail("Unexpected EOF during SOCKS5 handshake")
+                        fail(.localWorkerConnectFailed(code: -6, message: "Unexpected EOF during SOCKS5 handshake"))
                     } else {
                         readAtLeast(minBytes, then: then)
                     }
@@ -1046,11 +1193,11 @@ enum Socks5Dialer {
                 readAtLeast(5) {
                     let b = state.lock.withLock { [UInt8](state.rxBuffer) }
                     guard b[0] == 0x05 else {
-                        fail("Invalid SOCKS5 reply version \(b[0])")
+                        fail(.socksProtocolFailed(message: "Invalid SOCKS5 reply version \(b[0])"))
                         return
                     }
                     guard b[1] == 0x00 else {
-                        fail("SOCKS5 remote connect rejected (code \(b[1]))", code: Int(b[1]))
+                        fail(.remoteRejected(replyCode: b[1], message: "SOCKS5 remote connect rejected (code \(b[1]))"))
                         return
                     }
                     let needed: Int
@@ -1059,7 +1206,7 @@ enum Socks5Dialer {
                     case 0x04: needed = 22
                     case 0x03: needed = 5 + Int(b[4]) + 2
                     default:
-                        fail("Unknown SOCKS5 reply ATYP \(b[3])")
+                        fail(.socksProtocolFailed(message: "Unknown SOCKS5 reply ATYP \(b[3])"))
                         return
                     }
                     readAtLeast(needed) {
@@ -1079,14 +1226,14 @@ enum Socks5Dialer {
                 switch connState {
                 case .ready:
                     guard let req = buildConnectPacket(host: host, port: port) else {
-                        fail("Invalid target \(host):\(port)")
+                        fail(.socksProtocolFailed(message: "Invalid target \(host):\(port)"))
                         return
                     }
                     var combined = Data([0x05, 0x01, 0x00])
                     combined.append(req)
                     conn.send(content: combined, completion: .contentProcessed { error in
                         if let error {
-                            fail(error.localizedDescription)
+                            fail(.localWorkerConnectFailed(code: -1, message: error.localizedDescription))
                             return
                         }
                         readAtLeast(2) {
@@ -1096,16 +1243,16 @@ enum Socks5Dialer {
                                 return pair
                             }
                             guard greeting[0] == 0x05, greeting[1] == 0x00 else {
-                                fail("SOCKS5 greeting failed")
+                                fail(.socksProtocolFailed(message: "SOCKS5 greeting failed"))
                                 return
                             }
                             readConnectReply()
                         }
                     })
                 case .failed(let err):
-                    fail(err.localizedDescription)
+                    fail(.localWorkerConnectFailed(code: -1, message: err.localizedDescription))
                 case .cancelled:
-                    fail("SOCKS5 upstream connection cancelled")
+                    fail(.cancelled(message: "SOCKS5 upstream connection cancelled"))
                 default:
                     break
                 }

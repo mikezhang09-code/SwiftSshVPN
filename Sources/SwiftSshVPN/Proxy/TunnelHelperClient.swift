@@ -350,8 +350,26 @@ final class TunnelHelperClient: @unchecked Sendable {
         }
     }
 
+    static let maxConsecutivePollFailures = 4
+    static let maxPollFailureWindowSeconds: TimeInterval = 3.0
+
+    static func shouldReportHeartbeatLoss(
+        consecutiveFailures: Int,
+        firstFailureAt: Date?,
+        now: Date = Date()
+    ) -> Bool {
+        if consecutiveFailures >= maxConsecutivePollFailures {
+            return true
+        }
+        if let firstFailureAt, consecutiveFailures > 0,
+           now.timeIntervalSince(firstFailureAt) >= maxPollFailureWindowSeconds {
+            return true
+        }
+        return false
+    }
+
     @discardableResult
-    func stopAsync() async -> HelperStopOutcome {
+    func stopAsync(preserveKillSwitch: Bool = false) async -> HelperStopOutcome {
         let (monitor, runId) = lock.withLock { () -> (Task<Void, Never>?, String?) in
             stopping = true
             let m = monitorTask
@@ -362,7 +380,9 @@ final class TunnelHelperClient: @unchecked Sendable {
         }
         monitor?.cancel()
         do {
-            let resp = try await Self.sendSocketRequestAsync(HelperControlRequest(cmd: "stop", runId: runId))
+            let resp = try await Self.sendSocketRequestAsync(
+                HelperControlRequest(cmd: "stop", runId: runId, preserveKillSwitch: preserveKillSwitch)
+            )
             switch resp.status {
             case "already_stopped":
                 return .alreadyStopped
@@ -384,15 +404,18 @@ final class TunnelHelperClient: @unchecked Sendable {
         }
         existing?.cancel()
         var lastOffset = initialOffset
+        var consecutiveFailures = 0
+        var firstFailureAt: Date?
 
         let task = Task.detached { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 300_000_000)
                 guard let self, !Task.isCancelled else { return }
 
-                if let poll = try? await Self.sendSocketRequestAsync(
-                    HelperControlRequest(cmd: "poll", runId: runId, offset: lastOffset)
-                ) {
+                do {
+                    let poll = try await Self.sendSocketRequestAsync(
+                        HelperControlRequest(cmd: "poll", runId: runId, offset: lastOffset)
+                    )
                     if !poll.ok {
                         let message = poll.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "helper poll failed"
                         if message.hasPrefix("Unauthorized") || message.contains("mismatch") {
@@ -402,7 +425,25 @@ final class TunnelHelperClient: @unchecked Sendable {
                             }
                             return
                         }
+                        consecutiveFailures += 1
+                        let now = Date()
+                        if firstFailureAt == nil { firstFailureAt = now }
+                        if Self.shouldReportHeartbeatLoss(
+                            consecutiveFailures: consecutiveFailures,
+                            firstFailureAt: firstFailureAt,
+                            now: now
+                        ) {
+                            let isStopping = self.lock.withLock { self.stopping }
+                            if !isStopping {
+                                self.onUnexpectedStop?("error:\(message)")
+                            }
+                            return
+                        }
+                        continue
                     }
+
+                    consecutiveFailures = 0
+                    firstFailureAt = nil
                     if let delta = poll.logDelta, !delta.isEmpty {
                         for line in delta.split(separator: "\n") {
                             let text = String(line)
@@ -421,6 +462,22 @@ final class TunnelHelperClient: @unchecked Sendable {
                        !isStopping,
                        (status == "stopped" || status.hasPrefix("error:")) {
                         self.onUnexpectedStop?(status)
+                        return
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                    let isStopping = self.lock.withLock { self.stopping }
+                    if isStopping { return }
+
+                    consecutiveFailures += 1
+                    let now = Date()
+                    if firstFailureAt == nil { firstFailureAt = now }
+                    if Self.shouldReportHeartbeatLoss(
+                        consecutiveFailures: consecutiveFailures,
+                        firstFailureAt: firstFailureAt,
+                        now: now
+                    ) {
+                        self.onUnexpectedStop?("error:Helper heartbeat lost (\(error.localizedDescription))")
                         return
                     }
                 }

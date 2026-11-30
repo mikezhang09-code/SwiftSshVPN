@@ -261,8 +261,8 @@ private final class ForwardConnection: @unchecked Sendable {
                 posixRelay.start()
 
             case .failure(let err):
-                pool.recordDialFailure(on: upPort)
-                if !isRetry, pool.count > 1 {
+                let failureKind = pool.recordDialFailure(on: upPort, error: err)
+                if !isRetry, pool.count > 1, failureKind.shouldRetryAlternateWorker {
                     self.transport.log("[PF -L :\(self.localPort)] worker :\(upPort) failed (\(err.localizedDescription)); retrying on another worker")
                     self.dialThroughPool(pool: pool, excluding: upPort, isRetry: true)
                     return
