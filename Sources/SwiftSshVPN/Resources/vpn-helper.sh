@@ -43,6 +43,7 @@ TAILSCALE_UID="$(/bin/ps -o uid= -p "$APP_PID" 2>/dev/null | /usr/bin/tr -d ' ' 
 TAILSCALE_DNS_MANAGED=0
 TAILSCALE_EXIT_NODE_MANAGED=0
 TAILSCALE_SAVED_EXIT_NODE=""
+TAILSCALE_STATE_FILE="${TAILSCALE_STATE_FILE:-/var/run/swiftsshvpn/tailscale_state}"
 ACTIVE_BYPASS4_FILE="$CONTROL_DIR/active_bypass4"
 ACTIVE_BYPASS6_FILE="$CONTROL_DIR/active_bypass6"
 BYPASS_CIDRS_APPLIED=0
@@ -117,24 +118,90 @@ find_tailscale_bin() {
     return 1
 }
 
-run_tailscale() {
-    local out=""
-    [ -n "$TAILSCALE_BIN" ] || return 1
-    if out="$("$TAILSCALE_BIN" "$@" 2>/dev/null)"; then
-        [ -n "$out" ] && printf '%s\n' "$out"
-        return 0
+_run_with_timeout() {
+    local out_file="$1"
+    shift
+    local pid i=0
+    "$@" >"$out_file" 2>/dev/null &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 40 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+        sleep 0.1
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        return 124
     fi
-    if [ -n "$TAILSCALE_UID" ] && [ "$TAILSCALE_UID" != "0" ]; then
-        if out="$(/bin/launchctl asuser "$TAILSCALE_UID" "$TAILSCALE_BIN" "$@" 2>/dev/null)"; then
-            [ -n "$out" ] && printf '%s\n' "$out"
-            return 0
+    wait "$pid"
+}
+
+run_tailscale() {
+    local tmp_out rc=1
+    [ -n "$TAILSCALE_BIN" ] || return 1
+    tmp_out="$(/usr/bin/mktemp "${CONTROL_DIR:-/tmp}/ts.XXXXXX" 2>/dev/null)" || return 1
+    if _run_with_timeout "$tmp_out" "$TAILSCALE_BIN" "$@"; then
+        rc=0
+    elif [ -n "$TAILSCALE_UID" ] && [ "$TAILSCALE_UID" != "0" ]; then
+        if _run_with_timeout "$tmp_out" /bin/launchctl asuser "$TAILSCALE_UID" "$TAILSCALE_BIN" "$@"; then
+            rc=0
         fi
     fi
-    return 1
+    if [ "$rc" -eq 0 ] && [ -s "$tmp_out" ]; then
+        /bin/cat "$tmp_out"
+    fi
+    rm -f "$tmp_out"
+    return "$rc"
+}
+
+extract_tailscale_exit_node() {
+    local prefs_json="$1"
+    local val
+    val="$(printf '%s\n' "$prefs_json" | /usr/bin/sed -nE 's/^[[:space:]]*"ExitNodeID"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | /usr/bin/head -n 1)"
+    if [ -z "$val" ] || [ "$val" = "0" ]; then
+        val="$(printf '%s\n' "$prefs_json" | /usr/bin/sed -nE 's/^[[:space:]]*"ExitNodeIP"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | /usr/bin/head -n 1)"
+        if [ "$val" = "0.0.0.0" ] || [ "$val" = "::" ]; then
+            val=""
+        fi
+    fi
+    printf '%s' "$val"
+}
+
+write_tailscale_state() {
+    local dir tmp
+    dir="$(/usr/bin/dirname "$TAILSCALE_STATE_FILE")"
+    /bin/mkdir -p "$dir" >/dev/null 2>&1 || return 0
+    tmp="${TAILSCALE_STATE_FILE}.tmp.$$"
+    {
+        printf 'SAVED_DNS_MANAGED=%s\n' "$TAILSCALE_DNS_MANAGED"
+        printf 'SAVED_EXIT_NODE=%s\n' "$TAILSCALE_SAVED_EXIT_NODE"
+    } > "$tmp" 2>/dev/null || return 0
+    /bin/chmod 600 "$tmp" >/dev/null 2>&1 || true
+    /bin/mv -f "$tmp" "$TAILSCALE_STATE_FILE" >/dev/null 2>&1 || true
+}
+
+read_tailscale_saved_exit_node() {
+    [ -f "$TAILSCALE_STATE_FILE" ] || return 0
+    /usr/bin/sed -nE 's/^SAVED_EXIT_NODE=(.*)$/\1/p' "$TAILSCALE_STATE_FILE" 2>/dev/null | /usr/bin/head -n 1
+}
+
+read_tailscale_saved_dns_managed() {
+    [ -f "$TAILSCALE_STATE_FILE" ] || return 0
+    /usr/bin/sed -nE 's/^SAVED_DNS_MANAGED=(.*)$/\1/p' "$TAILSCALE_STATE_FILE" 2>/dev/null | /usr/bin/head -n 1
+}
+
+clear_tailscale_state_if_idle() {
+    if [ "$TAILSCALE_DNS_MANAGED" -eq 0 ] && [ "$TAILSCALE_EXIT_NODE_MANAGED" -eq 0 ]; then
+        rm -f "$TAILSCALE_STATE_FILE" >/dev/null 2>&1 || true
+    else
+        write_tailscale_state
+    fi
 }
 
 disable_tailscale_magicdns_if_active() {
-    local status_json prefs_json
+    local status_json prefs_json prior_dns
     if ! /usr/bin/pgrep -qf '[Tt]ailscale|io\.tailscale\.ipn'; then
         return 0
     fi
@@ -149,31 +216,42 @@ disable_tailscale_magicdns_if_active() {
     if printf '%s\n' "$prefs_json" | /usr/bin/grep -qE '^[[:space:]]*"CorpDNS"[[:space:]]*:[[:space:]]*true([[:space:]]*,|[[:space:]]*$)'; then
         if run_tailscale set --accept-dns=false >/dev/null; then
             TAILSCALE_DNS_MANAGED=1
+            write_tailscale_state
             echo "[helper] Temporarily disabled Tailscale MagicDNS (--accept-dns=false) to prevent en0 DNS poisoning; will restore on disconnect"
         else
             echo "[helper] Warning: detected active Tailscale MagicDNS but failed to set --accept-dns=false"
         fi
     else
-        echo "[helper] Tailscale MagicDNS already disabled; leaving unchanged"
+        prior_dns="$(read_tailscale_saved_dns_managed)"
+        if [ "$prior_dns" = "1" ]; then
+            TAILSCALE_DNS_MANAGED=1
+        else
+            echo "[helper] Tailscale MagicDNS already disabled; leaving unchanged"
+        fi
     fi
 }
 
 restore_tailscale_magicdns() {
     if [ "$TAILSCALE_DNS_MANAGED" -ne 1 ]; then
-        return 0
+        if [ "$(read_tailscale_saved_dns_managed)" = "1" ]; then
+            TAILSCALE_DNS_MANAGED=1
+        else
+            return 0
+        fi
     fi
-    TAILSCALE_DNS_MANAGED=0
     if run_tailscale set --accept-dns=true >/dev/null; then
+        TAILSCALE_DNS_MANAGED=0
         /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
         /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+        clear_tailscale_state_if_idle
         echo "[helper] Restored Tailscale MagicDNS (--accept-dns=true)"
     else
-        echo "[helper] Warning: failed to restore Tailscale MagicDNS (--accept-dns=true)"
+        echo "[helper] Warning: failed to restore Tailscale MagicDNS (--accept-dns=true); keeping journal"
     fi
 }
 
 pause_tailscale_exit_node_if_active() {
-    local status_json prefs_json saved_exit
+    local status_json prefs_json saved_exit prior_exit
     if ! /usr/bin/pgrep -qf '[Tt]ailscale|io\.tailscale\.ipn'; then
         return 0
     fi
@@ -185,37 +263,58 @@ pause_tailscale_exit_node_if_active() {
         return 0
     fi
     prefs_json="$(run_tailscale debug prefs || true)"
-    saved_exit="$(printf '%s\n' "$prefs_json" | /usr/bin/sed -nE 's/^[[:space:]]*"ExitNodeID"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | /usr/bin/head -n 1)"
-    if [ -z "$saved_exit" ] || [ "$saved_exit" = "0" ]; then
-        saved_exit="$(printf '%s\n' "$prefs_json" | /usr/bin/sed -nE 's/^[[:space:]]*"ExitNodeIP"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | /usr/bin/head -n 1)"
-        if [ "$saved_exit" = "0.0.0.0" ] || [ "$saved_exit" = "::" ]; then
-            saved_exit=""
-        fi
-    fi
+    saved_exit="$(extract_tailscale_exit_node "$prefs_json")"
     if [ -z "$saved_exit" ]; then
+        prior_exit="$(read_tailscale_saved_exit_node)"
+        if [ -n "$prior_exit" ]; then
+            TAILSCALE_EXIT_NODE_MANAGED=1
+            TAILSCALE_SAVED_EXIT_NODE="$prior_exit"
+            echo "[helper] Inherited unfinished Tailscale Exit Node journal ($prior_exit); will restore on disconnect"
+        fi
         return 0
     fi
+    TAILSCALE_EXIT_NODE_MANAGED=1
+    TAILSCALE_SAVED_EXIT_NODE="$saved_exit"
+    write_tailscale_state
     if run_tailscale set --exit-node= >/dev/null; then
-        TAILSCALE_EXIT_NODE_MANAGED=1
-        TAILSCALE_SAVED_EXIT_NODE="$saved_exit"
         sleep 0.25
         echo "[helper] Temporarily paused Tailscale Exit Node ($saved_exit) to prevent utun routing conflict; will restore on disconnect"
     else
+        TAILSCALE_EXIT_NODE_MANAGED=0
+        TAILSCALE_SAVED_EXIT_NODE=""
+        clear_tailscale_state_if_idle
         echo "[helper] Warning: detected active Tailscale Exit Node ($saved_exit) but failed to pause (--exit-node=)"
     fi
 }
 
 restore_tailscale_exit_node() {
-    local saved_exit="$TAILSCALE_SAVED_EXIT_NODE"
+    local saved_exit="$TAILSCALE_SAVED_EXIT_NODE" prefs_json live_exit
     if [ "$TAILSCALE_EXIT_NODE_MANAGED" -ne 1 ] || [ -z "$saved_exit" ]; then
+        saved_exit="$(read_tailscale_saved_exit_node)"
+        [ -n "$saved_exit" ] || return 0
+        TAILSCALE_EXIT_NODE_MANAGED=1
+        TAILSCALE_SAVED_EXIT_NODE="$saved_exit"
+    fi
+    if ! find_tailscale_bin; then
+        echo "[helper] Warning: Tailscale CLI missing during exit node restoration ($saved_exit); keeping journal"
         return 0
     fi
-    TAILSCALE_EXIT_NODE_MANAGED=0
-    TAILSCALE_SAVED_EXIT_NODE=""
+    prefs_json="$(run_tailscale debug prefs || true)"
+    live_exit="$(extract_tailscale_exit_node "$prefs_json")"
+    if [ -n "$live_exit" ]; then
+        TAILSCALE_EXIT_NODE_MANAGED=0
+        TAILSCALE_SAVED_EXIT_NODE=""
+        clear_tailscale_state_if_idle
+        echo "[helper] Tailscale Exit Node changed by user during session ($live_exit); preserving user choice"
+        return 0
+    fi
     if run_tailscale set --exit-node="$saved_exit" >/dev/null; then
+        TAILSCALE_EXIT_NODE_MANAGED=0
+        TAILSCALE_SAVED_EXIT_NODE=""
+        clear_tailscale_state_if_idle
         echo "[helper] Restored Tailscale Exit Node (--exit-node=$saved_exit)"
     else
-        echo "[helper] Warning: failed to restore Tailscale Exit Node (--exit-node=$saved_exit)"
+        echo "[helper] Warning: failed to restore Tailscale Exit Node (--exit-node=$saved_exit); keeping journal"
     fi
 }
 
@@ -347,7 +446,9 @@ apply_physical_bindings() {
 }
 
 verify_full_vpn_routing() {
-    local bypass_line traffic_line bypass_if traffic_if dns_probe
+    local bypass_line traffic_line dns_line ipv6_line
+    local bypass_if traffic_if dns_if ipv6_if
+    local dns_probe general_probe="" candidate
     if echo "$VPS_IP" | grep -q ":"; then
         bypass_line="$(/sbin/route -n get -inet6 "$VPS_IP" 2>/dev/null || true)"
     else
@@ -355,16 +456,37 @@ verify_full_vpn_routing() {
     fi
     bypass_if="$(printf '%s\n' "$bypass_line" | awk '/interface:/{print $2; exit}')"
 
-    dns_probe="$(echo "$DNS_SERVERS" | awk '{for(i=1;i<=NF;i++) if ($i !~ /:/) {print $i; exit}}')"
-    [ -z "$dns_probe" ] && dns_probe="1.1.1.1"
-    traffic_line="$(/sbin/route -n get "$dns_probe" 2>/dev/null || true)"
+    # Verify a non-DNS public IPv4 address outside the bypass table goes through utun,
+    # proving general split routes (0/1 + 128/1) rather than only per-DNS host routes.
+    for candidate in 198.51.100.1 93.184.216.34 151.101.1.69; do
+        if [ "$candidate" != "$VPS_IP" ]; then
+            general_probe="$candidate"
+            break
+        fi
+    done
+    [ -z "$general_probe" ] && general_probe="198.51.100.1"
+    traffic_line="$(/sbin/route -n get "$general_probe" 2>/dev/null || true)"
     traffic_if="$(printf '%s\n' "$traffic_line" | awk '/interface:/{print $2; exit}')"
 
-    if [ "$bypass_if" = "$IFACE" ] && [ "$traffic_if" = "$UTUN_IF" ]; then
-        echo "[helper] route verification passed (vps=$VPS_IP->$bypass_if, traffic($dns_probe)->$traffic_if)"
+    dns_probe="$(echo "$DNS_SERVERS" | awk '{for(i=1;i<=NF;i++) if ($i !~ /:/) {print $i; exit}}')"
+    [ -z "$dns_probe" ] && dns_probe="1.1.1.1"
+    dns_line="$(/sbin/route -n get "$dns_probe" 2>/dev/null || true)"
+    dns_if="$(printf '%s\n' "$dns_line" | awk '/interface:/{print $2; exit}')"
+
+    if [ "$ROUTES6_ADDED" -eq 1 ]; then
+        ipv6_line="$(/sbin/route -n get -inet6 2001:4860:4860::8888 2>/dev/null || true)"
+        ipv6_if="$(printf '%s\n' "$ipv6_line" | awk '/interface:/{print $2; exit}')"
     else
-        echo "[helper] Warning: route verification mismatch (vps=$VPS_IP->${bypass_if:-none} expected=${IFACE:-none}; traffic($dns_probe)->${traffic_if:-none} expected=${UTUN_IF:-none})"
+        ipv6_if="$UTUN_IF"
     fi
+
+    if [ "$bypass_if" = "$IFACE" ] && [ "$traffic_if" = "$UTUN_IF" ] && [ "$dns_if" = "$UTUN_IF" ] && [ "$ipv6_if" = "$UTUN_IF" ]; then
+        echo "[helper] route verification passed (vps=$VPS_IP->$bypass_if, traffic($general_probe)->$traffic_if, dns($dns_probe)->$dns_if)"
+        return 0
+    fi
+
+    echo "[helper] Warning: route verification mismatch (vps=$VPS_IP->${bypass_if:-none} expected=${IFACE:-none}; traffic($general_probe)->${traffic_if:-none} expected=${UTUN_IF:-none}; dns($dns_probe)->${dns_if:-none}; v6->${ipv6_if:-none})"
+    return 1
 }
 
 apply_bypass_cidrs() {
@@ -646,7 +768,17 @@ done
 /sbin/route -n add -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
 /sbin/route -n add -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
 apply_proxy_cidrs
-verify_full_vpn_routing
+if ! verify_full_vpn_routing; then
+    echo "[helper] Retrying Full VPN route verification after repair..."
+    sleep 0.25
+    switch_vps_bypass_route "$IFACE" "$GATEWAY" "$GATEWAY6"
+    /sbin/route -n add -net 0.0.0.0/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
+    /sbin/route -n add -net 128.0.0.0/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
+    if ! verify_full_vpn_routing; then
+        echo "error:Full VPN route verification failed (vps=${VPS_IP}, iface=${IFACE}, utun=${UTUN_IF})" > "$STATUS_FILE"
+        exit 1
+    fi
+fi
 
 echo "running:$UTUN_IF" > "$STATUS_FILE"
 echo "[helper] VPN active on $UTUN_IF"
@@ -682,7 +814,16 @@ while true; do
             GATEWAY6="$CUR_GATEWAY6"
             SERVICE="$CUR_SERVICE"
             apply_physical_bindings "keep_vps"
-            verify_full_vpn_routing
+            if ! verify_full_vpn_routing; then
+                echo "[helper] Retrying network-switch route verification..."
+                sleep 0.25
+                switch_vps_bypass_route "$IFACE" "$GATEWAY" "$GATEWAY6"
+                apply_physical_bindings "keep_vps"
+                if ! verify_full_vpn_routing; then
+                    echo "error:Route verification failed after network refresh" > "$STATUS_FILE"
+                    break
+                fi
+            fi
             echo "[helper] network refresh complete ($IFACE/$GATEWAY)"
         fi
     fi

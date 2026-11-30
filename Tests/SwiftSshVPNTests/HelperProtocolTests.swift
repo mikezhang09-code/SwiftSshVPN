@@ -93,11 +93,122 @@ final class HelperProtocolTests: XCTestCase {
             authPath: "/tmp/auth.json",
             plistTempPath: "/tmp/helper.plist"
         )
-        XCTAssertTrue(cmd.contains("/bin/launchctl bootout system/\(TunnelHelperClient.daemonLabel)"))
-        XCTAssertTrue(cmd.contains("/bin/launchctl print system/\(TunnelHelperClient.daemonLabel)"))
+        XCTAssertTrue(cmd.contains("set -e;"))
+        XCTAssertTrue(cmd.contains("'/bin/launchctl' bootout system/\(TunnelHelperClient.daemonLabel)"))
+        XCTAssertTrue(cmd.contains("'/bin/launchctl' print system/\(TunnelHelperClient.daemonLabel)"))
         XCTAssertTrue(cmd.contains("/bin/rm -f '\(TunnelHelperClient.socketPath)'"))
-        XCTAssertTrue(cmd.contains("/bin/launchctl bootstrap system"))
+        XCTAssertTrue(cmd.contains("'/bin/launchctl' bootstrap system"))
         XCTAssertFalse(cmd.contains("kickstart -k"))
+    }
+
+    func testInstallCommandExecutionFailsOnMissingBinaryAndStuckLaunchd() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swiftsshvpn-install-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let srcDir = root.appendingPathComponent("src", isDirectory: true)
+        let dstDir = root.appendingPathComponent("dst", isDirectory: true)
+        let launchdDir = root.appendingPathComponent("launchd", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: launchdDir, withIntermediateDirectories: true)
+
+        let helperSrc = srcDir.appendingPathComponent("SwiftSshVPNHelper")
+        let hevSrc = srcDir.appendingPathComponent("hev-socks5-tunnel")
+        let shSrc = srcDir.appendingPathComponent("vpn-helper.sh")
+        let authSrc = srcDir.appendingPathComponent("auth.json")
+        let plistSrc = srcDir.appendingPathComponent("daemon.plist")
+        let plistDst = launchdDir.appendingPathComponent("com.swiftsshvpn.helper.plist")
+        let sockDst = root.appendingPathComponent("helper.sock")
+
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: helperSrc)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: hevSrc)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: shSrc)
+        try Data("{\"uid\":501}\n".utf8).write(to: authSrc)
+        try Data("<plist/>\n".utf8).write(to: plistSrc)
+
+        let fakeLaunchctl = root.appendingPathComponent("launchctl")
+        let fakeLaunchctlStuck = root.appendingPathComponent("launchctl-stuck")
+        try Data("""
+        #!/bin/sh
+        case "$1" in
+          bootout) exit 0 ;;
+          print) exit 1 ;;
+          enable) exit 1 ;; # enable failure must remain isolated and not break install
+          bootstrap) exit 0 ;;
+        esac
+        exit 0
+        """.utf8).write(to: fakeLaunchctl)
+        try Data("""
+        #!/bin/sh
+        case "$1" in
+          print) exit 0 ;; # old job refuses to unload
+        esac
+        exit 0
+        """.utf8).write(to: fakeLaunchctlStuck)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeLaunchctl.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeLaunchctlStuck.path)
+
+        @discardableResult
+        func runBash(_ cmd: String) throws -> Int32 {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/bash")
+            p.arguments = ["-c", cmd]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            p.waitUntilExit()
+            return p.terminationStatus
+        }
+
+        // 1. Missing binary must fail non-zero rather than being masked by `launchctl enable || true`.
+        let missingCmd = TunnelHelperClient.installShellCommand(
+            helperExePath: srcDir.appendingPathComponent("does-not-exist").path,
+            hevBinPath: hevSrc.path,
+            helperShPath: shSrc.path,
+            authPath: authSrc.path,
+            plistTempPath: plistSrc.path,
+            installDirOverride: dstDir.path,
+            plistPathOverride: plistDst.path,
+            socketPathOverride: sockDst.path,
+            launchctlBin: fakeLaunchctl.path,
+            skipChown: true
+        )
+        XCTAssertNotEqual(try runBash(missingCmd), 0, "missing source binary must fail install script")
+
+        // 2. Stuck old launchd job must abort instead of overwriting files.
+        let stuckCmd = TunnelHelperClient.installShellCommand(
+            helperExePath: helperSrc.path,
+            hevBinPath: hevSrc.path,
+            helperShPath: shSrc.path,
+            authPath: authSrc.path,
+            plistTempPath: plistSrc.path,
+            installDirOverride: dstDir.path,
+            plistPathOverride: plistDst.path,
+            socketPathOverride: sockDst.path,
+            launchctlBin: fakeLaunchctlStuck.path,
+            skipChown: true
+        )
+        XCTAssertNotEqual(try runBash(stuckCmd), 0, "stuck old job must abort before file replacement")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dstDir.appendingPathComponent("SwiftSshVPNHelper").path))
+
+        // 3. Valid files succeed even if `launchctl enable` returns exit code 1.
+        let validCmd = TunnelHelperClient.installShellCommand(
+            helperExePath: helperSrc.path,
+            hevBinPath: hevSrc.path,
+            helperShPath: shSrc.path,
+            authPath: authSrc.path,
+            plistTempPath: plistSrc.path,
+            installDirOverride: dstDir.path,
+            plistPathOverride: plistDst.path,
+            socketPathOverride: sockDst.path,
+            launchctlBin: fakeLaunchctl.path,
+            skipChown: true
+        )
+        XCTAssertEqual(try runBash(validCmd), 0)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: dstDir.appendingPathComponent("SwiftSshVPNHelper").path))
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: dstDir.appendingPathComponent("vpn-helper.sh").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plistDst.path))
     }
 
     func testUnixSocketHelperProtocolRoundTripStartPollStop() throws {

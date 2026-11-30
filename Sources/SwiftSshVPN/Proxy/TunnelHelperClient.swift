@@ -134,28 +134,50 @@ final class TunnelHelperClient: @unchecked Sendable {
         hevBinPath: String,
         helperShPath: String,
         authPath: String,
-        plistTempPath: String
+        plistTempPath: String,
+        installDirOverride: String? = nil,
+        plistPathOverride: String? = nil,
+        socketPathOverride: String? = nil,
+        launchctlBin: String = "/bin/launchctl",
+        skipChown: Bool = false
     ) -> String {
-        let authInstallPath = "\(installDir)/\(HelperAuthorization.recordFileName)"
+        let targetDir = installDirOverride ?? installDir
+        let targetPlist = plistPathOverride ?? plistPath
+        let targetSocket = socketPathOverride ?? socketPath
+        let authInstallPath = "\(targetDir)/\(HelperAuthorization.recordFileName)"
+        let ownerFlags = skipChown ? "" : "-o root -g wheel "
+        let dirChown = skipChown ? "" : "/usr/sbin/chown root:wheel \(shellEscape(targetDir)); "
+        let launchctlEsc = shellEscape(launchctlBin)
+        let helperDst = "\(targetDir)/SwiftSshVPNHelper"
+        let hevDst = "\(targetDir)/hev-socks5-tunnel"
+        let shDst = "\(targetDir)/vpn-helper.sh"
+
         return """
-        /bin/launchctl bootout system/\(daemonLabel) >/dev/null 2>&1 || true; \
+        set -e; \
+        \(launchctlEsc) bootout system/\(daemonLabel) >/dev/null 2>&1 || true; \
+        unloaded=0; \
         for _ in $(seq 1 30); do \
-            /bin/launchctl print system/\(daemonLabel) >/dev/null 2>&1 || break; \
+            if ! \(launchctlEsc) print system/\(daemonLabel) >/dev/null 2>&1; then unloaded=1; break; fi; \
             /bin/sleep 0.1; \
         done; \
-        /bin/rm -f \(shellEscape(socketPath)) && \
-        /bin/mkdir -p \(shellEscape(installDir)) && \
-        /bin/chmod 755 \(shellEscape(installDir)) && \
-        /usr/sbin/chown root:wheel \(shellEscape(installDir)) && \
-        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(helperExePath)) \(shellEscape("\(installDir)/SwiftSshVPNHelper")) && \
-        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(hevBinPath)) \(shellEscape("\(installDir)/hev-socks5-tunnel")) && \
-        /usr/bin/install -m 755 -o root -g wheel \(shellEscape(helperShPath)) \(shellEscape("\(installDir)/vpn-helper.sh")) && \
-        /usr/bin/install -m 644 -o root -g wheel \(shellEscape(authPath)) \(shellEscape(authInstallPath)) && \
-        /usr/bin/install -m 644 -o root -g wheel \(shellEscape(plistTempPath)) \(shellEscape(plistPath)) && \
-        /bin/launchctl enable system/\(daemonLabel) >/dev/null 2>&1 || true; \
+        if [ "$unloaded" -ne 1 ]; then echo "Timed out waiting for existing \(daemonLabel) daemon to unload" >&2; exit 1; fi; \
+        /bin/rm -f \(shellEscape(targetSocket)); \
+        /bin/mkdir -p \(shellEscape(targetDir)); \
+        /bin/chmod 755 \(shellEscape(targetDir)); \
+        \(dirChown)/usr/bin/install -m 755 \(ownerFlags)\(shellEscape(helperExePath)) \(shellEscape(helperDst)); \
+        /usr/bin/install -m 755 \(ownerFlags)\(shellEscape(hevBinPath)) \(shellEscape(hevDst)); \
+        /usr/bin/install -m 755 \(ownerFlags)\(shellEscape(helperShPath)) \(shellEscape(shDst)); \
+        /usr/bin/install -m 644 \(ownerFlags)\(shellEscape(authPath)) \(shellEscape(authInstallPath)); \
+        /usr/bin/install -m 644 \(ownerFlags)\(shellEscape(plistTempPath)) \(shellEscape(targetPlist)); \
+        [ -x \(shellEscape(helperDst)) ]; \
+        [ -x \(shellEscape(hevDst)) ]; \
+        [ -x \(shellEscape(shDst)) ]; \
+        [ -f \(shellEscape(authInstallPath)) ]; \
+        [ -f \(shellEscape(targetPlist)) ]; \
+        \(launchctlEsc) enable system/\(daemonLabel) >/dev/null 2>&1 || true; \
         bootstrapped=0; \
         for _ in 1 2 3; do \
-            if /bin/launchctl bootstrap system \(shellEscape(plistPath)); then bootstrapped=1; break; fi; \
+            if \(launchctlEsc) bootstrap system \(shellEscape(targetPlist)); then bootstrapped=1; break; fi; \
             /bin/sleep 0.5; \
         done; \
         [ "$bootstrapped" -eq 1 ]
