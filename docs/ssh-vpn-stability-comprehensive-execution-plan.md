@@ -1,0 +1,700 @@
+# SwiftSshVPN comprehensive stability execution plan
+
+## Purpose
+
+This document updates the stability and performance plan after the latest implementation work, through commit `c8f67a6` (`Eliminate hidden tab layout churn and redundant @Published UI updates`). It records what is now implemented, what remains risky, and the tests required before treating the VPN as release-ready.
+
+The recent implementation has addressed much of the earlier plan. The remaining work is concentrated in ownership boundaries, stale asynchronous results, route-policy correctness, durable preference restoration, and production diagnostics. This is an implementation plan, not a claim that macOS PF, route, launchd, Tailscale, or packet behavior has been validated in this Linux review environment.
+
+> **Revision (2026-11-30, second review).** A source review at `c8f67a6` confirmed findings F1–F8 against the code, with the severities adjusted in the table below. It also found five issues the plan did not cover (F9–F13). Three of them (aggressive SSH keepalive, hev's idle-session timeout, and the ProxyJump routing loop) are more likely to cause disconnects users notice than the lifecycle races in changesets A and B. This revision adds:
+>
+> - **Changeset 0**: small stability fixes, done first, with baseline measurements before and after.
+> - **Changeset P**: performance work. The original plan only measured performance.
+>
+> It also corrects the build status: GitHub Actions CI (build, tests, and release build on macOS 15) passes on `c8f67a6` and the four commits before it.
+
+## Executive outcome
+
+The next implementation cycle should establish these invariants:
+
+1. A stale client or daemon callback cannot stop a newer helper run or remove its PF protection.
+2. A required kill switch cannot fail silently while the application reports a usable connection.
+3. A liveness result from an old SSH pool cannot mutate a replacement pool or trigger recovery against it.
+4. Remote destination failures cannot carry stale local worker-failure history into a later quarantine decision.
+5. IPv6 readiness and split-tunnel verification describe the configured policy and the routes that actually exist.
+6. Tailscale restoration survives crashes and preserves explicit user changes.
+7. Diagnostics identify the helper run, pool generation, and recovery episode involved in a disconnect.
+8. A slow upload, a short Wi-Fi gap, or an idle long-lived flow does not by itself end an SSH worker or a tunneled TCP session.
+9. Every host the SSH transport actually connects to (VPS or jump host) bypasses utun and is allowed by the kill switch.
+
+Implement the work in six changesets:
+
+| Changeset | Priority | Scope | Completion gate |
+| --- | --- | --- | --- |
+| 0. Disconnect-cause quick fixes | **P0** | Keepalive, hev idle timeout, ProxyJump bypass, PF enable verification, remote-rejection reset, DNS stall attribution | Baseline taken; idle-flow, upload-saturation, and jump-host checks pass on macOS |
+| A. Protected helper lifecycle | P1 | PF ownership, stale stops, daemon restart, failed enforcement | Lifecycle tests and macOS PF/restart checks pass |
+| B. Generation-safe SSH recovery | P1 | Probe generations, pool consistency (B2 moved to changeset 0) | Stale-result and replacement tests pass |
+| C. Route and Tailscale correctness | P2 | IPv6 readiness, durable restoration (C2 lowered to P3) | Route-policy and user-change tests pass |
+| P. Performance | P2 | Fast bulk route installation, hev memory defaults, VPS tuning | Before/after numbers against the changeset 0 baseline |
+| D. Diagnostics and release validation | P2 | Run IDs, disconnect metrics, flow accounting, soak testing | CI, packet checks, and extended soak pass |
+
+Changeset 0 goes first. It is small, it targets the most likely causes of disconnects users see, and its baseline is needed to judge every later change. Changesets A and B can then be developed in parallel, but merge them only with the integration tests described below. Do not make another broad architecture rewrite.
+
+The previous rule, "do not tune keepalive values until lifecycle guarantees are verified", is withdrawn. The current values (F9) are themselves a likely cause of worker loss. They should be moved to a conservative setting now and then tuned against measurements.
+
+## Current implementation status
+
+### Implemented or substantially addressed
+
+The following earlier findings are now materially addressed in source and tests, although macOS runtime proof is still required where noted:
+
+- SOCKS dial outcomes distinguish local worker failure, protocol failure, remote rejection, timeout, and cancellation.
+- Remote SOCKS rejection no longer directly penalizes a worker or forces an alternate-worker retry.
+- Pool escalation uses independent liveness probes with cooldown and a bounded recovery window.
+- Dead replacement workers are filtered, and an empty replacement pool is rejected.
+- Worker readiness is checked during launch, including launch-time process exits.
+- Helper lifecycle mutations are serialized through a dedicated queue.
+- Run-scoped stop ownership and `preserveKillSwitch` are represented in the helper protocol.
+- Helper socket timeouts distinguish command timeout from server-close behavior.
+- PF command input uses temporary-file stdin and concurrent output draining, avoiding the large-input pipe deadlock.
+- PF rules use `no state`, reducing disruption to established SSH and utun flows.
+- PF rules bind to the concrete live `utunN` interface instead of a literal interface name.
+- Large bypass lists use PF tables.
+- Stalled post-CONNECT workers are deprioritized or quarantined, and DNS retry rotates away from the failed worker/port.
+- Website HTTPS-over-SOCKS5 diagnostics have bounded concurrency and clearer CFNetwork error `310` handling.
+- Recommended, China split-tunnel, strict kill-switch, and system-proxy presets plus conflict warnings are available.
+- Installer behavior covers missing binaries, stuck launchd jobs, successful installation, and optional `launchctl enable` failure.
+- Repeated identical connection counters, byte counters, runtime snapshots, and event snapshots no longer publish redundant `@Published` updates.
+- Idle zero-throughput samples stop appending after the series is already flat, reducing redraw and allocation churn while preserving active-traffic samples and the sample cap.
+- The browser tab remains mounted across tab switches so its `WKWebView` session is preserved, while stateless log and diagnostics panels no longer incur hidden AppKit layout work.
+- `bash -n` and source-level whitespace checks pass for the reviewed changes.
+
+### Still requiring implementation or proof
+
+- PF ownership is not durably reconciled across helper restart, and required PF activation can still be logged and ignored.
+- A nil-ID client stop can still be interpreted as an unscoped stop by the helper.
+- Liveness probes do not validate pool epoch or worker generation before mutating health.
+- A remote rejection does not clear all stale local worker-failure state.
+- IPv6 readiness can accept one route when both split routes are required, and it has a false-success path when IPv6 routes are absent.
+- Tailscale restoration journal cleanup can still depend on in-memory ownership flags.
+- Helper run IDs, authoritative disconnect increments, and retired-worker flow accounting are incomplete.
+- The new conditional mounting of `PortForwardsView` can reset its local form state when the user changes tabs; this needs either state hoisting or an explicit UX decision and test.
+- The five-second SSH keepalive interval with count two is likely too aggressive (see F9). Move it to a conservative value now (changeset 0), then measure.
+- hev's `read-write-timeout` (120 s by default) probably closes idle tunneled TCP sessions (F10).
+- ProxyJump profiles do not bypass or allow the jump host in Full VPN mode (F11).
+- A PF enable that fails or prints no token is still recorded as an active kill switch (F12).
+- A single slow DNS-over-TCP answer is recorded as a stall against the SSH worker (F13).
+- Bypass-route installation spawns one `route` process per CIDR (5,499 entries in `china_ipv4.txt`), which is slow for the China preset (P1).
+- Swift compilation and unit tests **do** pass in GitHub Actions CI (macOS 15) through `c8f67a6`. macOS networking, PF, launchd, and packet-level runtime tests have still not been run.
+
+## Findings driving the plan
+
+### Verification of F1–F8 at `c8f67a6`
+
+| Finding | Confirmed in code | Revised severity | Evidence |
+| --- | --- | --- | --- |
+| F1 Helper restart / PF failure fails open | Yes | **High** | `SwiftSshVPNHelper/main.swift:141` flushes the anchor unconditionally at startup; `:644` SIGTERM handler calls `stopActive()` outside `lifecycleQueue`; `VPNManager.swift:1197` only logs `setSystemKillSwitch` failure |
+| F2 Stale nil-ID stop | Yes, and wider | Medium | Also, the `killswitch` command with `block == false` (`main.swift:611`) disables PF with no owner check at all |
+| F3 Probe not generation-aware | Yes | Medium (rare) | `verifyPoolLivenessAndEscalateIfDead` (`VPNManager.swift:1322`) keeps the `OpenSshPortPool` instance, but escalation reuses that instance via `replaceAll(ports: [])`, so the instance alone does not identify a generation |
+| F4 Stale failure history after remote rejection | Yes | Low–medium | `Socks5Dialer.swift:264` resets only `consecutiveTimeouts` |
+| F5 IPv6 readiness false result | Yes | Medium | `vpn-helper.sh:768-769` share one `ROUTES6_ADDED` flag; `:479` substitutes `UTUN_IF` when no IPv6 route was added |
+| F5 (bypass-aware probes) | Technically yes | **Low** | The first probe candidate is `198.51.100.1` (TEST-NET-3), which no preset bypasses; only a user-entered bypass covering it triggers the false failure |
+| F6 Tailscale journal durability | Yes | Medium (Tailscale users only) | `clear_tailscale_state_if_idle` (`vpn-helper.sh:195`) deletes the journal based on in-memory flags |
+| F7 Diagnostics incomplete | Yes | Low | `VPNManager.swift:3168` passes `helperRunId: nil`; `incrementDisconnects()` has no production caller |
+| F8 Port Forward draft state | Yes | Low (UX) | Doesn't affect stability |
+
+### F9 — SSH keepalive settings likely cause false worker deaths
+
+`OpenSshTunnelProcess.swift:57-58` passes `ServerAliveInterval=5` and `ServerAliveCountMax=2`, so ssh exits after roughly 10–15 s without a keepalive reply. Keepalive requests travel inside the SSH stream, behind any data already queued in the socket send buffer. During a saturating upload on a slow or bufferbloated uplink (e.g. several MB queued at a few Mbit/s), during a Wi-Fi roam, or after a brief radio sleep, a reply can easily take longer than that. The worker then exits, and every flow on it breaks. The application already has its own liveness probes, stall detection, and network-change refresh, so ssh's keepalive does not also need to fire this quickly.
+
+### F10 — hev likely closes idle tunneled TCP sessions after two minutes
+
+`HevTunnelConfig.readWriteTimeoutMs` defaults to 120 000 ms (`HelperProtocol.swift:38`). In the vendored hev-socks5-tunnel 2.9.3, the read/write timeout applies to the whole data-copy (splice) phase of each session (`vendor/hev-socks5-tunnel/src/hev-socks5-session.c:42`). A tunneled TCP connection with no traffic in either direction for 120 s is therefore likely to be closed locally, even though both endpoints still consider it open. Idle SSH sessions, websockets, database connections, IMAP IDLE, and similar long-lived flows would see this as the VPN dropping them. **Confirm on macOS** with an idle interactive `ssh` session through Full VPN.
+
+### F11 — ProxyJump profiles likely create a routing loop in Full VPN mode
+
+With `-J`, ssh's TCP connection goes to the jump host, not to the target VPS. The helper's bypass host route, the PF `pass out … to <VPS> port <sshPort>` rule, and route verification cover only the resolved target IP. `vpn-helper.sh` and `HelperProtocol.swift` have no jump-host handling. Once the `0/1` and `128/1` routes are installed, packets to the jump host are routed into utun and back through the same SSH tunnel. With the system kill switch on, PF also blocks them. Recovery would fail for the same reason. **Confirm on macOS** with a jump-host profile.
+
+### F12 — A failed PF enable can still be recorded as an active kill switch
+
+In `HelperDaemonState.enableSystemKillSwitch` (`main.swift:105-116`), when `pfctl -E` fails or its output has no parseable token, the code still sets `pfKillSwitchActive = true` and returns success. The anchor rules may then be loaded while PF is disabled, so nothing is blocked. A missing token also means the PF enable reference can never be released with `-X`.
+
+### F13 — DNS-over-TCP slowness is recorded as an SSH worker stall
+
+`DnsTcpConnection` records `pool.recordPostConnectStall(on:)` when one in-flight query gets no upstream bytes for 2.5 s (`Socks5Server.swift:1088-1091`). On a 200 ms+ lossy path, or when a resolver is slow on an uncached name, this is a resolver delay, not proof the worker is broken. Those stalls feed quarantine (`isQuarantinedLocked`) and `areAllWorkersSuspectingBlackhole`, which can cause pool escalation and whole-pool reconnects that were not needed.
+
+### F1 — Helper restart and PF failure can still fail open
+
+`HelperDaemonState.cleanupOrphanedKillSwitchAtStartup()` still flushes the managed PF anchor and removes token state at startup without a persisted active-run/process ownership journal. A launchd restart can therefore remove protection from a still-live session.
+
+The SIGTERM handler calls `stopActive()` outside the lifecycle queue, so shutdown can interleave with start, stop, or kill-switch mutation. In addition, `VPNManager.setProxyKillSwitchBlocking` and helper-repair paths log PF activation errors and continue. When a configured system kill switch is required, that failure must be a protected recovery failure, not an advisory warning.
+
+### F2 — A stale nil-ID stop can affect a newer run
+
+`TunnelHelperClient.stop()` can send a stop request with a nil run ID. The helper ownership predicate currently permits nil requested identity to stop whichever run is active. A delayed old client request can therefore stop a newer run.
+
+Existing tests cover mismatched nonempty run IDs but do not exercise a delayed nil-ID request against the actual daemon lifecycle.
+
+### F3 — Liveness probes are not pool-generation aware
+
+`verifyPoolLivenessAndEscalateIfDead` validates the connection attempt, but not the supervisor pool epoch, pool instance, or worker registration generation. A refresh can replace workers while an old probe is awaiting a SOCKS result. The old probe can then record health on a replacement worker or escalate the replacement pool.
+
+### F4 — Remote rejection leaves stale local failure history
+
+The remote-rejection branch increments a diagnostic counter and avoids direct quarantine, but it does not clear `consecutiveFailures`, `lastFailureAt`, or `consecutiveStalls`. A worker with old local failures can therefore be quarantined after an isolated later transport failure.
+
+### F5 — IPv6 and bypass verification can report a false result
+
+The shell helper uses one `ROUTES6_ADDED` flag for both `::/1` and `8000::/1`. If either route succeeds, the verifier can treat IPv6 as ready. If neither succeeds, the verifier can assign the expected utun interface instead of failing or reporting IPv6 as disabled.
+
+The fixed IPv4 verification addresses also do not consult configured bypass CIDRs, so an intentional physical-interface route can be reported as a failure.
+
+### F6 — Tailscale restoration ownership is not fully durable
+
+`clear_tailscale_state_if_idle` can remove the persisted journal based on in-memory `TAILSCALE_*_MANAGED` flags. After a crash or partial initialization, those flags may be zero while a restoration obligation remains. The journal also lacks a version, run owner, and explicit record of the application-applied state needed to distinguish a user change from an application pause.
+
+### F7 — Diagnostics do not yet identify the complete recovery episode
+
+`ConnectionEvent.helperRunId` is still populated with `nil` in production event creation. `RuntimeMetricsCollector.incrementDisconnects()` has no authoritative production caller. Pool-refresh drain still uses manager-wide `activeConnections` rather than flow leases owned by retired workers.
+
+### F8 — UI churn optimization needs state-retention validation
+
+Commit `c8f67a6` correctly removes redundant `@Published` assignments and suppresses repeated idle throughput samples. It also keeps the browser mounted, which preserves the expensive `WKWebView` session.
+
+The other panels are now conditionally mounted. `PortForwardsView` owns its input fields as local `@State`, so switching away from the tab can discard an unfinished local-port, remote-host, or remote-port entry. The implementation should either hoist draft state into `MainView`/a dedicated model or document that drafts are intentionally discarded. Add a UI test for tab switching before calling this behavior complete.
+
+## Change set 0 — Disconnect-cause quick fixes (do first)
+
+Each item is small and self-contained. Take the baseline in 0.0 before merging any of them so the effect can be measured.
+
+### 0.0 Baseline measurement
+
+Before any change, record on a real Mac with a test VPS:
+
+- Time to a usable SOCKS listener, and time to usable Full VPN routing.
+- Worker exits and whole-pool reconnects per hour during: idle; a saturating upload (e.g. `iperf3 -R` or a large `scp` upstream); browsing; sleep/wake.
+- Whether an idle interactive `ssh` session through Full VPN survives 5, 10, and 30 minutes.
+- Throughput of one long transfer and of 8 parallel transfers.
+- Resident memory with about 300 concurrent browser connections.
+- Connect time and Wi-Fi→Ethernet switch time with the China bypass preset on and off.
+
+Store the results in `docs/` with the commit hash.
+
+### 0.1 Conservative SSH keepalive (F9)
+
+Files: `Sources/SwiftSshVPN/SSH/OpenSshTunnelProcess.swift`, `Sources/SwiftSshVPN/Model/VPNProfile.swift`
+
+1. Change the default to `ServerAliveInterval=10` and `ServerAliveCountMax=3` (about 30 s).
+2. Make both values profile settings within bounded ranges, so users on lossy links can adjust them.
+3. Rely on the existing application liveness probes and network-change refresh for faster detection.
+
+Acceptance: during a saturating upload on a throttled uplink (for example 2 Mbit/s with Network Link Conditioner), worker exits are zero over 10 minutes. A real VPS outage is still detected within about 30–40 s.
+
+### 0.2 Stop hev from closing idle sessions (F10)
+
+Files: `Sources/HelperAuthorization/HelperProtocol.swift`, `Sources/SwiftSshVPN/Resources/vpn-helper.sh`
+
+1. First confirm the behavior: an idle `ssh` session through Full VPN is closed after about 120 s with the current default.
+2. If confirmed, raise the `readWriteTimeoutMs` default to the current clamp maximum (600 000). Consider raising the clamp (e.g. to 3 600 000) so long-idle flows rely on the endpoints' own keepalives.
+3. Keep `connectTimeoutMs` separate; it only governs connection setup.
+
+Acceptance: an idle `ssh` session and an idle websocket survive 30 minutes through Full VPN.
+
+### 0.3 Jump-host bypass and kill-switch allowance (F11)
+
+Files: `Sources/SwiftSshVPN/App/VPNManager.swift`, `Sources/HelperAuthorization/HelperProtocol.swift`, `Sources/SwiftSshVPNHelper/main.swift`, `Sources/SwiftSshVPN/Resources/vpn-helper.sh`
+
+1. When `proxyJump` is set, resolve the first jump host, using `ssh -G` so `~/.ssh/config` aliases, `HostName`, and `Port` apply. Pass its IP and port to the helper as an extra transport endpoint.
+2. The helper adds a bypass host route and a PF `pass out` rule for each transport endpoint, the same way it does for the VPS. Route verification checks each one.
+3. If resolution fails, refuse to start Full VPN for that profile with an actionable error, rather than starting a tunnel that loops.
+4. Re-apply the endpoint routes on network change, as is already done for the VPS route.
+
+Acceptance: a jump-host profile reaches a connected Full VPN state, survives a Wi-Fi switch, and keeps working with the system kill switch on. A packet capture shows the jump-host connection leaving on the physical interface.
+
+### 0.4 Verify PF is actually enabled (F12)
+
+File: `Sources/SwiftSshVPNHelper/main.swift`
+
+1. Check the exit status of `pfctl -E`. If it fails, return an error and do not set `pfKillSwitchActive`.
+2. If no token can be parsed, confirm with `pfctl -s info` that the status is `Enabled`. If it isn't, return an error.
+3. Feed this error into the A4 protected-failure path.
+
+Acceptance: a simulated `pfctl -E` failure produces no connected state with the system kill switch on.
+
+### 0.5 Reset stale failure history on remote rejection (F4, formerly B2)
+
+File: `Sources/SwiftSshVPN/Proxy/Socks5Dialer.swift`
+
+On `.remoteRejection`, also clear `consecutiveFailures`, `consecutiveStalls`, and `lastFailureAt`, and keep incrementing the cumulative `remoteRejections` counter. Use B2's acceptance tests.
+
+### 0.6 Stop DNS slowness from counting against workers (F13)
+
+File: `Sources/SwiftSshVPN/Proxy/Socks5Server.swift`
+
+1. Do not call `recordPostConnectStall` from the DNS-over-TCP timeout path. Record a separate DNS-stall metric instead.
+2. Count a worker as suspect only if a second, independent signal agrees (a TCP flow stall on the same worker, or a failed liveness probe).
+3. Optionally raise the per-query timeout to about 4 s on high-RTT links, keeping resolver failover.
+
+Acceptance: injecting 3 s resolver delays for 5 minutes causes no worker quarantine and no pool escalation.
+
+## Change set A — Protected helper lifecycle
+
+### A1. Make client mutation ownership mandatory
+
+Files:
+
+- `Sources/SwiftSshVPN/Proxy/TunnelHelperClient.swift`
+- `Sources/HelperAuthorization/HelperProtocol.swift`
+- `Sources/SwiftSshVPNHelper/main.swift`
+
+Implementation:
+
+1. Require a nonempty run ID for client-originated `stop` requests.
+2. If `TunnelHelperClient` has no run ID, do not send a nil-ID stop. Cancel only the local monitor and return a typed no-active-owner result.
+3. Reserve an unscoped stop for an explicit daemon-shutdown/admin path that a normal app client cannot issue.
+4. Apply the same owner check to kill-switch disable operations. Today the `killswitch` command with `block == false` (`main.swift:611`) disables PF with no run-ID check at all; it must require the owning run ID.
+5. Return a distinct stale/superseded response so the caller can distinguish an ownership mismatch from a helper failure.
+
+Acceptance tests:
+
+- A delayed stop with run ID A cannot stop active run B.
+- A delayed stop with no run ID cannot stop active run B.
+- A delayed old stop cannot clear PF state belonging to a successor run.
+- The current run can disconnect and release only its own PF state.
+
+### A2. Serialize all helper shutdown paths
+
+Implementation:
+
+1. Route SIGTERM handling through the lifecycle queue or lifecycle actor.
+2. Make shutdown mutually exclusive with start, stop, and kill-switch mutation.
+3. Keep read-only polling outside the mutation queue where possible, but return the run identity observed by each response.
+4. Make repeated stop and shutdown operations idempotent.
+
+Acceptance tests:
+
+- SIGTERM concurrent with start leaves one final owner and no interleaved PF cleanup.
+- SIGTERM concurrent with stop does not double-remove anchors or tokens.
+- Repeated stop requests do not affect a successor run.
+
+### A3. Reconcile PF ownership before clearing state
+
+Implementation:
+
+1. Persist active run ID, helper process identity, control directory, and PF ownership token in a root-owned journal.
+2. At daemon startup, inspect journal and process/control-directory state before flushing the anchor.
+3. If the previous run is alive, preserve or reconcile its protection.
+4. If it is definitely dead, clear only the application-owned anchor and token, then remove the journal.
+5. Make cleanup idempotent and verify the postcondition where practical.
+
+Acceptance tests:
+
+- Restarting the daemon with a live VPN process does not remove protection.
+- Restarting after a crashed VPN process removes stale application-owned protection.
+- A missing or malformed journal fails closed when a configured kill switch is active.
+- Unrelated PF anchors are untouched.
+
+### A4. Treat required PF failure as a hard protected-recovery failure
+
+Implementation:
+
+1. If `systemKillSwitch` is enabled and PF activation fails, do not publish connected state or continue ordinary repair.
+2. Keep proxy-level blocking active while reporting a protected recovery/error state.
+3. During helper repair, confirm successor PF protection before tearing down the old protected run.
+4. If PF cannot be confirmed, retain the old protected run where possible or stop traffic and report an actionable error.
+5. Treat `preserveKillSwitch` as ownership transfer, not permission to ignore failed activation.
+6. Make `VPNManager.setProxyKillSwitchBlocking` (`VPNManager.swift:1180-1201`) wait for the helper's result and act on a failure. It currently runs as a detached task that only logs the error.
+7. Build on 0.4: a PF "enable" is confirmed only by a successful `pfctl -E` plus PF status `Enabled`.
+
+Acceptance tests:
+
+- PF enable failure during startup produces no connected state.
+- Anchor-load failure during repair leaves protection active and traffic blocked.
+- A successor takes ownership only after PF confirmation.
+- Manual disconnect explicitly releases application-owned protection.
+
+## Change set B — Generation-safe SSH recovery
+
+### B1. Add generation tokens to liveness probes
+
+Files:
+
+- `Sources/SwiftSshVPN/App/VPNManager.swift`
+- `Sources/SwiftSshVPN/Proxy/Socks5Dialer.swift`
+- `Sources/SwiftSshVPN/App/TunnelSupervisor.swift`
+
+Implementation:
+
+1. Capture attempt ID, supervisor pool epoch, pool object/generation, and selected worker generation when a probe begins.
+2. Before recording success/failure or escalating, require all captured identities to match the current session.
+3. Suppress health mutation and recovery when a probe is stale, while recording a structured stale-probe event.
+4. Provide a generation-aware pool health API so a reused port cannot receive an old result.
+5. Invalidate or cancel probes on replacement, disconnect, and reconnect.
+
+Acceptance tests:
+
+- Replace a pool while a probe is in flight, complete the old probe with failure, and verify that the new pool is unchanged.
+- Reuse the same loopback port across generations and verify old results are ignored.
+- Disconnect while a probe awaits a result; no reconnect or health mutation occurs.
+- A current probe still escalates a genuinely dead current pool.
+
+### B2. Reset stale worker health after remote rejection
+
+> Moved to changeset 0 (item 0.5) because it is a one-line change. The specification and tests below still apply.
+
+Implementation:
+
+1. On `.remoteRejection`, clear `consecutiveFailures`, `lastFailureAt`, and the active consecutive stall state.
+2. Keep cumulative `remoteRejections` for diagnosis without using it as an immediate quarantine trigger.
+3. Clear the consecutive timeout streak when a worker successfully completes the SOCKS transaction, according to the documented health policy.
+4. Keep cumulative totals separate from active quarantine signals.
+
+Acceptance tests:
+
+- Local failure → remote rejection → local failure does not quarantine after the second local failure.
+- Timeout → remote rejection → timeout does not use stale timeout history to infer a blackhole.
+- Repeated remote rejections alone never quarantine a worker.
+
+### B3. Keep supervisor and proxy pool as one committed state
+
+Implementation:
+
+1. Update supervisor registrations and proxy ports from the same accepted worker list.
+2. Reject a replacement without mutating the existing live pool when all candidates are dead.
+3. Register respawned workers before publishing them, or use one coordinator method that performs both operations.
+4. Remove a proxy port after process exit only when the exiting generation still owns that port.
+5. Use per-worker flow leases for retired-worker draining rather than manager-wide connection counts.
+
+Acceptance tests:
+
+- A worker exiting between readiness and insertion is not published.
+- An all-dead refresh preserves the old pool.
+- A reused port cannot be removed by a late exit from the old generation.
+- Supervisor ports and proxy-pool ports match after every deterministic lifecycle transition.
+
+## Change set C — Route and Tailscale correctness
+
+### C1. Make IPv6 readiness reflect policy and actual route installation
+
+Files:
+
+- `Sources/SwiftSshVPN/Resources/vpn-helper.sh`
+- Route/helper tests
+
+Implementation:
+
+1. Derive the effective IPv6 requirement from `IPV6_TCP_ENABLED`.
+2. Track `::/1` and `8000::/1` independently.
+3. Require both routes and a successful IPv6 route lookup when IPv6 is enabled.
+4. When IPv6 is intentionally disabled, report it as disabled instead of assigning utun as a substitute success.
+5. Include both route states and the observed interface in readiness diagnostics.
+
+Acceptance tests:
+
+- Both IPv6 routes succeed: readiness can pass.
+- Either route fails while IPv6 is enabled: readiness fails.
+- IPv6 is disabled: readiness does not require IPv6 routing.
+- IPv6 lookup resolves to the physical interface: readiness fails.
+
+### C2. Make route probes bypass-aware
+
+> Lowered to **P3**. The first probe address is `198.51.100.1` (TEST-NET-3), which no preset bypasses, so the false failure needs a user-entered bypass that covers it. The minimal fix is to skip any candidate that falls inside the effective bypass list. The full target-selection redesign below can wait.
+
+Implementation:
+
+1. Build verification targets from effective proxy and bypass CIDRs.
+2. Select a representative utun-routed target and, when configured, a representative physical-interface bypass target.
+3. Do not use a fixed address that is explicitly bypassed as a required utun target.
+4. Report target, expected policy, observed interface, and route result.
+5. Verify route selection independently of endpoint availability.
+
+Acceptance tests:
+
+- A configured bypass target is accepted on the physical interface.
+- A representative non-bypass target resolves to utun.
+- The VPS SSH endpoint resolves to the physical interface.
+- Missing or ambiguous route output fails readiness with a useful diagnostic.
+
+### C3. Finish durable Tailscale ownership
+
+Implementation:
+
+1. Treat persisted journal data as authoritative recovery input when memory flags are absent.
+2. Never delete a journal merely because in-memory managed flags are zero.
+3. Persist journal version, owner run ID, original state, application-applied state, and expected temporary state.
+4. Preserve a user-selected different exit node or explicit disablement.
+5. Restore only when observed state still matches the application’s temporary mutation.
+6. Retain and retry the journal on CLI timeout or failure.
+7. Apply the same ownership rules to MagicDNS.
+
+Acceptance tests:
+
+- A crash after pausing an exit node restores it only when the change remains application-owned.
+- A user-selected different exit node is preserved.
+- A user-disabled exit node is not restored.
+- CLI timeout leaves a recoverable journal and remains bounded.
+- A new run reconciles an old journal without overwriting user state.
+
+## Change set P — Performance
+
+The plan previously had no performance changes, only measurement. These items use the changeset 0 baseline and should each show a measured gain or be reverted.
+
+### P1. Install bypass routes in one process
+
+Problem: `apply_bypass_cidrs` and `remove_bypass_cidrs` (`vpn-helper.sh:492-544`) start one `/sbin/route` process per CIDR (`xargs -P 8 -n 1`). With the China preset that is about 5,500 process launches at connect time, and again (remove plus re-add) on every network switch. This likely adds seconds to connect and to Wi-Fi/Ethernet changes.
+
+Implementation:
+
+1. Add a small root-side route installer, either as a subcommand of `SwiftSshVPNHelper` or a tiny bundled tool. It reads a CIDR file and adds or deletes routes through one `PF_ROUTE` routing socket (`RTM_ADD` / `RTM_DELETE`) in a single process.
+2. When building the bundle, merge adjacent and overlapping prefixes in `china_ipv4.txt` to shrink the route count.
+3. On network switch, if only the gateway changed, update existing routes with `RTM_CHANGE` instead of deleting and re-adding them.
+4. Keep the per-route shell path as a fallback if the installer fails, and log which path was used.
+
+Acceptance: connect time with the China preset, and network-switch time, drop to within a few hundred milliseconds of the no-bypass case. Route counts match the input set, and cleanup removes all of them.
+
+### P2. Measure hev's per-session memory settings
+
+`HevTunnelConfig` defaults to `taskStackSize = 606 208` and `tcpBufferSize = 524 288` (`HelperProtocol.swift:35-36`); hev's own defaults are about 84 KB and 64 KB. With hundreds of concurrent sessions this is a lot of memory.
+
+1. Measure resident memory and throughput at 64 KB, 128 KB, and 256 KB buffers, and at smaller stack sizes. Check that the lwIP fixes in the vendored copy still hold at smaller stacks.
+2. Keep the smallest values that give no measurable throughput loss, and document why.
+
+### P3. Server-side TCP tuning
+
+The local tunnel ends TCP on the Mac, so the SSH TCP connection is the only link that sees loss, and its congestion control sets throughput on long or lossy routes.
+
+1. Verify that the existing BBR helper command (see commit `4ea7af1`) is offered in the UI, applies `net.core.default_qdisc=fq` and `net.ipv4.tcp_congestion_control=bbr`, and reports the resulting state.
+2. Document the recommended `tcp_rmem` / `tcp_wmem` maximums for high-latency paths.
+
+Acceptance: before/after throughput on a long-RTT test path is recorded.
+
+### P4. Optional: bypass the Swift relay for TCP
+
+Keep this deferred until P1–P3 and changesets A–C are done. A "max throughput" mode could point hev's TCP traffic directly at an OpenSSH `-D` port and keep DNS on a local resolver. It removes one loopback hop and one copy, but loses the app's per-flow accounting, the multi-worker balancing, and the kill-switch gating in the Swift relay. Only pursue it if measurements show the relay is a bottleneck.
+
+## Change set D — Diagnostics and release validation
+
+### D1. Correlate helper events and recovery episodes
+
+Implementation:
+
+1. Expose the active helper run ID through a synchronized read-only client property.
+2. Populate `ConnectionEvent.helperRunId` for helper, PF, route, heartbeat, and recovery events.
+3. Add a recovery episode ID for one coordinated repair.
+4. Increment disconnect metrics once at the authoritative state transition.
+5. Record stale callback/probe suppression as structured events.
+6. Include helper run ID, pool epoch, worker generations, escalation budget, and PF ownership status in support bundles without secrets.
+
+Acceptance tests:
+
+- Start, heartbeat loss, repair, and stop correlate to the correct helper run.
+- A stale callback shows its old identity and its suppression.
+- Repeated callbacks increment one disconnect transition only once.
+- Support bundles contain identifiers but no credentials, tokens, or private keys.
+
+### D2. Use per-worker flow leases for drain accounting
+
+Implementation:
+
+1. Attach a lease to the selected worker for SOCKS, HTTP, DNS, UDP, and forwarding flows.
+2. Count only leases belonging to retired workers.
+3. Close or migrate retired-worker flows according to each transport’s supported behavior.
+4. Use the retired-flow count for drain decisions and metrics, not manager-wide `activeConnections`.
+
+Acceptance tests:
+
+- An unrelated active flow does not delay retirement of an idle worker.
+- A flow on a retired worker is counted and handled according to policy.
+- HTTP, DNS, UDP, and forwarding paths release leases on close and error.
+
+### D3. Validate website diagnostics without turning them into benchmarks
+
+Keep the new website checks scoped to connectivity diagnosis. They should distinguish VPN transport failures from DNS, TLS, redirect, and site-specific HTTP errors.
+
+Follow-up work:
+
+1. Report DNS, TCP/TLS, and HTTP stages separately where practical.
+2. Use a bounded small `GET` fallback for sites that reject `HEAD`, or report the rejection explicitly.
+3. Keep redirects disabled or report redirect status clearly.
+4. Add a deterministic local test server for status, redirect, and timeout behavior.
+
+### D4. Validate UI redraw and tab-state behavior
+
+Implementation:
+
+1. Keep the equality guards around counters, runtime snapshots, event snapshots, and flat zero-throughput samples.
+2. Confirm that a nonzero sample, a transition back to zero, and the bounded sample window still update exactly as intended.
+3. Preserve `WKWebView` state across Browser tab switches.
+4. Decide whether Port Forward drafts should survive tab switches. If yes, hoist `localPort`, `remoteHost`, and `remotePort` out of `PortForwardsView`; if no, show the behavior clearly and test it.
+5. Exercise profile changes and connect/disconnect transitions while switching tabs to ensure conditional mounting does not duplicate listeners or lose active forward state.
+
+Acceptance tests:
+
+- Repeated identical idle metrics do not trigger new published values or sample entries.
+- Active throughput and recovery to idle still produce the expected samples.
+- Browser navigation/session state survives switching among all detail tabs.
+- Port Forward draft state either survives a tab switch or is deliberately reset with documented behavior.
+- Active port forwards remain synchronized with `VPNManager.activeForwardIds` after tab switches.
+
+## Testing and validation strategy
+
+### Unit and deterministic tests
+
+Add tests for:
+
+- Mandatory run-ID mutation rules and nil-ID rejection.
+- SIGTERM/lifecycle queue ordering through an injectable coordinator.
+- PF activation failure and protected replacement policy.
+- Pool epoch capture and stale liveness-result suppression.
+- Worker health reset after remote rejection.
+- IPv6 route-state matrix and bypass-aware target selection.
+- Tailscale journal transitions and explicit user preference changes.
+- Helper run-ID propagation and one-time disconnect counting.
+- Per-worker flow-lease draining.
+
+Tests must exercise production coordinators or injected implementations used by production. Predicate-only tests and disconnected mocks are insufficient for lifecycle races.
+
+### macOS integration tests
+
+Run on supported macOS versions with controlled profiles and a test VPS:
+
+| Scenario | Expected result |
+| --- | --- |
+| Helper daemon restart while VPN is active | PF protection and ownership are reconciled safely |
+| PF activation failure during startup | No connected state; traffic remains blocked when configured |
+| HEV failure during protected repair | No unintended physical-interface egress |
+| Delayed nil-ID stop after successor start | Successor remains active |
+| Probe completes after pool refresh | Old result is ignored |
+| Repeated destination refusals with healthy streams | No whole-pool reconnect |
+| All workers genuinely blackholed | Bounded probe and reconnect; budget works |
+| Wi-Fi/Ethernet switch and sleep/wake | Routes and SSH workers recover without overlap |
+| IPv6 enabled with missing route | Startup fails or remains protected, never reports ready |
+| Configured bypass route | Verification accepts intended physical route |
+| Tailscale user change during VPN | User state is preserved |
+| Tailscale CLI unavailable during cleanup | Cleanup is bounded and journal remains recoverable |
+| Website diagnostic through SOCKS5 | Reachability and HTTP policy errors are distinguished |
+
+### Packet and route validation
+
+Use `route -n get`, `netstat -rn`, packet capture, and controlled endpoints to verify:
+
+- VPS SSH packets bypass utun.
+- Required IPv4 and IPv6 traffic uses utun.
+- Configured bypass traffic uses the physical interface.
+- DNS follows the configured policy.
+- No traffic escapes while the system kill switch is engaged during recovery.
+- Cleanup restores pre-session DNS and route state.
+
+Do not treat a successful command exit code or UI state as packet-level proof.
+
+## Performance validation
+
+Take the reproducible baseline in changeset 0 (item 0.0) **before** any further changes, then re-measure after changeset 0, after changeset P, and after changesets A–C:
+
+- SSH connection success rate and time to usable SOCKS listener.
+- Time to usable full-VPN routing.
+- Recovery latency after worker loss.
+- Whole-pool reconnect count and SSH launch count.
+- Interrupted streams during refresh.
+- Website DNS/TCP/TLS/HTTP latency.
+- Long-lived transfer throughput.
+- CPU and memory use.
+- UDP and port-forwarding success rate.
+
+Use idle sessions, many short connections, long transfers, DNS-heavy traffic, IPv4-only and IPv6 traffic, network switching, sleep/wake, and Tailscale enabled/disabled. Also include:
+
+- A saturating upload on a throttled uplink, to check keepalive false positives (F9).
+- An idle long-lived TCP session of at least 30 minutes (F10).
+- A jump-host profile (F11).
+- Injected resolver latency (F13).
+- Connect and network-switch time with the China preset (P1).
+
+The keepalive is moved to a conservative 10 s × 3 in changeset 0. Tune it further only against these measurements.
+
+Website diagnostics should remain bounded and must not be used as throughput benchmarks.
+
+## Release gates
+
+- [ ] Baseline and post-change measurements are recorded in `docs/` with commit hashes.
+- [ ] Worker exits during a saturating throttled upload are zero over 10 minutes.
+- [ ] An idle tunneled TCP session survives 30 minutes in Full VPN.
+- [ ] Jump-host profiles bypass utun and pass the kill switch for every transport endpoint.
+- [ ] A PF enable is confirmed by exit status and PF status, never assumed.
+- [ ] DNS resolver delays alone never quarantine a worker or escalate the pool.
+- [ ] Bulk bypass-route installation and network-switch refresh meet the P1 timing target.
+- [ ] Client-originated stop and kill-switch mutations always carry valid ownership identity.
+- [ ] Stale stop and kill-switch requests have no system side effects.
+- [ ] Helper restart reconciles PF and active-run state before cleanup.
+- [ ] Required kill-switch activation failure fails closed.
+- [ ] SIGTERM cleanup uses the serialized lifecycle path.
+- [ ] Liveness probes reject stale pool and worker generations.
+- [ ] Remote rejection clears stale active worker-failure state.
+- [ ] Supervisor registrations and published proxy ports remain consistent.
+- [ ] IPv6 readiness reflects actual route installation and policy.
+- [ ] Route probes respect configured bypass CIDRs.
+- [ ] Tailscale journal recovery preserves explicit user changes.
+- [ ] Helper run IDs and recovery episode IDs appear in support diagnostics.
+- [ ] Disconnect and retired-flow metrics are accurate.
+- [x] Swift build and tests pass on macOS CI (green through `c8f67a6`; keep green).
+- [ ] Shell syntax and resource validation pass.
+- [ ] macOS PF, route, restart, and packet-leakage tests pass.
+- [ ] Extended soak testing shows no unbounded recovery loop or orphan resource.
+
+## Suggested implementation sequence
+
+### Sprint 0: Baseline and disconnect-cause fixes
+
+Take the 0.0 baseline. On macOS, confirm F10 (idle `ssh` dropped at about 120 s) and F11 (jump-host loop). Then implement 0.1–0.6 and re-measure. This sprint is expected to reduce disconnects users notice more than any later sprint.
+
+### Sprint 1: Safety invariants
+
+Implement A1–A4, including the `killswitch`-disable owner check and the awaited kill-switch result in `setProxyKillSwitchBlocking`. Add lifecycle dependency injection and tests for stale nil-ID stops, daemon restart, SIGTERM ordering, and PF failure. Block normal connected state when required kill-switch activation fails.
+
+### Sprint 2: SSH generation correctness, and performance
+
+Implement B1 and B3 (B2 was done in 0.5): pool-generation tokens, stale-probe suppression, and deterministic replacement/exit interleaving tests. In parallel, implement P1 (single-process route installation) and P2 (hev memory measurement), since they touch different files.
+
+### Sprint 3: Routing and preference ownership
+
+Implement C1 and C3, plus the minimal C2 fix. Test IPv6 route matrices, Tailscale crash recovery, and explicit user changes on macOS. Complete P3 (VPS tuning verification).
+
+### Sprint 4: Observability and release evidence
+
+Implement D1–D4, run the integration matrix, compare performance against the Sprint 0 baseline, perform packet-leakage checks, and conduct an extended soak.
+
+## Review evidence and limitations
+
+Reviewed history through `c8f67a6`, including:
+
+- `6f363e0` — HTTPS-over-SOCKS5 website diagnostics.
+- `72f8803` — route readiness, installer failure handling, and Tailscale journaling.
+- `20306c6` — dial classification, supervisor authority, helper serialization, PF ownership, and heartbeat handling.
+- `1a50add` — PF pipe deadlock and helper timeout handling.
+- `7dcd6bb` — concrete live-utun PF binding.
+- `0f07761` — stateless PF kill-switch pass rules.
+- `fb40e76` — configuration presets and conflict warnings.
+- `67f6a4c` — stalled-worker deprioritization, faster failover, and DNS retry-port rotation.
+- `0b55c49` — bounded website diagnostics and CFNetwork `310` explanation.
+- `c8f67a6` — reduced redundant UI publication/layout churn and added throughput-sample coverage.
+
+Static review checks completed:
+
+- `git diff --check` passed for the reviewed changes.
+- `bash -n Sources/SwiftSshVPN/Resources/vpn-helper.sh` passed.
+- The macOS CI workflow is configured for Swift build and test execution on macOS 15.
+- An isolated mocked shell exercise demonstrated that Tailscale restoration must not rely solely on in-memory flags.
+
+Second review (2026-11-30) at `c8f67a6`:
+
+- Read `SwiftSshVPNHelper/main.swift`, the PF policy in `HelperProtocol.swift`, the pool/health/scratch code in `Socks5Dialer.swift`, the DNS-over-TCP path in `Socks5Server.swift`, `OpenSshTunnelProcess.swift`, the pool-maintenance paths in `VPNManager.swift`, and the routing, verification, Tailscale, and watchdog sections of `vpn-helper.sh`.
+- Traced hev's read/write timeout in `vendor/hev-socks5-tunnel/src/hev-socks5-session.c` (version 2.9.3).
+- Confirmed via `gh run list` that CI is green for the five most recent pushes to `main`, through `c8f67a6`.
+- F10 and F11 are inferred from source and need confirmation on macOS (see Sprint 0).
+
+Not completed in this environment:
+
+- Local Swift compilation or unit-test execution (CI covers this on macOS 15).
+- macOS route, launchd, PF, Tailscale, and packet-capture behavior.
+- Full production manager/helper orchestration under process exits and network changes.
+
+Those runtime checks are release requirements, not optional follow-up work.
