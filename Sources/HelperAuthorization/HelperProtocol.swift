@@ -3,7 +3,7 @@ import Foundation
 /// Shared control protocol contract and policy models between `SwiftSshVPN`,
 /// `SwiftSshVPNHelper`, and the unit test suite.
 public enum HelperProtocol {
-    public static let version = "7"
+    public static let version = "8"
 
     /// Validates that a decoded request carries the expected protocol version.
     /// Read-only `info` requests bypass version checking so an older or mismatched app
@@ -227,18 +227,20 @@ public enum PfKillSwitchPolicy {
             return nil
         }
 
+        // `no state` is essential on every pass rule: macOS PF otherwise implies `flags S/SA keep state`,
+        // which rejects packets on SSH, bypass, and utun sockets that were already established before PF loaded.
         var lines: [String] = [
             "# Managed by SwiftSshVPN privileged helper",
-            "pass quick on lo0 all",
-            "pass in quick proto udp from any port { 67, 68 } to any port { 67, 68 }",
-            "pass out quick proto udp from any port { 67, 68 } to any port { 67, 68 }",
-            "pass out quick proto tcp from any to \(cleanVps) port \(sshPort)"
+            "pass quick on lo0 all no state",
+            "pass in quick proto udp from any port { 67, 68 } to any port { 67, 68 } no state",
+            "pass out quick proto udp from any port { 67, 68 } to any port { 67, 68 } no state",
+            "pass out quick proto tcp from any to \(cleanVps) port \(sshPort) no state"
         ]
 
         if let utun = utunInterface?.trimmingCharacters(in: .whitespacesAndNewlines),
            !utun.isEmpty,
            utun.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
-            lines.append("pass out quick on \(utun) all")
+            lines.append("pass out quick on \(utun) all no state")
         }
 
         var validBypass: [String] = []
@@ -259,15 +261,15 @@ public enum PfKillSwitchPolicy {
                 let joined = validBypass[start..<end].joined(separator: ", ")
                 lines.append("table <swiftsshvpn_bypass> const { \(joined) }")
             }
-            lines.append("pass out quick from any to <swiftsshvpn_bypass>")
+            lines.append("pass out quick from any to <swiftsshvpn_bypass> no state")
         } else {
             for cidr in validBypass {
-                lines.append("pass out quick from any to \(cidr)")
+                lines.append("pass out quick from any to \(cidr) no state")
             }
         }
 
         // Permit link-local IPv6 NDP/multicast on local links so Wi-Fi/Ethernet remain viable.
-        lines.append("pass quick inet6 proto ipv6-icmp from fe80::/10 to ff02::/16")
+        lines.append("pass quick inet6 proto ipv6-icmp from fe80::/10 to ff02::/16 no state")
         lines.append("block drop out all")
         return lines.joined(separator: "\n") + "\n"
     }

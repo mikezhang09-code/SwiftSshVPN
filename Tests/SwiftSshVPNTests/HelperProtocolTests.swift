@@ -60,13 +60,30 @@ final class HelperProtocolTests: XCTestCase {
             bypassCidrs: ["192.168.0.0/16", "invalid;drop all", "10.0.0.0/8"]
         )
         XCTAssertNotNil(rules)
-        XCTAssertTrue(rules!.contains("pass quick on lo0 all"))
-        XCTAssertTrue(rules!.contains("pass out quick proto tcp from any to 168.138.193.187 port 2222"))
-        XCTAssertTrue(rules!.contains("pass out quick on utun all"))
-        XCTAssertTrue(rules!.contains("pass out quick from any to 192.168.0.0/16"))
-        XCTAssertTrue(rules!.contains("pass out quick from any to 10.0.0.0/8"))
+        XCTAssertTrue(rules!.contains("pass quick on lo0 all no state"))
+        XCTAssertTrue(rules!.contains("pass out quick proto tcp from any to 168.138.193.187 port 2222 no state"))
+        XCTAssertTrue(rules!.contains("pass out quick on utun all no state"))
+        XCTAssertTrue(rules!.contains("pass out quick from any to 192.168.0.0/16 no state"))
+        XCTAssertTrue(rules!.contains("pass out quick from any to 10.0.0.0/8 no state"))
         XCTAssertFalse(rules!.contains("invalid;drop"))
         XCTAssertTrue(rules!.hasSuffix("block drop out all\n"))
+
+        if FileManager.default.isExecutableFile(atPath: "/sbin/pfctl") {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/sbin/pfctl")
+            proc.arguments = ["-n", "-a", PfKillSwitchPolicy.anchorName, "-f", "-"]
+            proc.standardInput = {
+                let p = Pipe()
+                p.fileHandleForWriting.write(Data(rules!.utf8))
+                try? p.fileHandleForWriting.close()
+                return p
+            }()
+            proc.standardOutput = Pipe()
+            proc.standardError = Pipe()
+            try? proc.run()
+            proc.waitUntilExit()
+            XCTAssertEqual(proc.terminationStatus, 0)
+        }
 
         XCTAssertNil(PfKillSwitchPolicy.renderAnchorRules(vpsIP: "not-an-ip;rm -rf /", sshPort: 22))
         XCTAssertNil(PfKillSwitchPolicy.renderAnchorRules(vpsIP: "1.2.3.4", sshPort: 70000))
@@ -91,7 +108,7 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertNotNil(rules)
         let rendered = try XCTUnwrap(rules)
         XCTAssertTrue(rendered.contains("table <swiftsshvpn_bypass> const {"))
-        XCTAssertTrue(rendered.contains("pass out quick from any to <swiftsshvpn_bypass>"))
+        XCTAssertTrue(rendered.contains("pass out quick from any to <swiftsshvpn_bypass> no state"))
         XCTAssertFalse(rendered.contains("pass out quick from any to 1.0.0.0/16"))
         XCTAssertTrue(rendered.hasSuffix("block drop out all\n"))
 
