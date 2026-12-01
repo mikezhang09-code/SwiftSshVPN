@@ -22,6 +22,15 @@ public enum HelperProtocol {
 public struct HevTunnelConfig: Codable, Equatable, Hashable, Sendable {
     public static let `default` = HevTunnelConfig()
 
+    /// hev closes a session after this long with no data in either direction. 120 s (the old
+    /// default) dropped idle interactive `ssh` sessions and websockets. The same timer also
+    /// governs idle UDP sessions, mostly one-off DNS queries, so it is not made unbounded.
+    public static let defaultReadWriteTimeoutMs = 600_000
+    /// The default stored in every profile saved before `defaultReadWriteTimeoutMs` changed.
+    /// The value was never editable in the UI, so it is migrated to the new default on load.
+    static let legacyDefaultReadWriteTimeoutMs = 120_000
+    public static let readWriteTimeoutRangeMs = 5_000...3_600_000
+
     public var mtu: Int
     public var multiQueue: Bool
     public var taskStackSize: Int
@@ -35,14 +44,17 @@ public struct HevTunnelConfig: Codable, Equatable, Hashable, Sendable {
         taskStackSize: Int = 606_208,
         tcpBufferSize: Int = 524_288,
         connectTimeoutMs: Int = 15_000,
-        readWriteTimeoutMs: Int = 120_000
+        readWriteTimeoutMs: Int = HevTunnelConfig.defaultReadWriteTimeoutMs
     ) {
         self.mtu = max(576, min(9000, mtu))
         self.multiQueue = multiQueue
         self.taskStackSize = max(65_536, min(2_097_152, taskStackSize))
         self.tcpBufferSize = max(65_536, min(4_194_304, tcpBufferSize))
         self.connectTimeoutMs = max(1_000, min(60_000, connectTimeoutMs))
-        self.readWriteTimeoutMs = max(5_000, min(600_000, readWriteTimeoutMs))
+        self.readWriteTimeoutMs = max(
+            Self.readWriteTimeoutRangeMs.lowerBound,
+            min(Self.readWriteTimeoutRangeMs.upperBound, readWriteTimeoutMs)
+        )
     }
 
     enum CodingKeys: String, CodingKey {
@@ -56,13 +68,18 @@ public struct HevTunnelConfig: Codable, Equatable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        var readWriteTimeoutMs = try c.decodeIfPresent(Int.self, forKey: .readWriteTimeoutMs)
+            ?? Self.defaultReadWriteTimeoutMs
+        if readWriteTimeoutMs == Self.legacyDefaultReadWriteTimeoutMs {
+            readWriteTimeoutMs = Self.defaultReadWriteTimeoutMs
+        }
         self.init(
             mtu: try c.decodeIfPresent(Int.self, forKey: .mtu) ?? 8500,
             multiQueue: try c.decodeIfPresent(Bool.self, forKey: .multiQueue) ?? false,
             taskStackSize: try c.decodeIfPresent(Int.self, forKey: .taskStackSize) ?? 606_208,
             tcpBufferSize: try c.decodeIfPresent(Int.self, forKey: .tcpBufferSize) ?? 524_288,
             connectTimeoutMs: try c.decodeIfPresent(Int.self, forKey: .connectTimeoutMs) ?? 15_000,
-            readWriteTimeoutMs: try c.decodeIfPresent(Int.self, forKey: .readWriteTimeoutMs) ?? 120_000
+            readWriteTimeoutMs: readWriteTimeoutMs
         )
     }
 }

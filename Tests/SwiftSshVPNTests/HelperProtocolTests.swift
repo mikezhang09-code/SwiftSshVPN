@@ -34,7 +34,7 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertEqual(def.taskStackSize, 606_208)
         XCTAssertEqual(def.tcpBufferSize, 524_288)
         XCTAssertEqual(def.connectTimeoutMs, 15_000)
-        XCTAssertEqual(def.readWriteTimeoutMs, 120_000)
+        XCTAssertEqual(def.readWriteTimeoutMs, 600_000)
 
         let extreme = HevTunnelConfig(
             mtu: 100,
@@ -49,7 +49,32 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertEqual(extreme.taskStackSize, 65_536)
         XCTAssertEqual(extreme.tcpBufferSize, 4_194_304)
         XCTAssertEqual(extreme.connectTimeoutMs, 1_000)
-        XCTAssertEqual(extreme.readWriteTimeoutMs, 600_000)
+        XCTAssertEqual(extreme.readWriteTimeoutMs, 3_600_000)
+        XCTAssertEqual(HevTunnelConfig(readWriteTimeoutMs: 1).readWriteTimeoutMs, 5_000)
+    }
+
+    func testHevTunnelConfigMigratesLegacyIdleTimeout() throws {
+        func decode(_ json: String) throws -> HevTunnelConfig {
+            try JSONDecoder().decode(HevTunnelConfig.self, from: Data(json.utf8))
+        }
+        // Profiles saved by earlier builds all carry the old 120 s default.
+        XCTAssertEqual(try decode(#"{"readWriteTimeoutMs":120000}"#).readWriteTimeoutMs, 600_000)
+        XCTAssertEqual(try decode("{}").readWriteTimeoutMs, 600_000)
+        // Any other stored value is kept (clamped).
+        XCTAssertEqual(try decode(#"{"readWriteTimeoutMs":1800000}"#).readWriteTimeoutMs, 1_800_000)
+        XCTAssertEqual(try decode(#"{"readWriteTimeoutMs":99999999}"#).readWriteTimeoutMs, 3_600_000)
+
+        let roundTripped = try JSONDecoder().decode(
+            HevTunnelConfig.self,
+            from: JSONEncoder().encode(HevTunnelConfig(readWriteTimeoutMs: 900_000))
+        )
+        XCTAssertEqual(roundTripped.readWriteTimeoutMs, 900_000)
+    }
+
+    func testOpenFileSoftLimitOnlyRaisesUpToDarwinMax() {
+        XCTAssertEqual(ProcessLimits.desiredOpenFileSoftLimit(current: 256, hard: rlim_t(Int64.max)), 10_240)
+        XCTAssertEqual(ProcessLimits.desiredOpenFileSoftLimit(current: 256, hard: 4_096), 4_096)
+        XCTAssertEqual(ProcessLimits.desiredOpenFileSoftLimit(current: 20_000, hard: rlim_t(Int64.max)), 20_000)
     }
 
     func testPfKillSwitchPolicyRendersValidAnchorAndRejectsInjection() {

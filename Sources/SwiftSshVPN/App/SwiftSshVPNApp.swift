@@ -78,6 +78,27 @@ private enum MenuBarIcon {
     }
 }
 
+enum ProcessLimits {
+    /// Darwin's `OPEN_MAX`: `setrlimit(RLIMIT_NOFILE)` rejects a soft limit above it.
+    static let darwinOpenMax: rlim_t = 10_240
+
+    /// The soft open-file limit to request. Apps launched from Finder start with a soft limit
+    /// of 256, while every proxied TCP flow holds two descriptors here and every UDP session
+    /// hev keeps open holds one. The limit is only ever raised, never lowered.
+    static func desiredOpenFileSoftLimit(current: rlim_t, hard: rlim_t) -> rlim_t {
+        max(current, min(hard, darwinOpenMax))
+    }
+
+    static func raiseOpenFileLimit() {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return }
+        let desired = desiredOpenFileSoftLimit(current: limit.rlim_cur, hard: limit.rlim_max)
+        guard desired > limit.rlim_cur else { return }
+        limit.rlim_cur = desired
+        _ = setrlimit(RLIMIT_NOFILE, &limit)
+    }
+}
+
 @main
 struct SwiftSshVPNApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -91,6 +112,7 @@ struct SwiftSshVPNApp: App {
         // default disposition terminates the process. `VPNManager`'s initializer queries the
         // helper, so this cannot wait until `applicationDidFinishLaunching`.
         signal(SIGPIPE, SIG_IGN)
+        ProcessLimits.raiseOpenFileLimit()
 
         let profileStore = ProfileStore()
         let manager = VPNManager(store: profileStore)

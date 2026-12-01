@@ -194,6 +194,8 @@ Acceptance: during a saturating upload on a throttled uplink (for example 2 Mbit
 
 ### 0.2 Stop hev from closing idle sessions (F10)
 
+**Status (2026-12-01):** F10 confirmed on macOS: an idle `ssh` session (client keepalives off) through Full VPN was reset after about 3 minutes. Implemented on `fix/sprint0-stability`: the default is now 10 minutes and the clamp is raised to 60 minutes. Profiles still carrying the old 120 s default are migrated on load, and the setting is in the profile editor's HEV tuning section. The same hev timer closes idle UDP (DNS) sessions, so the default was not raised to 30+ minutes. The app now raises its open-file soft limit from 256 to up to 10,240. Acceptance is therefore 10 minutes by default and 30 minutes with the setting raised. Before raising the default further, measure open UDP sessions in hev during browsing.
+
 Files: `Sources/HelperAuthorization/HelperProtocol.swift`, `Sources/SwiftSshVPN/Resources/vpn-helper.sh`
 
 1. First confirm the behavior: an idle `ssh` session through Full VPN is closed after about 120 s with the current default.
@@ -203,6 +205,8 @@ Files: `Sources/HelperAuthorization/HelperProtocol.swift`, `Sources/SwiftSshVPN/
 Acceptance: an idle `ssh` session and an idle websocket survive 30 minutes through Full VPN.
 
 ### 0.3 Jump-host bypass and kill-switch allowance (F11)
+
+**Status (2026-12-01):** deferred. The owner does not use ProxyJump, so F11 is a documented limitation until someone does.
 
 Files: `Sources/SwiftSshVPN/App/VPNManager.swift`, `Sources/HelperAuthorization/HelperProtocol.swift`, `Sources/SwiftSshVPNHelper/main.swift`, `Sources/SwiftSshVPN/Resources/vpn-helper.sh`
 

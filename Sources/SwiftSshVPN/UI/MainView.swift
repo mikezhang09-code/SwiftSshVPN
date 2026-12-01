@@ -799,6 +799,14 @@ struct ProfileEditorSheet: View {
                         Toggle("Multi-Queue", isOn: $profile.hevConfig.multiQueue)
                         TextField("Task Stack Size (bytes)", value: $profile.hevConfig.taskStackSize, format: .number)
                         TextField("TCP Buffer Size (bytes)", value: $profile.hevConfig.tcpBufferSize, format: .number)
+                        Stepper(
+                            "Idle Connection Timeout: \(max(1, profile.hevConfig.readWriteTimeoutMs / 60_000)) min",
+                            value: Binding(
+                                get: { max(1, profile.hevConfig.readWriteTimeoutMs / 60_000) },
+                                set: { profile.hevConfig.readWriteTimeoutMs = $0 * 60_000 }
+                            ),
+                            in: 1...(HevTunnelConfig.readWriteTimeoutRangeMs.upperBound / 60_000)
+                        )
                     }
                 }
             }
