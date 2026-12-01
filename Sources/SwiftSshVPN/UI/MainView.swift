@@ -34,6 +34,7 @@ struct MainView: View {
     @State private var logCategory: LogCategory = .all
     @State private var secretInput = ""
     @State private var detailTab: DetailTab = .logs
+    @State private var logsCopied = false
     @State private var customWebsiteHost = ""
 
     var body: some View {
@@ -384,6 +385,18 @@ struct MainView: View {
         }
     }
 
+    /// Copies the visible log lines. Per-line selection cannot span lines in SwiftUI, so this
+    /// is the way to get several lines out at once.
+    private func copyShownLogs() {
+        let text = filteredLogs.map(\.1).joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        logsCopied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            logsCopied = false
+        }
+    }
+
     private var logPanel: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -405,6 +418,14 @@ struct MainView: View {
                     .frame(maxWidth: 180)
 
                 Spacer()
+                Button(logsCopied ? "Copied" : "Copy") {
+                    copyShownLogs()
+                }
+                .buttonStyle(.plain)
+                .font(.caption)
+                .disabled(filteredLogs.isEmpty)
+                .help("Copy the log lines currently shown (respects the category and filter)")
+
                 Button("Export…") {
                     exportLogs()
                 }
