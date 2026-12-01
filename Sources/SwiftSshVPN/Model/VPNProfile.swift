@@ -43,6 +43,39 @@ enum VPNProfilePreset: String, CaseIterable, Identifiable {
     }
 }
 
+/// OpenSSH `ServerAliveInterval` / `ServerAliveCountMax` for the tunnel workers.
+///
+/// A worker is dropped after roughly `interval * countMax` seconds without a reply from the
+/// server. Too tight a budget kills healthy workers whenever a saturated uplink delays the
+/// keepalive reply; faster dead-path detection comes from the app's liveness probes instead.
+struct SshKeepaliveSettings: Equatable, Hashable {
+    static let intervalRange = 3...60
+    static let countMaxRange = 1...10
+    static let `default` = SshKeepaliveSettings(intervalSeconds: 10, countMax: 3)
+
+    let intervalSeconds: Int
+    let countMax: Int
+
+    init(intervalSeconds: Int, countMax: Int) {
+        self.intervalSeconds = Self.intervalRange.clamp(intervalSeconds)
+        self.countMax = Self.countMaxRange.clamp(countMax)
+    }
+
+    /// Seconds of server silence before OpenSSH gives up on the connection.
+    var deadlineSeconds: Int { intervalSeconds * countMax }
+
+    var sshOptions: [String] {
+        [
+            "-o", "ServerAliveInterval=\(intervalSeconds)",
+            "-o", "ServerAliveCountMax=\(countMax)"
+        ]
+    }
+}
+
+private extension ClosedRange where Bound == Int {
+    func clamp(_ value: Int) -> Int { Swift.max(lowerBound, Swift.min(upperBound, value)) }
+}
+
 struct PortForwardRule: Codable, Identifiable, Equatable, Hashable {
     var id = UUID()
     var localPort: Int = 18080
@@ -70,6 +103,8 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
     var blockIPv6Dns: Bool = false
     var reconnectMaxDelaySeconds: Int = 12
     var autoFailoverAfterAttempts: Int = 3
+    var sshKeepaliveIntervalSeconds: Int = SshKeepaliveSettings.default.intervalSeconds
+    var sshKeepaliveCountMax: Int = SshKeepaliveSettings.default.countMax
     var hevConfig: HevTunnelConfig = .default
     var bypassLAN: Bool = true
     var bypassChinaIPs: Bool = false
@@ -99,6 +134,7 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         case sshPoolSize, autoReconnect, killSwitch
         case systemKillSwitch, allowPacDirectFallback, blockIPv6Dns
         case reconnectMaxDelaySeconds, autoFailoverAfterAttempts, hevConfig
+        case sshKeepaliveIntervalSeconds, sshKeepaliveCountMax
         case bypassLAN, bypassChinaIPs, customBypassCIDRs, customProxyCIDRs, dnsServers
         case enableUdpRelay, udpgwPort
         case proxyJump, identityAgent, portForwards
@@ -138,6 +174,14 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         reconnectMaxDelaySeconds = max(4, min(60, decodedMaxDelay))
         let decodedFailover = try c.decodeIfPresent(Int.self, forKey: .autoFailoverAfterAttempts) ?? 3
         autoFailoverAfterAttempts = max(1, min(20, decodedFailover))
+        let keepalive = SshKeepaliveSettings(
+            intervalSeconds: try c.decodeIfPresent(Int.self, forKey: .sshKeepaliveIntervalSeconds)
+                ?? SshKeepaliveSettings.default.intervalSeconds,
+            countMax: try c.decodeIfPresent(Int.self, forKey: .sshKeepaliveCountMax)
+                ?? SshKeepaliveSettings.default.countMax
+        )
+        sshKeepaliveIntervalSeconds = keepalive.intervalSeconds
+        sshKeepaliveCountMax = keepalive.countMax
         hevConfig = try c.decodeIfPresent(HevTunnelConfig.self, forKey: .hevConfig) ?? .default
         bypassLAN = try c.decodeIfPresent(Bool.self, forKey: .bypassLAN) ?? true
         bypassChinaIPs = try c.decodeIfPresent(Bool.self, forKey: .bypassChinaIPs) ?? false
@@ -174,6 +218,8 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         try c.encode(blockIPv6Dns, forKey: .blockIPv6Dns)
         try c.encode(reconnectMaxDelaySeconds, forKey: .reconnectMaxDelaySeconds)
         try c.encode(autoFailoverAfterAttempts, forKey: .autoFailoverAfterAttempts)
+        try c.encode(sshKeepaliveIntervalSeconds, forKey: .sshKeepaliveIntervalSeconds)
+        try c.encode(sshKeepaliveCountMax, forKey: .sshKeepaliveCountMax)
         try c.encode(hevConfig, forKey: .hevConfig)
         try c.encode(bypassLAN, forKey: .bypassLAN)
         try c.encode(bypassChinaIPs, forKey: .bypassChinaIPs)
@@ -185,6 +231,11 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         try c.encode(proxyJump, forKey: .proxyJump)
         try c.encode(identityAgent, forKey: .identityAgent)
         try c.encode(portForwards, forKey: .portForwards)
+    }
+
+    /// The profile's keepalive values, clamped to the supported ranges.
+    var sshKeepalive: SshKeepaliveSettings {
+        SshKeepaliveSettings(intervalSeconds: sshKeepaliveIntervalSeconds, countMax: sshKeepaliveCountMax)
     }
 
     /// Returns a new profile initialized with the recommended fast & Tailscale-safe configuration.

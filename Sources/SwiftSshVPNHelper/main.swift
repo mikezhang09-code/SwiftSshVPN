@@ -105,14 +105,32 @@ private final class HelperDaemonState {
             let enableRes = runPfctl(arguments: ["-E"], stdinText: nil)
             // `pfctl -E` prints "Token : <number>" to stderr.
             let combined = "\(enableRes.stdout)\n\(enableRes.stderr)"
-            if let token = Self.extractPfToken(from: combined) {
-                lock.withLock {
-                    pfEnableToken = token
-                    pfKillSwitchActive = true
+            let outcome = PfKillSwitchPolicy.evaluateEnable(
+                exitCode: enableRes.exitCode,
+                output: combined,
+                statusInfo: {
+                    let info = self.runPfctl(arguments: ["-s", "info"], stdinText: nil)
+                    return info.exitCode == 0 ? info.stdout : nil
                 }
-                try? token.write(toFile: pfTokenFilePath, atomically: true, encoding: .utf8)
-            } else {
-                lock.withLock { pfKillSwitchActive = true }
+            )
+            switch outcome {
+            case .enabled(let token):
+                if let token {
+                    lock.withLock {
+                        pfEnableToken = token
+                        pfKillSwitchActive = true
+                    }
+                    try? token.write(toFile: pfTokenFilePath, atomically: true, encoding: .utf8)
+                } else {
+                    fputs("[helper] Warning: pfctl -E printed no token; PF confirmed Enabled via pfctl -s info\n", stderr)
+                    lock.withLock { pfKillSwitchActive = true }
+                }
+            case .failed(let reason, let strayToken):
+                if let strayToken {
+                    _ = runPfctl(arguments: ["-X", strayToken], stdinText: nil)
+                }
+                lock.withLock { pfKillSwitchActive = false }
+                return reason
             }
         } else {
             lock.withLock { pfKillSwitchActive = true }
@@ -287,19 +305,6 @@ private final class HelperDaemonState {
         } catch {
             return (-1, "", error.localizedDescription)
         }
-    }
-
-    private static func extractPfToken(from output: String) -> String? {
-        for line in output.components(separatedBy: .newlines) {
-            let lower = line.lowercased()
-            if lower.contains("token"), let colon = line.firstIndex(of: ":") {
-                let candidate = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
-                if !candidate.isEmpty, candidate.allSatisfy({ $0.isASCII && $0.isNumber }) {
-                    return candidate
-                }
-            }
-        }
-        return nil
     }
 }
 

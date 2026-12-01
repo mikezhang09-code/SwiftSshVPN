@@ -789,6 +789,11 @@ struct ProfileEditorSheet: View {
                 Section("Recovery & Advanced Tuning") {
                     Stepper("Max Reconnect Delay: \(profile.reconnectMaxDelaySeconds)s", value: $profile.reconnectMaxDelaySeconds, in: 4...60, step: 2)
                     Stepper("Failover After: \(profile.autoFailoverAfterAttempts) attempts", value: $profile.autoFailoverAfterAttempts, in: 1...20)
+                    Stepper("SSH Keepalive Interval: \(profile.sshKeepaliveIntervalSeconds)s", value: $profile.sshKeepaliveIntervalSeconds, in: SshKeepaliveSettings.intervalRange)
+                    Stepper("SSH Keepalive Misses Allowed: \(profile.sshKeepaliveCountMax)", value: $profile.sshKeepaliveCountMax, in: SshKeepaliveSettings.countMaxRange)
+                    Text("A worker is dropped after about \(profile.sshKeepalive.deadlineSeconds)s without a server reply. Raise this on slow or lossy uplinks.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                     DisclosureGroup("HEV utun Tuning (Experimental)") {
                         TextField("MTU (576–9000)", value: $profile.hevConfig.mtu, format: .number)
                         Toggle("Multi-Queue", isOn: $profile.hevConfig.multiQueue)

@@ -1087,7 +1087,12 @@ private final class DnsTcpConnection: @unchecked Sendable {
             let quietForNs = now &- self.lastRxNs
             item.completion(.failure(retryable: true))
             if quietForNs >= 2_500_000_000 {
-                self.pool.recordPostConnectStall(on: self.socksPort)
+                // A silent DNS connection is as consistent with a slow resolver as with a dead
+                // worker, so it only counts against the worker when another signal agrees.
+                let attributed = self.pool.recordDnsStall(on: self.socksPort)
+                if !attributed {
+                    self.onTrace("[DNS] \(self.host):53 silent for \(quietForNs / 1_000_000)ms on worker \(self.socksPort); treating as resolver delay")
+                }
                 self.close(reason: "DNS TCP stalled (\(quietForNs / 1_000_000)ms without upstream rx)", retryable: true)
             } else {
                 self.onTrace("[DNS] query \(wireId) on \(self.host):53 timed out after 2500ms (conn active); failing over")

@@ -460,6 +460,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let poolSize: Int
         let proxyJump: String
         let identityAgent: String
+        let keepalive: SshKeepaliveSettings
     }
 
     /// Resolves which credentials a direct OpenSSH connection would use, independent of host-key
@@ -631,7 +632,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             allowPubkeyAgent: candidate.allowPubkeyAgent,
             poolSize: max(1, min(4, profile.sshPoolSize)),
             proxyJump: profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines),
-            identityAgent: profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+            identityAgent: profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines),
+            keepalive: profile.sshKeepalive
         )
 
         do {
@@ -1022,7 +1024,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 enableControlMaster: isPrimary,
                 allowPubkeyAgent: config.allowPubkeyAgent,
                 proxyJump: config.proxyJump,
-                identityAgent: config.identityAgent
+                identityAgent: config.identityAgent,
+                keepalive: config.keepalive
             )
             guard supervisor.markWorkerReady(workerId: proc.workerId, attemptId: attemptId, epoch: boundEpoch) else {
                 _ = supervisor.handleWorkerExit(
@@ -1828,7 +1831,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 allowPubkeyAgent: false,
                 poolSize: max(1, min(4, profile.sshPoolSize)),
                 proxyJump: profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines),
-                identityAgent: profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+                identityAgent: profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines),
+                keepalive: profile.sshKeepalive
             )
             do {
                 let procs = try await launchOpenSshPool(config: cfg, attemptId: attemptId)

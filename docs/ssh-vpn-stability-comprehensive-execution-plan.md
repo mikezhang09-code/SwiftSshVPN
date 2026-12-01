@@ -182,6 +182,8 @@ Store the results in `docs/` with the commit hash.
 
 ### 0.1 Conservative SSH keepalive (F9)
 
+**Status (2026-12-01):** implemented on `fix/sprint0-stability`. Default 10 s × 3; profile settings `sshKeepaliveIntervalSeconds` (3–60) and `sshKeepaliveCountMax` (1–10) in Recovery & Advanced Tuning. Field acceptance test still to run.
+
 Files: `Sources/SwiftSshVPN/SSH/OpenSshTunnelProcess.swift`, `Sources/SwiftSshVPN/Model/VPNProfile.swift`
 
 1. Change the default to `ServerAliveInterval=10` and `ServerAliveCountMax=3` (about 30 s).
@@ -213,6 +215,8 @@ Acceptance: a jump-host profile reaches a connected Full VPN state, survives a W
 
 ### 0.4 Verify PF is actually enabled (F12)
 
+**Status (2026-12-01):** items 1–2 implemented on `fix/sprint0-stability` (`PfKillSwitchPolicy.evaluateEnable`). A failed enable now fails helper `start`. Item 3 waits for A4: the app's `setProxyKillSwitchBlocking` still only logs a `killswitch` error.
+
 File: `Sources/SwiftSshVPNHelper/main.swift`
 
 1. Check the exit status of `pfctl -E`. If it fails, return an error and do not set `pfKillSwitchActive`.
@@ -223,11 +227,15 @@ Acceptance: a simulated `pfctl -E` failure produces no connected state with the 
 
 ### 0.5 Reset stale failure history on remote rejection (F4, formerly B2)
 
+**Status (2026-12-01):** implemented with tests on `fix/sprint0-stability`.
+
 File: `Sources/SwiftSshVPN/Proxy/Socks5Dialer.swift`
 
 On `.remoteRejection`, also clear `consecutiveFailures`, `consecutiveStalls`, and `lastFailureAt`, and keep incrementing the cumulative `remoteRejections` counter. Use B2's acceptance tests.
 
 ### 0.6 Stop DNS slowness from counting against workers (F13)
+
+**Status (2026-12-01):** items 1–2 implemented on `fix/sprint0-stability` (`OpenSshPortPool.recordDnsStall`). The corroborating signal is an unresolved TCP stall or dial timeout on the same worker. Item 3 (4 s timeout) not done.
 
 File: `Sources/SwiftSshVPN/Proxy/Socks5Server.swift`
 

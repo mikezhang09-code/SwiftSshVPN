@@ -46,16 +46,18 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
         enableControlMaster: Bool = false,
         allowPubkeyAgent: Bool = false,
         proxyJump: String = "",
-        identityAgent: String = ""
+        identityAgent: String = "",
+        keepalive: SshKeepaliveSettings = .default
     ) async throws {
         var env = ProcessInfo.processInfo.environment
         var args: [String] = [
             "-N", "-T",
             "-D", "127.0.0.1:\(socksPort)",
             "-p", "\(port)",
-            "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=5",
-            "-o", "ServerAliveCountMax=2",
+            "-o", "ExitOnForwardFailure=yes"
+        ]
+        args += keepalive.sshOptions
+        args += [
             "-o", "TCPKeepAlive=yes",
             "-o", "Compression=no",
             "-o", "IPQoS=throughput",

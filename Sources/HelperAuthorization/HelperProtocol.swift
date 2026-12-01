@@ -201,6 +201,76 @@ public enum PfKillSwitchPolicy {
     /// atomically via `pfctl -a` + `pfctl -E`/`-X` without modifying `/etc/pf.conf`.
     public static let anchorName = "com.apple/swiftsshvpn.killswitch"
 
+    /// Result of trying to enable PF for the kill switch.
+    public enum EnableOutcome: Equatable {
+        /// PF is enabled. `token` is the reference from `pfctl -E`, to be released with
+        /// `pfctl -X`; it is nil when PF was confirmed enabled but no token could be parsed.
+        case enabled(token: String?)
+        /// PF could not be confirmed enabled; the kill switch must not be reported active.
+        /// `strayToken` is a token `pfctl -E` printed anyway, which the caller must release.
+        case failed(reason: String, strayToken: String?)
+    }
+
+    /// Decides whether `pfctl -E` really enabled PF.
+    ///
+    /// A loaded anchor does nothing while PF is disabled, so reporting the kill switch active
+    /// without this check can leave traffic unprotected while the app believes it is blocked.
+    ///
+    /// - Parameters:
+    ///   - exitCode: exit status of `pfctl -E`.
+    ///   - output: its combined stdout and stderr (the token is printed on stderr).
+    ///   - statusInfo: returns `pfctl -s info` output, or nil if that command failed. Called
+    ///     only when no token can be parsed.
+    public static func evaluateEnable(
+        exitCode: Int32,
+        output: String,
+        statusInfo: () -> String?
+    ) -> EnableOutcome {
+        let token = extractEnableToken(from: output)
+        guard exitCode == 0 else {
+            let detail = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failed(
+                reason: "pfctl -E failed (exit \(exitCode))\(detail.isEmpty ? "" : ": \(detail)")",
+                strayToken: token
+            )
+        }
+        if let token {
+            return .enabled(token: token)
+        }
+        guard let info = statusInfo(), statusIsEnabled(info: info) else {
+            return .failed(
+                reason: "pfctl -E returned no token and `pfctl -s info` does not report PF as Enabled",
+                strayToken: nil
+            )
+        }
+        return .enabled(token: nil)
+    }
+
+    /// Parses the `Token : <number>` line that `pfctl -E` prints.
+    public static func extractEnableToken(from output: String) -> String? {
+        for line in output.components(separatedBy: .newlines) {
+            let lower = line.lowercased()
+            if lower.contains("token"), let colon = line.firstIndex(of: ":") {
+                let candidate = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty, candidate.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    /// True when `pfctl -s info` output reports `Status: Enabled`.
+    public static func statusIsEnabled(info: String) -> Bool {
+        for line in info.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.lowercased().hasPrefix("status:") else { continue }
+            let value = trimmed.dropFirst("status:".count).trimmingCharacters(in: .whitespaces)
+            return value.lowercased().hasPrefix("enabled")
+        }
+        return false
+    }
+
     /// Extracts a concrete tunnel interface name (such as `utun10`) from a helper status string
     /// like `running:utun10`. Rejects non-concrete names or characters unsafe for PF rules.
     public static func utunInterface(fromStatus status: String) -> String? {
