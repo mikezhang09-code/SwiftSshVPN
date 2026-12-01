@@ -472,6 +472,24 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertEqual(pool.workerHealth(on: 5301)?.consecutiveStalls, 0)
     }
 
+    func testCloudflareTraceParsingAndBenchmarkSummary() {
+        let trace = "fl=123\nh=speed.cloudflare.com\nip=203.0.113.9\nts=1.0\ncolo=NRT\nloc=JP\n"
+        let parsed = VPNManager.parseCloudflareTrace(trace)
+        XCTAssertEqual(parsed.ip, "203.0.113.9")
+        XCTAssertEqual(parsed.colo, "NRT")
+        XCTAssertNil(VPNManager.parseCloudflareTrace("garbage").ip)
+
+        let result = ThroughputBenchmarkResult(
+            id: UUID(), finishedAt: Date(), path: "Direct (system network)",
+            egressIP: "203.0.113.9", colo: "NRT", latencyMs: 42,
+            downloadMbps: 87.26, uploadMbps: nil, error: nil
+        )
+        XCTAssertEqual(
+            result.summary,
+            "Direct (system network) · egress 203.0.113.9 (NRT) · latency 42 ms · down 87.3 Mbps · up n/a"
+        )
+    }
+
     func testLocalAddressFaultsDoNotCountAsServerFailures() {
         // OpenSSH stderr carried into the exit error, and Network.framework's wording.
         XCTAssertTrue(VPNManager.isLocalNetworkFault(

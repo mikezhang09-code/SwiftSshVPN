@@ -295,6 +295,35 @@ enum OpenSshErrorClassifier {
     }
 }
 
+/// One run of the Diagnostics throughput benchmark. Runs over the SOCKS tunnel when the VPN
+/// is up and over the system network otherwise, so the two can be compared directly.
+struct ThroughputBenchmarkResult: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let finishedAt: Date
+    /// Short route label, e.g. "VPN tunnel (My VPS)" or "Direct (system network)".
+    let path: String
+    let egressIP: String?
+    /// Cloudflare data center that served the test (from `/cdn-cgi/trace`).
+    let colo: String?
+    let latencyMs: Int?
+    let downloadMbps: Double?
+    let uploadMbps: Double?
+    let error: String?
+
+    var summary: String {
+        func mbps(_ v: Double?) -> String { v.map { String(format: "%.1f Mbps", $0) } ?? "n/a" }
+        var parts = [
+            path,
+            "egress \(egressIP ?? "n/a")\(colo.map { " (\($0))" } ?? "")",
+            "latency \(latencyMs.map { "\($0) ms" } ?? "n/a")",
+            "down \(mbps(downloadMbps))",
+            "up \(mbps(uploadMbps))"
+        ]
+        if let error { parts.append("error: \(error)") }
+        return parts.joined(separator: " · ")
+    }
+}
+
 struct WebsiteCheckResult: Identifiable, Codable, Equatable, Sendable {
     enum Status: String, Codable, Equatable, Sendable {
         case pending

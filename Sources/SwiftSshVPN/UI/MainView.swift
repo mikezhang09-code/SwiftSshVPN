@@ -463,6 +463,73 @@ struct MainView: View {
         }
     }
 
+    /// Same measurement over whichever route is active, so a VPN run and a Tailscale exit-node
+    /// run (VPN disconnected) can be compared row by row.
+    private var benchmarkSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text("Throughput Benchmark")
+                    .font(.caption.bold())
+                    .foregroundColor(.secondary)
+                if vpn.isRunningBenchmark {
+                    Text(vpn.benchmarkProgress)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Button("Copy Results") {
+                    let text = vpn.benchmarkHistory.map { item in
+                        "\(item.finishedAt.formatted(date: .omitted, time: .standard)) \(item.summary)"
+                    }.joined(separator: "\n")
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+                .font(.caption)
+                .disabled(vpn.benchmarkHistory.isEmpty)
+                Button(vpn.isRunningBenchmark ? "Running…" : "Run Benchmark") {
+                    vpn.runThroughputBenchmark()
+                }
+                .font(.caption)
+                .disabled(vpn.isRunningBenchmark)
+            }
+            Text("Runs \(vpn.diagnosticsRouteDescription). Measures egress IP, latency, a 10 MB download and a 2 MB upload against speed.cloudflare.com. Disconnect the VPN to measure another route.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            ForEach(vpn.benchmarkHistory) { item in
+                HStack(spacing: 8) {
+                    Text(item.finishedAt.formatted(date: .omitted, time: .shortened))
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundColor(.secondary)
+                    Text(item.path)
+                        .font(.caption)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(benchmarkMetrics(item))
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundColor(item.error == nil ? .primary : .red)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .textSelection(.enabled)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
+                .cornerRadius(5)
+            }
+        }
+        .padding(8)
+        .background(Color(NSColor.textBackgroundColor))
+        .cornerRadius(8)
+    }
+
+    private func benchmarkMetrics(_ item: ThroughputBenchmarkResult) -> String {
+        if let error = item.error { return error }
+        func mbps(_ v: Double?) -> String { v.map { String(format: "%.1f", $0) } ?? "–" }
+        let latency = item.latencyMs.map { "\($0)ms" } ?? "–"
+        let egress = item.egressIP.map { ip in item.colo.map { "\(ip) \($0)" } ?? ip } ?? "–"
+        return "↓\(mbps(item.downloadMbps)) ↑\(mbps(item.uploadMbps)) Mbps · \(latency) · \(egress)"
+    }
+
     private var diagnosticsPanel: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
@@ -540,6 +607,8 @@ struct MainView: View {
                     .cornerRadius(8)
                 }
 
+                benchmarkSection
+
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
                         Text("Website Connectivity")
@@ -549,7 +618,7 @@ struct MainView: View {
                             let okCount = vpn.websiteCheckResults.filter { $0.status == .reachable }.count
                             let latencies = vpn.websiteCheckResults.compactMap(\.latencyMs)
                             let avgMs = latencies.isEmpty ? 0 : (latencies.reduce(0, +) / latencies.count)
-                            Text("\(okCount)/\(vpn.websiteCheckResults.count) reachable · avg \(avgMs)ms")
+                            Text("\(okCount)/\(vpn.websiteCheckResults.count) reachable · avg \(avgMs)ms · \(vpn.websiteCheckPath)")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -562,11 +631,11 @@ struct MainView: View {
                             vpn.runWebsiteConnectivityTests(customDomain: customWebsiteHost)
                         }
                         .font(.caption)
-                        .disabled(!vpn.state.isConnected || vpn.isTestingWebsites)
+                        .disabled(vpn.isTestingWebsites)
                     }
 
                     if vpn.websiteCheckResults.isEmpty {
-                        Text("Tests HTTPS reachability & latency through SOCKS5 for google.com, apple.com, claude.ai, chatgpt.com, microsoft.com, github.com, cloudflare.com, youtube.com, wikipedia.org, and amazon.com.")
+                        Text("Runs \(vpn.diagnosticsRouteDescription). Tests HTTPS reachability & latency for google.com, apple.com, claude.ai, chatgpt.com, microsoft.com, github.com, cloudflare.com, youtube.com, wikipedia.org, and amazon.com.")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     } else {
