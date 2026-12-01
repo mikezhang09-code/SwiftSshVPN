@@ -673,6 +673,8 @@ Take the 0.0 baseline. On macOS, confirm F10 (idle `ssh` dropped at about 120 s)
 
 Not covered: unit tests drive the ownership and recovery decisions as pure functions, but the helper daemon itself (SIGTERM ordering, real PF, adoption of a live process) still needs verification on macOS. A4.4 (keep blocking after an unrecoverable repair, instead of disconnecting with an error) is not done.
 
+**Verified on macOS (2026-12-01):** with System Kill Switch on, the owner tested three things. Connect, browse and disconnect worked, and the network was normal afterwards. Restarting the helper with `launchctl kickstart -k` while connected left the VPN working, because the new daemon adopted the run. Turning Wi-Fi off and on reconnected automatically.
+
 Implement A1–A4, including the `killswitch`-disable owner check and the awaited kill-switch result in `setProxyKillSwitchBlocking`. Add lifecycle dependency injection and tests for stale nil-ID stops, daemon restart, SIGTERM ordering, and PF failure. Block normal connected state when required kill-switch activation fails.
 
 ### Sprint 2: SSH generation correctness, and performance
