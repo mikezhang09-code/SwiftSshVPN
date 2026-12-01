@@ -196,6 +196,8 @@ Acceptance: during a saturating upload on a throttled uplink (for example 2 Mbit
 
 **Status (2026-12-01):** F10 confirmed on macOS: an idle `ssh` session (client keepalives off) through Full VPN was reset after about 3 minutes. Implemented on `fix/sprint0-stability`: the default is now 10 minutes and the clamp is raised to 60 minutes. Profiles still carrying the old 120 s default are migrated on load, and the setting is in the profile editor's HEV tuning section. The same hev timer closes idle UDP (DNS) sessions, so the default was not raised to 30+ minutes. The app now raises its open-file soft limit from 256 to up to 10,240. Acceptance is therefore 10 minutes by default and 30 minutes with the setting raised. Before raising the default further, measure open UDP sessions in hev during browsing.
 
+**Verified on macOS (2026-12-01):** with the new build, an idle `ssh` session through Full VPN (client keepalives off, path confirmed on `utun12`) survived 8 minutes. Before the fix it was reset at about 3 minutes. After about 10 minutes of browsing, hev held 113 UDP sockets with the 10-minute timeout, well within limits. A 30-minute default would be expected to hold roughly 300–350.
+
 Files: `Sources/HelperAuthorization/HelperProtocol.swift`, `Sources/SwiftSshVPN/Resources/vpn-helper.sh`
 
 1. First confirm the behavior: an idle `ssh` session through Full VPN is closed after about 120 s with the current default.
@@ -655,6 +657,8 @@ Website diagnostics should remain bounded and must not be used as throughput ben
 ## Suggested implementation sequence
 
 ### Sprint 0: Baseline and disconnect-cause fixes
+
+**Status (2026-12-01):** 0.1, 0.2, 0.4 (items 1–2), 0.5 and 0.6 (items 1–2) were merged via PR #6 and tested by the owner on macOS. 0.3 is deferred because ProxyJump is unused. The 0.0 baseline was not formally recorded.
 
 Take the 0.0 baseline. On macOS, confirm F10 (idle `ssh` dropped at about 120 s) and F11 (jump-host loop). Then implement 0.1–0.6 and re-measure. This sprint is expected to reduce disconnects users notice more than any later sprint.
 
