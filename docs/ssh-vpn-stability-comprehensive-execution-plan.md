@@ -699,6 +699,10 @@ Implement A1–A4, including the `killswitch`-disable owner check and the awaite
 2. The OpenSSH exit error now includes the last stderr line.
 3. Both reconnect loops treat `Can't assign requested address` as a local network fault: they retry without counting it toward failover, and record a `reconnect_local_network_fault` event.
 
+The owner confirmed on macOS (2026-12-01) that the VPN recovers on the same VPS after the hotspot is turned off and back on.
+
+**Also added in this PR:** Diagnostics now works with the VPN off, so other routes can be benchmarked. Website checks run over the system network when no tunnel is up, and are labelled with their route. A new Throughput Benchmark measures egress IP and Cloudflare colo, latency, a 10 MB download and a 2 MB upload, over whichever route is active. It keeps the last 10 runs, so a VPN run and a Tailscale exit-node run can be compared directly.
+
 Implement B1 and B3 (B2 was done in 0.5): pool-generation tokens, stale-probe suppression, and deterministic replacement/exit interleaving tests. In parallel, implement P1 (single-process route installation) and P2 (hev memory measurement), since they touch different files.
 
 ### Sprint 3: Routing and preference ownership
