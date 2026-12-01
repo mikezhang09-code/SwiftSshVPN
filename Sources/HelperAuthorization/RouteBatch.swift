@@ -50,6 +50,10 @@ public struct RouteCIDR: Equatable, Sendable {
 public enum RouteAddress {
     /// Parses a literal IPv4 or IPv6 address into its family and network-order bytes.
     public static func parse(_ text: String) -> (family: RouteCIDR.Family, bytes: [UInt8])? {
+        // macOS `inet_pton` accepts `fe80::1%en0` and embeds the interface index in the
+        // address bytes. Scoped (link-local) addresses are rejected here so those routes
+        // keep using `/sbin/route`, which handles scope explicitly.
+        guard !text.contains("%") else { return nil }
         var v4 = in_addr()
         if inet_pton(AF_INET, text, &v4) == 1 {
             return (.inet, withUnsafeBytes(of: &v4) { Array($0) })
