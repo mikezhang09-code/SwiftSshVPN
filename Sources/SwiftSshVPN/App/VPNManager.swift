@@ -3113,27 +3113,55 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
     // MARK: - VPS TCP BBR Inspection & Tuning
 
+    /// Prints the VPS's TCP tuning as `key=value` lines for `VpsTcpTuningState.parse`.
+    nonisolated static let vpsTcpStateCommand = #"""
+    printf 'cc=%s\n' "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
+    printf 'qdisc=%s\n' "$(sysctl -n net.core.default_qdisc 2>/dev/null)"
+    printf 'avail=%s\n' "$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null)"
+    printf 'rmem=%s\n' "$(sysctl -n net.ipv4.tcp_rmem 2>/dev/null)"
+    printf 'wmem=%s\n' "$(sysctl -n net.ipv4.tcp_wmem 2>/dev/null)"
+    printf 'kernel=%s\n' "$(uname -r)"
+    """#
+
+    /// Loads `tcp_bbr` if needed, refuses with a clear reason when the kernel has no BBR, then
+    /// persists fq + bbr and 32 MB TCP buffer maximums (enough for about 1 Gbit/s at 250 ms RTT)
+    /// and prints the resulting state. Errors are reported as an `error=` line.
+    nonisolated static let vpsEnableBbrCommand = #"""
+    SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
+    $SUDO modprobe tcp_bbr >/dev/null 2>&1 || true
+    if ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        echo "error=this kernel has no BBR (the tcp_bbr module is not available)"
+    else
+        $SUDO sh -c 'printf "%s\n" "net.core.default_qdisc=fq" "net.ipv4.tcp_congestion_control=bbr" "net.ipv4.tcp_rmem=4096 87380 33554432" "net.ipv4.tcp_wmem=4096 65536 33554432" > /etc/sysctl.d/99-swiftsshvpn-bbr.conf && { mkdir -p /etc/modules-load.d 2>/dev/null; echo tcp_bbr > /etc/modules-load.d/swiftsshvpn-bbr.conf 2>/dev/null; true; } && sysctl -p /etc/sysctl.d/99-swiftsshvpn-bbr.conf >/dev/null' \
+            || echo "error=could not write the sysctl settings (needs root or passwordless sudo)"
+    fi
+    """# + "\n" + vpsTcpStateCommand
+
     func checkVpsBbr(for profile: VPNProfile) {
-        runVpsSshCommand(
-            profile: profile,
-            remoteCmd: "sysctl -n net.ipv4.tcp_congestion_control net.core.default_qdisc 2>/dev/null | tr '\n' ' '; uname -r",
-            isApply: false
-        )
+        runVpsSshCommand(profile: profile, remoteCmd: Self.vpsTcpStateCommand, isApply: false)
     }
 
     func enableVpsBbr(for profile: VPNProfile) {
-        let cmd = """
-        SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"; \
-        $SUDO sh -c 'cat >/etc/sysctl.d/99-swiftsshvpn-bbr.conf <<EOF
-        net.core.default_qdisc=fq
-        net.ipv4.tcp_congestion_control=bbr
-        net.ipv4.tcp_rmem=4096 87380 33554432
-        net.ipv4.tcp_wmem=4096 65536 33554432
-        EOF
-        sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-swiftsshvpn-bbr.conf' && \
-        sysctl -n net.ipv4.tcp_congestion_control net.core.default_qdisc | tr '\n' ' '
-        """
-        runVpsSshCommand(profile: profile, remoteCmd: cmd, isApply: true)
+        runVpsSshCommand(profile: profile, remoteCmd: Self.vpsEnableBbrCommand, isApply: true)
+    }
+
+    /// Turns the parsed VPS state into the status line shown in the BBR sheet and the log.
+    nonisolated static func vpsTcpStatusMessage(state: VpsTcpTuningState, isApply: Bool) -> String {
+        if let error = state.error {
+            return "BBR not applied: \(error) · now \(state.summary)"
+        }
+        if isApply {
+            return state.isTuned
+                ? "VPS BBR enabled: \(state.summary)"
+                : "BBR not active after applying: \(state.summary)"
+        }
+        var message = "VPS TCP: \(state.summary)"
+        if !state.isTuned {
+            // The available list only names loaded modules; Apply loads tcp_bbr first and
+            // reports definitively whether the kernel has it.
+            message += state.bbrAvailable ? " (BBR available, not enabled)" : " (BBR module not loaded; Apply BBR will try to load it)"
+        }
+        return message
     }
 
     private func runVpsSshCommand(profile: VPNProfile, remoteCmd: String, isApply: Bool) {
@@ -3190,8 +3218,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isCheckingBBR = false
-                if finalCode == 0 && !finalOut.isEmpty {
-                    let msg = isApply ? "VPS BBR enabled: \(finalOut)" : "VPS TCP: \(finalOut)"
+                let parsed = VpsTcpTuningState.parse(finalOut)
+                if finalCode == 0 && parsed.hasData {
+                    let msg = Self.vpsTcpStatusMessage(state: parsed, isApply: isApply)
                     self.bbrStatus = msg
                     self.appendLog("[BBR] \(msg)")
                 } else {

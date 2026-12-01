@@ -40,6 +40,8 @@ ROUTES_ADDED=0
 IFSCOPE_ROUTES_ADDED=0
 DNS_CHANGED=0
 ROUTES6_ADDED=0
+ROUTES6_LOW_ADDED=0
+ROUTES6_HIGH_ADDED=0
 IFSCOPE6_ROUTES_ADDED=0
 CLEANED=0
 TAILSCALE_BIN=""
@@ -106,6 +108,10 @@ resolve_physical_network() {
         done < <(/usr/sbin/networksetup -listnetworkserviceorder 2>/dev/null)
         CUR_SERVICE="$svc"
     fi
+}
+
+tailscale_daemon_running() {
+    /usr/bin/pgrep -qf '[Tt]ailscale|io\.tailscale\.ipn'
 }
 
 find_tailscale_bin() {
@@ -178,12 +184,23 @@ extract_tailscale_exit_node() {
     printf '%s' "$val"
 }
 
+# The Tailscale journal records what this app changed so it can be undone even after a crash:
+#   VERSION            journal format
+#   OWNER              control directory of the run that made the change
+#   SAVED_DNS_MANAGED  1 while MagicDNS is turned off by the app (it set --accept-dns=false)
+#   SAVED_EXIT_NODE    exit node the app paused (it set --exit-node= to empty)
+# It is loaded into memory at start (load_tailscale_journal), so every later write keeps
+# obligations left by an earlier, crashed run instead of overwriting them.
+TAILSCALE_JOURNAL_VERSION=2
+
 write_tailscale_state() {
     local dir tmp
     dir="$(/usr/bin/dirname "$TAILSCALE_STATE_FILE")"
     /bin/mkdir -p "$dir" >/dev/null 2>&1 || return 0
     tmp="${TAILSCALE_STATE_FILE}.tmp.$$"
     {
+        printf 'VERSION=%s\n' "$TAILSCALE_JOURNAL_VERSION"
+        printf 'OWNER=%s\n' "$(/usr/bin/basename "${CONTROL_DIR:-unknown}")"
         printf 'SAVED_DNS_MANAGED=%s\n' "$TAILSCALE_DNS_MANAGED"
         printf 'SAVED_EXIT_NODE=%s\n' "$TAILSCALE_SAVED_EXIT_NODE"
     } > "$tmp" 2>/dev/null || return 0
@@ -201,6 +218,28 @@ read_tailscale_saved_dns_managed() {
     /usr/bin/sed -nE 's/^SAVED_DNS_MANAGED=(.*)$/\1/p' "$TAILSCALE_STATE_FILE" 2>/dev/null | /usr/bin/head -n 1
 }
 
+# Adopts any unfinished obligations recorded by an earlier run. Called once at start, before
+# anything can rewrite the journal from (still empty) in-memory flags.
+load_tailscale_journal() {
+    local saved_dns saved_exit owner
+    [ -f "$TAILSCALE_STATE_FILE" ] || return 0
+    saved_dns="$(read_tailscale_saved_dns_managed)"
+    saved_exit="$(read_tailscale_saved_exit_node)"
+    owner="$(/usr/bin/sed -nE 's/^OWNER=(.*)$/\1/p' "$TAILSCALE_STATE_FILE" 2>/dev/null | /usr/bin/head -n 1)"
+    if [ "$saved_dns" = "1" ]; then
+        TAILSCALE_DNS_MANAGED=1
+    fi
+    if [ -n "$saved_exit" ]; then
+        TAILSCALE_EXIT_NODE_MANAGED=1
+        TAILSCALE_SAVED_EXIT_NODE="$saved_exit"
+    fi
+    if [ "$TAILSCALE_DNS_MANAGED" -eq 1 ] || [ "$TAILSCALE_EXIT_NODE_MANAGED" -eq 1 ]; then
+        echo "[helper] Loaded unfinished Tailscale journal from ${owner:-an earlier run} (magicdns_off=$TAILSCALE_DNS_MANAGED exit_node=${TAILSCALE_SAVED_EXIT_NODE:-none})"
+    fi
+}
+
+# Removes the journal only when no obligation remains in memory; because the journal is loaded
+# at start, memory always includes everything the journal recorded.
 clear_tailscale_state_if_idle() {
     if [ "$TAILSCALE_DNS_MANAGED" -eq 0 ] && [ "$TAILSCALE_EXIT_NODE_MANAGED" -eq 0 ]; then
         rm -f "$TAILSCALE_STATE_FILE" >/dev/null 2>&1 || true
@@ -211,7 +250,7 @@ clear_tailscale_state_if_idle() {
 
 disable_tailscale_magicdns_if_active() {
     local status_json prefs_json prior_dns
-    if ! /usr/bin/pgrep -qf '[Tt]ailscale|io\.tailscale\.ipn'; then
+    if ! tailscale_daemon_running; then
         return 0
     fi
     if ! find_tailscale_bin; then
@@ -232,7 +271,7 @@ disable_tailscale_magicdns_if_active() {
         fi
     else
         prior_dns="$(read_tailscale_saved_dns_managed)"
-        if [ "$prior_dns" = "1" ]; then
+        if [ "$prior_dns" = "1" ] || [ "$TAILSCALE_DNS_MANAGED" -eq 1 ]; then
             TAILSCALE_DNS_MANAGED=1
         else
             echo "[helper] Tailscale MagicDNS already disabled; leaving unchanged"
@@ -248,6 +287,12 @@ restore_tailscale_magicdns() {
             return 0
         fi
     fi
+    # The CLI path is only known if an earlier step this run looked it up; an obligation
+    # inherited from a crashed run reaches here without that.
+    if [ -z "$TAILSCALE_BIN" ] && ! find_tailscale_bin; then
+        echo "[helper] Warning: Tailscale CLI missing during MagicDNS restoration; keeping journal"
+        return 0
+    fi
     if run_tailscale set --accept-dns=true >/dev/null; then
         TAILSCALE_DNS_MANAGED=0
         /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
@@ -261,7 +306,7 @@ restore_tailscale_magicdns() {
 
 pause_tailscale_exit_node_if_active() {
     local status_json prefs_json saved_exit prior_exit
-    if ! /usr/bin/pgrep -qf '[Tt]ailscale|io\.tailscale\.ipn'; then
+    if ! tailscale_daemon_running; then
         return 0
     fi
     if ! find_tailscale_bin; then
@@ -275,12 +320,16 @@ pause_tailscale_exit_node_if_active() {
     saved_exit="$(extract_tailscale_exit_node "$prefs_json")"
     if [ -z "$saved_exit" ]; then
         prior_exit="$(read_tailscale_saved_exit_node)"
+        [ -z "$prior_exit" ] && prior_exit="$TAILSCALE_SAVED_EXIT_NODE"
         if [ -n "$prior_exit" ]; then
             TAILSCALE_EXIT_NODE_MANAGED=1
             TAILSCALE_SAVED_EXIT_NODE="$prior_exit"
             echo "[helper] Inherited unfinished Tailscale Exit Node journal ($prior_exit); will restore on disconnect"
         fi
         return 0
+    fi
+    if [ -n "$TAILSCALE_SAVED_EXIT_NODE" ] && [ "$TAILSCALE_SAVED_EXIT_NODE" != "$saved_exit" ]; then
+        echo "[helper] Tailscale Exit Node is now $saved_exit (journal had $TAILSCALE_SAVED_EXIT_NODE); the user's current choice wins"
     fi
     TAILSCALE_EXIT_NODE_MANAGED=1
     TAILSCALE_SAVED_EXIT_NODE="$saved_exit"
@@ -454,9 +503,51 @@ apply_physical_bindings() {
     apply_bypass_cidrs
 }
 
+# ipv4_in_cidr_file IP FILE
+# Succeeds when IP falls inside any IPv4 prefix listed in FILE (one per line).
+ipv4_in_cidr_file() {
+    local ip="$1" file="$2"
+    [ -n "$file" ] && [ -s "$file" ] || return 1
+    /usr/bin/awk -v ip="$ip" '
+        function toint(a,   p) { split(a, p, "."); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4] }
+        BEGIN { target = toint(ip); found = 0 }
+        /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ {
+            n = split($0, c, "/")
+            bits = (n == 2) ? c[2] + 0 : 32
+            size = 2 ^ (32 - bits)
+            base = int(toint(c[1]) / size) * size
+            if (target >= base && target < base + size) { found = 1; exit }
+        }
+        END { exit(found ? 0 : 1) }
+    ' "$file"
+}
+
+# ipv6_readiness HAS_V6_NETWORK LOW_ADDED HIGH_ADDED LOOKUP_IF UTUN_IF
+# Prints the IPv6 routing state for logs. Fails only when IPv6 could leak around the tunnel:
+# the physical network has IPv6 (HAS_V6_NETWORK=1) and either ::/1 or 8000::/1 is missing from
+# utun, or a sample IPv6 destination does not resolve to utun. Without IPv6 on the physical
+# network nothing can leak, so it is reported as not applicable rather than as a pass.
+ipv6_readiness() {
+    local has_v6="$1" low="$2" high="$3" lookup_if="$4" utun="$5"
+    if [ "$has_v6" != "1" ]; then
+        echo "v6 n/a (no IPv6 on the physical network; ::/1=$low 8000::/1=$high)"
+        return 0
+    fi
+    if [ "$low" != "1" ] || [ "$high" != "1" ]; then
+        echo "v6 FAIL (::/1=$low 8000::/1=$high; IPv6 would bypass $utun)"
+        return 1
+    fi
+    if [ "$lookup_if" != "$utun" ]; then
+        echo "v6 FAIL (2001:4860:4860::8888 -> ${lookup_if:-none}, expected $utun)"
+        return 1
+    fi
+    echo "v6 ok (::/1 + 8000::/1 -> $utun)"
+    return 0
+}
+
 verify_full_vpn_routing() {
     local bypass_line traffic_line dns_line ipv6_line
-    local bypass_if traffic_if dns_if ipv6_if
+    local bypass_if traffic_if dns_if ipv6_if="" ipv6_state ipv6_ok=0 has_v6=0 traffic_ok=0
     local dns_probe general_probe="" candidate
     if echo "$VPS_IP" | grep -q ":"; then
         bypass_line="$(/sbin/route -n get -inet6 "$VPS_IP" 2>/dev/null || true)"
@@ -467,34 +558,43 @@ verify_full_vpn_routing() {
 
     # Verify a non-DNS public IPv4 address outside the bypass table goes through utun,
     # proving general split routes (0/1 + 128/1) rather than only per-DNS host routes.
-    for candidate in 198.51.100.1 93.184.216.34 151.101.1.69; do
-        if [ "$candidate" != "$VPS_IP" ]; then
-            general_probe="$candidate"
-            break
-        fi
+    # Candidates inside a configured bypass prefix are meant to leave on the physical
+    # interface, so they are skipped rather than reported as failures.
+    for candidate in 198.51.100.1 93.184.216.34 151.101.1.69 203.0.113.1; do
+        [ "$candidate" = "$VPS_IP" ] && continue
+        ipv4_in_cidr_file "$candidate" "${BYPASS_CIDR_FILE:-}" && continue
+        general_probe="$candidate"
+        break
     done
-    [ -z "$general_probe" ] && general_probe="198.51.100.1"
-    traffic_line="$(/sbin/route -n get "$general_probe" 2>/dev/null || true)"
-    traffic_if="$(printf '%s\n' "$traffic_line" | awk '/interface:/{print $2; exit}')"
+    if [ -n "$general_probe" ]; then
+        traffic_line="$(/sbin/route -n get "$general_probe" 2>/dev/null || true)"
+        traffic_if="$(printf '%s\n' "$traffic_line" | awk '/interface:/{print $2; exit}')"
+        [ "$traffic_if" = "$UTUN_IF" ] && traffic_ok=1
+    else
+        traffic_if="skipped (every probe address is bypassed)"
+        traffic_ok=1
+    fi
 
     dns_probe="$(echo "$DNS_SERVERS" | awk '{for(i=1;i<=NF;i++) if ($i !~ /:/) {print $i; exit}}')"
     [ -z "$dns_probe" ] && dns_probe="1.1.1.1"
     dns_line="$(/sbin/route -n get "$dns_probe" 2>/dev/null || true)"
     dns_if="$(printf '%s\n' "$dns_line" | awk '/interface:/{print $2; exit}')"
 
-    if [ "$ROUTES6_ADDED" -eq 1 ]; then
+    [ -n "$GATEWAY6" ] && has_v6=1
+    if [ "$ROUTES6_LOW_ADDED" -eq 1 ] || [ "$ROUTES6_HIGH_ADDED" -eq 1 ]; then
         ipv6_line="$(/sbin/route -n get -inet6 2001:4860:4860::8888 2>/dev/null || true)"
         ipv6_if="$(printf '%s\n' "$ipv6_line" | awk '/interface:/{print $2; exit}')"
-    else
-        ipv6_if="$UTUN_IF"
+    fi
+    if ipv6_state="$(ipv6_readiness "$has_v6" "$ROUTES6_LOW_ADDED" "$ROUTES6_HIGH_ADDED" "$ipv6_if" "$UTUN_IF")"; then
+        ipv6_ok=1
     fi
 
-    if [ "$bypass_if" = "$IFACE" ] && [ "$traffic_if" = "$UTUN_IF" ] && [ "$dns_if" = "$UTUN_IF" ] && [ "$ipv6_if" = "$UTUN_IF" ]; then
-        echo "[helper] route verification passed (vps=$VPS_IP->$bypass_if, traffic($general_probe)->$traffic_if, dns($dns_probe)->$dns_if)"
+    if [ "$bypass_if" = "$IFACE" ] && [ "$traffic_ok" -eq 1 ] && [ "$dns_if" = "$UTUN_IF" ] && [ "$ipv6_ok" -eq 1 ]; then
+        echo "[helper] route verification passed (vps=$VPS_IP->$bypass_if, traffic(${general_probe:-none})->$traffic_if, dns($dns_probe)->$dns_if, $ipv6_state, ipv6_tcp=$IPV6_TCP_ENABLED)"
         return 0
     fi
 
-    echo "[helper] Warning: route verification mismatch (vps=$VPS_IP->${bypass_if:-none} expected=${IFACE:-none}; traffic($general_probe)->${traffic_if:-none} expected=${UTUN_IF:-none}; dns($dns_probe)->${dns_if:-none}; v6->${ipv6_if:-none})"
+    echo "[helper] Warning: route verification mismatch (vps=$VPS_IP->${bypass_if:-none} expected=${IFACE:-none}; traffic(${general_probe:-none})->${traffic_if:-none} expected=${UTUN_IF:-none}; dns($dns_probe)->${dns_if:-none}; $ipv6_state)"
     return 1
 }
 
@@ -685,9 +785,9 @@ cleanup() {
         /sbin/route -n delete -net 128.0.0.0/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
     fi
 
-    if [ "$ROUTES6_ADDED" -eq 1 ] && [ -n "$UTUN_IF" ]; then
-        /sbin/route -n delete -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
-        /sbin/route -n delete -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
+    if [ -n "$UTUN_IF" ]; then
+        [ "$ROUTES6_LOW_ADDED" -eq 1 ] && { /sbin/route -n delete -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true; }
+        [ "$ROUTES6_HIGH_ADDED" -eq 1 ] && { /sbin/route -n delete -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true; }
     fi
 
     if [ -n "$UTUN_IF" ]; then
@@ -713,6 +813,8 @@ cleanup() {
 }
 
 trap cleanup EXIT INT TERM
+
+load_tailscale_journal
 
 resolve_physical_network
 IFACE="$CUR_IFACE"
@@ -804,8 +906,14 @@ for local_dns_ip in $DNS_SERVERS; do
     /sbin/route -n add -host "$local_dns_ip" -interface "$UTUN_IF" >/dev/null 2>&1 || true
 done
 
-/sbin/route -n add -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
-/sbin/route -n add -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_ADDED=1
+# IPv6 is routed into utun even when hev does not carry IPv6 TCP (ipv6_tcp=0): hev then
+# fails those connections fast and apps fall back to IPv4, instead of IPv6 leaking around the
+# tunnel on the physical interface.
+/sbin/route -n add -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_LOW_ADDED=1
+/sbin/route -n add -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 && ROUTES6_HIGH_ADDED=1
+if [ "$ROUTES6_LOW_ADDED" -eq 1 ] || [ "$ROUTES6_HIGH_ADDED" -eq 1 ]; then
+    ROUTES6_ADDED=1
+fi
 apply_proxy_cidrs
 if ! verify_full_vpn_routing; then
     echo "[helper] Retrying Full VPN route verification after repair..."

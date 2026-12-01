@@ -707,6 +707,24 @@ Implement B1 and B3 (B2 was done in 0.5): pool-generation tokens, stale-probe su
 
 ### Sprint 3: Routing and preference ownership
 
+**Status (2026-12-01):** C1, the minimal C2 fix, C3 and P3 implemented on `fix/sprint3-routing-tailscale`.
+
+- **C1:** `::/1` and `8000::/1` are tracked separately (`ROUTES6_LOW_ADDED` and `ROUTES6_HIGH_ADDED`). `ipv6_readiness` fails verification when the physical network has IPv6 and either route is missing, or when a sample IPv6 lookup does not resolve to utun. Without IPv6 on the physical network it reports "n/a" instead of substituting utun as a pass. Both route states appear in the verification log line.
+  - Deviation from the plan: readiness depends on whether the physical network has IPv6, not on `IPV6_TCP_ENABLED`. IPv6 is routed into utun even when hev does not carry IPv6 TCP, so those connections fail fast inside the tunnel instead of leaking out.
+- **C2 (minimal):** probe addresses inside the effective bypass list are skipped (`ipv4_in_cidr_file`). If every candidate is bypassed, the traffic probe is reported as skipped.
+- **C3:**
+  - The Tailscale journal is loaded into memory at start (`load_tailscale_journal`), so later writes can no longer erase an earlier run's obligations. Two bugs were reproduced against `main` and fixed: disabling MagicDNS at start overwrote a saved exit node, and restoring MagicDNS deleted the journal while an exit-node restore was still owed.
+  - The journal now records `VERSION` and `OWNER`.
+  - MagicDNS restoration looks up the CLI itself, so an obligation inherited from a crashed run can be completed.
+  - A user-chosen exit node still wins over the journal, and a failed or hung CLI keeps the journal, bounded at about 4 s per call.
+  - Not possible: telling a user's explicit "exit node off" apart from the app's pause, because Tailscale records both the same way.
+- **P3:**
+  - **Check:** reports congestion control, qdisc, the available algorithms, TCP buffer maximums and the kernel.
+  - **Apply:** loads `tcp_bbr`, refuses with a clear reason if the kernel has no BBR, persists fq + bbr, 32 MB buffer maximums and the module load, then confirms that bbr + fq are actually active.
+  - Recommended buffers: a 32 MB maximum covers about 1 Gbit/s at 250 ms RTT (bandwidth-delay product). Raise it only for faster or longer paths.
+
+The shell functions are covered by `HelperScriptTests`, which extracts the functions from `vpn-helper.sh` and drives them against a fake Tailscale CLI.
+
 Implement C1 and C3, plus the minimal C2 fix. Test IPv6 route matrices, Tailscale crash recovery, and explicit user changes on macOS. Complete P3 (VPS tuning verification).
 
 ### Sprint 4: Observability and release evidence
