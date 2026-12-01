@@ -472,6 +472,77 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertEqual(pool.workerHealth(on: 5301)?.consecutiveStalls, 0)
     }
 
+    func testRemoteRejectionClearsStaleFailureHistory() {
+        let t0 = Date()
+        let pool = OpenSshPortPool(ports: [5401, 5402])
+
+        // Push 5401 into quarantine through post-CONNECT stalls plus a local failure.
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            pool.recordPostConnectStall(on: 5401, now: t0)
+        }
+        pool.recordDialFailure(on: 5401, now: t0)
+        XCTAssertTrue(pool.isQuarantined(5401, now: t0))
+
+        // A remote rejection proves the worker relayed a request end to end.
+        let kind = pool.recordDialFailure(
+            on: 5401,
+            error: Socks5DialError.remoteRejected(replyCode: 5, message: "refused"),
+            now: t0
+        )
+        XCTAssertEqual(kind, .remoteRejection)
+        XCTAssertFalse(pool.isQuarantined(5401, now: t0))
+        let health = pool.workerHealth(on: 5401)
+        XCTAssertEqual(health?.consecutiveFailures, 0)
+        XCTAssertEqual(health?.consecutiveStalls, 0)
+        XCTAssertEqual(health?.consecutiveTimeouts, 0)
+        XCTAssertNil(health?.lastFailureAt)
+        XCTAssertEqual(health?.remoteRejections, 1)
+        XCTAssertEqual(health?.failures, 4, "cumulative failure counter is history and is kept")
+
+        // With no residual penalty, the idle recovered worker wins over a busy one.
+        let busy = pool.beginFlow(on: 5402)
+        defer { busy.end() }
+        XCTAssertEqual(pool.nextPort(now: t0), 5401)
+    }
+
+    func testDnsStallsAloneDoNotQuarantineOrSuspectWorkers() {
+        let t0 = Date()
+        let pool = OpenSshPortPool(ports: [5501, 5502])
+
+        // A slow resolver: many DNS stalls on every worker, nothing else wrong.
+        for _ in 0..<10 {
+            XCTAssertFalse(pool.recordDnsStall(on: 5501, now: t0))
+            XCTAssertFalse(pool.recordDnsStall(on: 5502, now: t0))
+        }
+        XCTAssertFalse(pool.isQuarantined(5501, now: t0))
+        XCTAssertFalse(pool.areAllWorkersQuarantined(now: t0))
+        XCTAssertFalse(pool.areAllWorkersSuspectingBlackhole(now: t0))
+        XCTAssertEqual(pool.workerHealth(on: 5501)?.dnsStalls, 10)
+        XCTAssertEqual(pool.workerHealth(on: 5501)?.consecutiveStalls, 0)
+        XCTAssertEqual(pool.workerHealth(on: 5501)?.failures, 0)
+    }
+
+    func testDnsStallCountsWhenCorroboratedByTcpStallOrTimeout() {
+        let t0 = Date()
+        let pool = OpenSshPortPool(ports: [5601, 5602])
+
+        // An independent TCP flow stall on the same worker makes the DNS stall count.
+        pool.recordPostConnectStall(on: 5601, now: t0)
+        XCTAssertTrue(pool.recordDnsStall(on: 5601, now: t0))
+        XCTAssertTrue(pool.recordDnsStall(on: 5601, now: t0))
+        XCTAssertTrue(pool.isQuarantined(5601, now: t0))
+
+        // So does a prior dial timeout.
+        pool.recordDialFailure(on: 5602, kind: .timeout, now: t0)
+        XCTAssertTrue(pool.recordDnsStall(on: 5602, now: t0))
+        XCTAssertEqual(pool.workerHealth(on: 5602)?.consecutiveStalls, 1)
+
+        // Upstream progress clears the corroborating signal again.
+        pool.recordUpstreamProgress(on: 5602)
+        XCTAssertFalse(pool.recordDnsStall(on: 5602, now: t0))
+        XCTAssertEqual(pool.workerHealth(on: 5602)?.consecutiveStalls, 0)
+    }
+
     @MainActor
     func testRunBoundedDiagnosticProbesCapsConcurrencyAndStopsWhenCancelled() async {
         final class Tracker: @unchecked Sendable {

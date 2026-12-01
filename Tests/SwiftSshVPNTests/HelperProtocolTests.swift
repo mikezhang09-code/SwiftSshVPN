@@ -34,7 +34,7 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertEqual(def.taskStackSize, 606_208)
         XCTAssertEqual(def.tcpBufferSize, 524_288)
         XCTAssertEqual(def.connectTimeoutMs, 15_000)
-        XCTAssertEqual(def.readWriteTimeoutMs, 120_000)
+        XCTAssertEqual(def.readWriteTimeoutMs, 600_000)
 
         let extreme = HevTunnelConfig(
             mtu: 100,
@@ -49,7 +49,32 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertEqual(extreme.taskStackSize, 65_536)
         XCTAssertEqual(extreme.tcpBufferSize, 4_194_304)
         XCTAssertEqual(extreme.connectTimeoutMs, 1_000)
-        XCTAssertEqual(extreme.readWriteTimeoutMs, 600_000)
+        XCTAssertEqual(extreme.readWriteTimeoutMs, 3_600_000)
+        XCTAssertEqual(HevTunnelConfig(readWriteTimeoutMs: 1).readWriteTimeoutMs, 5_000)
+    }
+
+    func testHevTunnelConfigMigratesLegacyIdleTimeout() throws {
+        func decode(_ json: String) throws -> HevTunnelConfig {
+            try JSONDecoder().decode(HevTunnelConfig.self, from: Data(json.utf8))
+        }
+        // Profiles saved by earlier builds all carry the old 120 s default.
+        XCTAssertEqual(try decode(#"{"readWriteTimeoutMs":120000}"#).readWriteTimeoutMs, 600_000)
+        XCTAssertEqual(try decode("{}").readWriteTimeoutMs, 600_000)
+        // Any other stored value is kept (clamped).
+        XCTAssertEqual(try decode(#"{"readWriteTimeoutMs":1800000}"#).readWriteTimeoutMs, 1_800_000)
+        XCTAssertEqual(try decode(#"{"readWriteTimeoutMs":99999999}"#).readWriteTimeoutMs, 3_600_000)
+
+        let roundTripped = try JSONDecoder().decode(
+            HevTunnelConfig.self,
+            from: JSONEncoder().encode(HevTunnelConfig(readWriteTimeoutMs: 900_000))
+        )
+        XCTAssertEqual(roundTripped.readWriteTimeoutMs, 900_000)
+    }
+
+    func testOpenFileSoftLimitOnlyRaisesUpToDarwinMax() {
+        XCTAssertEqual(ProcessLimits.desiredOpenFileSoftLimit(current: 256, hard: rlim_t(Int64.max)), 10_240)
+        XCTAssertEqual(ProcessLimits.desiredOpenFileSoftLimit(current: 256, hard: 4_096), 4_096)
+        XCTAssertEqual(ProcessLimits.desiredOpenFileSoftLimit(current: 20_000, hard: rlim_t(Int64.max)), 20_000)
     }
 
     func testPfKillSwitchPolicyRendersValidAnchorAndRejectsInjection() {
@@ -138,6 +163,67 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertNil(PfKillSwitchPolicy.utunInterface(fromStatus: "starting"))
         XCTAssertNil(PfKillSwitchPolicy.utunInterface(fromStatus: "stopped"))
         XCTAssertNil(PfKillSwitchPolicy.utunInterface(fromStatus: "error:failed"))
+    }
+
+    func testPfEnableRequiresSuccessfulExitAndTokenOrConfirmedStatus() {
+        var infoCalls = 0
+        let enabledInfo = "Status: Enabled for 0 days 00:00:12           Debug: Urgent\n"
+        let disabledInfo = "Status: Disabled                             Debug: Urgent\n"
+
+        // Normal path: token on stderr, no status lookup needed.
+        XCTAssertEqual(
+            PfKillSwitchPolicy.evaluateEnable(
+                exitCode: 0,
+                output: "\npf enabled\nToken : 1234567890\n",
+                statusInfo: { infoCalls += 1; return enabledInfo }
+            ),
+            .enabled(token: "1234567890")
+        )
+        XCTAssertEqual(infoCalls, 0)
+
+        // `pfctl -E` failed: never active, even if PF happens to report Enabled.
+        guard case .failed(let reason, let stray) = PfKillSwitchPolicy.evaluateEnable(
+            exitCode: 1,
+            output: "pfctl: DIOCSTARTREF: Operation not permitted",
+            statusInfo: { infoCalls += 1; return enabledInfo }
+        ) else {
+            return XCTFail("a failed pfctl -E must not report PF enabled")
+        }
+        XCTAssertTrue(reason.contains("exit 1"))
+        XCTAssertTrue(reason.contains("Operation not permitted"))
+        XCTAssertNil(stray)
+        XCTAssertEqual(infoCalls, 0)
+
+        // Failed exit that still printed a token: the token must be handed back for release.
+        XCTAssertEqual(
+            PfKillSwitchPolicy.evaluateEnable(exitCode: 2, output: "Token : 42\n", statusInfo: { enabledInfo }),
+            .failed(reason: "pfctl -E failed (exit 2): Token : 42", strayToken: "42")
+        )
+
+        // No token: fall back to `pfctl -s info`.
+        XCTAssertEqual(
+            PfKillSwitchPolicy.evaluateEnable(exitCode: 0, output: "pf enabled\n", statusInfo: { enabledInfo }),
+            .enabled(token: nil)
+        )
+        guard case .failed = PfKillSwitchPolicy.evaluateEnable(
+            exitCode: 0, output: "pf enabled\n", statusInfo: { disabledInfo }
+        ) else {
+            return XCTFail("PF reported Disabled must fail")
+        }
+        guard case .failed = PfKillSwitchPolicy.evaluateEnable(
+            exitCode: 0, output: "", statusInfo: { nil }
+        ) else {
+            return XCTFail("an unreadable PF status must fail")
+        }
+    }
+
+    func testPfStatusAndTokenParsing() {
+        XCTAssertTrue(PfKillSwitchPolicy.statusIsEnabled(info: "No ALTQ support in kernel\nStatus: Enabled for 1 days 02:03:04  Debug: Urgent\n"))
+        XCTAssertFalse(PfKillSwitchPolicy.statusIsEnabled(info: "Status: Disabled  Debug: Urgent\n"))
+        XCTAssertFalse(PfKillSwitchPolicy.statusIsEnabled(info: ""))
+        XCTAssertEqual(PfKillSwitchPolicy.extractEnableToken(from: "pf enabled\nToken : 17\n"), "17")
+        XCTAssertNil(PfKillSwitchPolicy.extractEnableToken(from: "Token : 17; rm -rf /"))
+        XCTAssertNil(PfKillSwitchPolicy.extractEnableToken(from: "pf enabled\n"))
     }
 
     func testParseNetworkRefreshFingerprint() {

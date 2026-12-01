@@ -22,6 +22,15 @@ public enum HelperProtocol {
 public struct HevTunnelConfig: Codable, Equatable, Hashable, Sendable {
     public static let `default` = HevTunnelConfig()
 
+    /// hev closes a session after this long with no data in either direction. 120 s (the old
+    /// default) dropped idle interactive `ssh` sessions and websockets. The same timer also
+    /// governs idle UDP sessions, mostly one-off DNS queries, so it is not made unbounded.
+    public static let defaultReadWriteTimeoutMs = 600_000
+    /// The default stored in every profile saved before `defaultReadWriteTimeoutMs` changed.
+    /// The value was never editable in the UI, so it is migrated to the new default on load.
+    static let legacyDefaultReadWriteTimeoutMs = 120_000
+    public static let readWriteTimeoutRangeMs = 5_000...3_600_000
+
     public var mtu: Int
     public var multiQueue: Bool
     public var taskStackSize: Int
@@ -35,14 +44,17 @@ public struct HevTunnelConfig: Codable, Equatable, Hashable, Sendable {
         taskStackSize: Int = 606_208,
         tcpBufferSize: Int = 524_288,
         connectTimeoutMs: Int = 15_000,
-        readWriteTimeoutMs: Int = 120_000
+        readWriteTimeoutMs: Int = HevTunnelConfig.defaultReadWriteTimeoutMs
     ) {
         self.mtu = max(576, min(9000, mtu))
         self.multiQueue = multiQueue
         self.taskStackSize = max(65_536, min(2_097_152, taskStackSize))
         self.tcpBufferSize = max(65_536, min(4_194_304, tcpBufferSize))
         self.connectTimeoutMs = max(1_000, min(60_000, connectTimeoutMs))
-        self.readWriteTimeoutMs = max(5_000, min(600_000, readWriteTimeoutMs))
+        self.readWriteTimeoutMs = max(
+            Self.readWriteTimeoutRangeMs.lowerBound,
+            min(Self.readWriteTimeoutRangeMs.upperBound, readWriteTimeoutMs)
+        )
     }
 
     enum CodingKeys: String, CodingKey {
@@ -56,13 +68,18 @@ public struct HevTunnelConfig: Codable, Equatable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        var readWriteTimeoutMs = try c.decodeIfPresent(Int.self, forKey: .readWriteTimeoutMs)
+            ?? Self.defaultReadWriteTimeoutMs
+        if readWriteTimeoutMs == Self.legacyDefaultReadWriteTimeoutMs {
+            readWriteTimeoutMs = Self.defaultReadWriteTimeoutMs
+        }
         self.init(
             mtu: try c.decodeIfPresent(Int.self, forKey: .mtu) ?? 8500,
             multiQueue: try c.decodeIfPresent(Bool.self, forKey: .multiQueue) ?? false,
             taskStackSize: try c.decodeIfPresent(Int.self, forKey: .taskStackSize) ?? 606_208,
             tcpBufferSize: try c.decodeIfPresent(Int.self, forKey: .tcpBufferSize) ?? 524_288,
             connectTimeoutMs: try c.decodeIfPresent(Int.self, forKey: .connectTimeoutMs) ?? 15_000,
-            readWriteTimeoutMs: try c.decodeIfPresent(Int.self, forKey: .readWriteTimeoutMs) ?? 120_000
+            readWriteTimeoutMs: readWriteTimeoutMs
         )
     }
 }
@@ -200,6 +217,76 @@ public enum PfKillSwitchPolicy {
     /// Nested under macOS `/etc/pf.conf`'s built-in `anchor "com.apple/*"` so rules enforce
     /// atomically via `pfctl -a` + `pfctl -E`/`-X` without modifying `/etc/pf.conf`.
     public static let anchorName = "com.apple/swiftsshvpn.killswitch"
+
+    /// Result of trying to enable PF for the kill switch.
+    public enum EnableOutcome: Equatable {
+        /// PF is enabled. `token` is the reference from `pfctl -E`, to be released with
+        /// `pfctl -X`; it is nil when PF was confirmed enabled but no token could be parsed.
+        case enabled(token: String?)
+        /// PF could not be confirmed enabled; the kill switch must not be reported active.
+        /// `strayToken` is a token `pfctl -E` printed anyway, which the caller must release.
+        case failed(reason: String, strayToken: String?)
+    }
+
+    /// Decides whether `pfctl -E` really enabled PF.
+    ///
+    /// A loaded anchor does nothing while PF is disabled, so reporting the kill switch active
+    /// without this check can leave traffic unprotected while the app believes it is blocked.
+    ///
+    /// - Parameters:
+    ///   - exitCode: exit status of `pfctl -E`.
+    ///   - output: its combined stdout and stderr (the token is printed on stderr).
+    ///   - statusInfo: returns `pfctl -s info` output, or nil if that command failed. Called
+    ///     only when no token can be parsed.
+    public static func evaluateEnable(
+        exitCode: Int32,
+        output: String,
+        statusInfo: () -> String?
+    ) -> EnableOutcome {
+        let token = extractEnableToken(from: output)
+        guard exitCode == 0 else {
+            let detail = output.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failed(
+                reason: "pfctl -E failed (exit \(exitCode))\(detail.isEmpty ? "" : ": \(detail)")",
+                strayToken: token
+            )
+        }
+        if let token {
+            return .enabled(token: token)
+        }
+        guard let info = statusInfo(), statusIsEnabled(info: info) else {
+            return .failed(
+                reason: "pfctl -E returned no token and `pfctl -s info` does not report PF as Enabled",
+                strayToken: nil
+            )
+        }
+        return .enabled(token: nil)
+    }
+
+    /// Parses the `Token : <number>` line that `pfctl -E` prints.
+    public static func extractEnableToken(from output: String) -> String? {
+        for line in output.components(separatedBy: .newlines) {
+            let lower = line.lowercased()
+            if lower.contains("token"), let colon = line.firstIndex(of: ":") {
+                let candidate = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty, candidate.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    /// True when `pfctl -s info` output reports `Status: Enabled`.
+    public static func statusIsEnabled(info: String) -> Bool {
+        for line in info.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.lowercased().hasPrefix("status:") else { continue }
+            let value = trimmed.dropFirst("status:".count).trimmingCharacters(in: .whitespaces)
+            return value.lowercased().hasPrefix("enabled")
+        }
+        return false
+    }
 
     /// Extracts a concrete tunnel interface name (such as `utun10`) from a helper status string
     /// like `running:utun10`. Rejects non-concrete names or characters unsafe for PF rules.

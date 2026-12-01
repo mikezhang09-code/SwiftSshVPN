@@ -452,6 +452,55 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertEqual(localProfile.proxyMode, .localOnly)
     }
 
+    func testSshKeepaliveDefaultsClampAndPersist() throws {
+        XCTAssertEqual(SshKeepaliveSettings.default.intervalSeconds, 10)
+        XCTAssertEqual(SshKeepaliveSettings.default.countMax, 3)
+        XCTAssertEqual(SshKeepaliveSettings.default.deadlineSeconds, 30)
+        XCTAssertEqual(
+            SshKeepaliveSettings.default.sshOptions,
+            ["-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
+        )
+
+        let clampedLow = SshKeepaliveSettings(intervalSeconds: 0, countMax: -4)
+        XCTAssertEqual(clampedLow.intervalSeconds, SshKeepaliveSettings.intervalRange.lowerBound)
+        XCTAssertEqual(clampedLow.countMax, SshKeepaliveSettings.countMaxRange.lowerBound)
+        let clampedHigh = SshKeepaliveSettings(intervalSeconds: 9999, countMax: 99)
+        XCTAssertEqual(clampedHigh.intervalSeconds, SshKeepaliveSettings.intervalRange.upperBound)
+        XCTAssertEqual(clampedHigh.countMax, SshKeepaliveSettings.countMaxRange.upperBound)
+
+        // Profiles saved before the setting existed get the conservative default.
+        let legacy = try JSONDecoder().decode(
+            VPNProfile.self,
+            from: Data(#"{"name":"Old","hostname":"1.2.3.4","username":"u"}"#.utf8)
+        )
+        XCTAssertEqual(legacy.sshKeepalive, .default)
+
+        // Custom values round-trip; out-of-range stored values are clamped on load.
+        var profile = VPNProfile()
+        profile.sshKeepaliveIntervalSeconds = 20
+        profile.sshKeepaliveCountMax = 4
+        let decoded = try JSONDecoder().decode(VPNProfile.self, from: JSONEncoder().encode(profile))
+        XCTAssertEqual(decoded.sshKeepalive, SshKeepaliveSettings(intervalSeconds: 20, countMax: 4))
+
+        let outOfRange = try JSONDecoder().decode(
+            VPNProfile.self,
+            from: Data(#"{"name":"X","sshKeepaliveIntervalSeconds":1,"sshKeepaliveCountMax":50}"#.utf8)
+        )
+        XCTAssertEqual(outOfRange.sshKeepaliveIntervalSeconds, SshKeepaliveSettings.intervalRange.lowerBound)
+        XCTAssertEqual(outOfRange.sshKeepaliveCountMax, SshKeepaliveSettings.countMaxRange.upperBound)
+    }
+
+    func testIdleTimeoutMinutesMapsToHevReadWriteTimeout() {
+        var profile = VPNProfile()
+        XCTAssertEqual(profile.idleTimeoutMinutes, 10)
+        profile.idleTimeoutMinutes = 30
+        XCTAssertEqual(profile.hevConfig.readWriteTimeoutMs, 1_800_000)
+        profile.idleTimeoutMinutes = 500
+        XCTAssertEqual(profile.idleTimeoutMinutes, 60)
+        profile.idleTimeoutMinutes = 0
+        XCTAssertEqual(profile.idleTimeoutMinutes, 1)
+    }
+
     func testSplitTunnelCIDRValidationAndChinaList() {
         XCTAssertEqual(SplitTunnelCIDR.normalize("192.168.1.42/24"), "192.168.1.0/24")
         XCTAssertEqual(SplitTunnelCIDR.normalize("1.2.3.4"), "1.2.3.4/32")

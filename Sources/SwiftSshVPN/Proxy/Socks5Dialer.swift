@@ -103,6 +103,10 @@ final class OpenSshPortPool: @unchecked Sendable {
         var dials: UInt64 = 0
         var failures: UInt64 = 0
         var remoteRejections: UInt64 = 0
+        /// DNS-over-TCP queries that timed out with no upstream bytes on this worker. Tracked
+        /// separately because a slow or unreachable resolver looks identical to a dead worker
+        /// from the DNS connection's point of view.
+        var dnsStalls: UInt64 = 0
     }
 
     private let lock = NSLock()
@@ -244,6 +248,30 @@ final class OpenSshPortPool: @unchecked Sendable {
         }
     }
 
+    /// Records a DNS-over-TCP query that timed out without any upstream bytes on `port`.
+    ///
+    /// A resolver that is slow or unreachable from the VPS produces exactly this signal on a
+    /// perfectly healthy worker, so it only counts as a worker stall when an independent signal
+    /// already points at the same worker (an unresolved TCP flow stall or dial timeout since
+    /// the last upstream progress). Otherwise only the `dnsStalls` metric moves.
+    ///
+    /// - Returns: `true` when the stall was attributed to the worker.
+    @discardableResult
+    func recordDnsStall(on port: UInt16, now: Date = Date()) -> Bool {
+        lock.withLock {
+            guard var h = health[port] else { return false }
+            h.dnsStalls &+= 1
+            let corroborated = h.consecutiveStalls > 0 || h.consecutiveTimeouts > 0
+            if corroborated {
+                h.failures &+= 1
+                h.consecutiveStalls += 1
+                h.lastFailureAt = now
+            }
+            health[port] = h
+            return corroborated
+        }
+    }
+
     func recordDialFailure(on port: UInt16, now: Date = Date()) {
         _ = recordDialFailure(on: port, kind: .localWorkerFailure, now: now)
     }
@@ -264,9 +292,13 @@ final class OpenSshPortPool: @unchecked Sendable {
             case .remoteRejection:
                 h.dials &+= 1
                 h.remoteRejections &+= 1
-                // A remote rejection proved the SSH worker itself handled the SOCKS request,
-                // so it should not stay marked as timed out or broken.
+                // A remote rejection proved the SSH worker itself handled the SOCKS request
+                // end to end, so none of its earlier failure history still applies. Leaving
+                // `lastFailureAt` set would keep an old penalty alive on a working worker.
+                h.consecutiveFailures = 0
                 h.consecutiveTimeouts = 0
+                h.consecutiveStalls = 0
+                h.lastFailureAt = nil
             case .timeout:
                 h.dials &+= 1
                 h.failures &+= 1
