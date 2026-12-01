@@ -472,6 +472,104 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertEqual(pool.workerHealth(on: 5301)?.consecutiveStalls, 0)
     }
 
+    func testPoolProbeCurrencyRequiresSameAttemptEpochAndMaintainableState() {
+        let attempt = UUID()
+        XCTAssertTrue(VPNManager.isPoolProbeCurrent(capturedAttemptId: attempt, capturedEpoch: 4, currentAttemptId: attempt, currentEpoch: 4, canMaintain: true))
+        XCTAssertFalse(VPNManager.isPoolProbeCurrent(capturedAttemptId: attempt, capturedEpoch: 4, currentAttemptId: attempt, currentEpoch: 5, canMaintain: true),
+                       "a pool replaced during the probe must not be escalated by the old result")
+        XCTAssertFalse(VPNManager.isPoolProbeCurrent(capturedAttemptId: attempt, capturedEpoch: 4, currentAttemptId: UUID(), currentEpoch: 4, canMaintain: true),
+                       "a disconnect or new attempt during the probe invalidates it")
+        XCTAssertFalse(VPNManager.isPoolProbeCurrent(capturedAttemptId: attempt, capturedEpoch: 4, currentAttemptId: attempt, currentEpoch: 4, canMaintain: false))
+    }
+
+    func testStaleGenerationResultsDoNotTouchAReusedPort() {
+        let t0 = Date()
+        let pool = OpenSshPortPool(ports: [5701])
+        let oldGeneration = pool.generation(of: 5701)
+        XCTAssertNotNil(oldGeneration)
+
+        // The worker on 5701 is replaced by a new worker that happens to reuse the port.
+        pool.replaceAll(ports: [5701])
+        let newGeneration = pool.generation(of: 5701)
+        XCTAssertNotEqual(oldGeneration, newGeneration)
+
+        // Late results from the old worker are ignored...
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            pool.recordDialFailure(on: 5701, kind: .localWorkerFailure, now: t0, generation: oldGeneration)
+        }
+        XCTAssertFalse(pool.isQuarantined(5701, now: t0))
+        XCTAssertEqual(pool.workerHealth(on: 5701)?.failures, 0)
+
+        // ...while results for the current worker still count.
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            pool.recordDialFailure(on: 5701, kind: .localWorkerFailure, now: t0, generation: newGeneration)
+        }
+        XCTAssertTrue(pool.isQuarantined(5701, now: t0))
+        pool.recordDialSuccess(on: 5701, generation: oldGeneration)
+        XCTAssertTrue(pool.isQuarantined(5701, now: t0), "an old success must not clear the current worker either")
+        pool.recordDialSuccess(on: 5701, generation: newGeneration)
+        XCTAssertFalse(pool.isQuarantined(5701, now: t0))
+
+        XCTAssertNil(pool.generation(of: 9999))
+    }
+
+    func testRetiredWorkersDrainByTheirOwnLeases() {
+        let pool = OpenSshPortPool(ports: [5801, 5802])
+        let oldA = pool.beginFlow(on: 5801)
+        let oldB = pool.beginFlow(on: 5801)
+
+        // Refresh: fresh workers take over; 5801/5802 retire.
+        pool.replaceAll(ports: [5811, 5812])
+        XCTAssertEqual(pool.allPorts, [5811, 5812])
+        XCTAssertEqual(pool.activeFlowCount(onPorts: [5801, 5802]), 2, "retiring worker keeps its in-flight count")
+        XCTAssertNil(pool.generation(of: 5801), "a retired port is out of rotation")
+
+        // New traffic on fresh workers does not hold the retired workers open.
+        let fresh = pool.beginFlow(on: 5811)
+        oldA.end()
+        XCTAssertEqual(pool.activeFlowCount(onPorts: [5801, 5802]), 1)
+        oldB.end()
+        XCTAssertEqual(pool.activeFlowCount(onPorts: [5801, 5802]), 0)
+        XCTAssertEqual(pool.activeFlowCount(on: 5811), 1)
+        fresh.end()
+
+        // A later worker reusing a drained port starts clean.
+        pool.add(port: 5801)
+        XCTAssertEqual(pool.activeFlowCount(on: 5801), 0)
+    }
+
+    @MainActor
+    func testSupervisorAndPoolStayInStepAcrossReplacement() {
+        let supervisor = TunnelSupervisor()
+        let attempt = UUID()
+        supervisor.beginAttempt(id: attempt)
+        let pool = OpenSshPortPool(ports: [])
+
+        let first = [FakeWorkerHandle(port: 5901), FakeWorkerHandle(port: 5902)]
+        let swap1 = supervisor.installReplacementPool(newHandles: first, attemptId: attempt)
+        pool.replaceAll(ports: swap1?.accepted.map(\.socksPort) ?? [])
+        XCTAssertEqual(Set(supervisor.activePorts), Set(pool.allPorts))
+
+        // An all-dead replacement is rejected and leaves both views untouched.
+        let dead = [FakeWorkerHandle(port: 5911, isRunning: false)]
+        XCTAssertNil(supervisor.installReplacementPool(newHandles: dead, attemptId: attempt))
+        XCTAssertEqual(Set(supervisor.activePorts), [5901, 5902])
+        XCTAssertEqual(Set(pool.allPorts), [5901, 5902])
+
+        // A replacement that reuses port 5901 for a new worker.
+        let reused = FakeWorkerHandle(port: 5901)
+        let oldEpoch = supervisor.poolEpoch
+        let swap2 = supervisor.installReplacementPool(newHandles: [reused], attemptId: attempt)
+        pool.replaceAll(ports: swap2?.accepted.map(\.socksPort) ?? [])
+        XCTAssertEqual(Set(supervisor.activePorts), Set(pool.allPorts))
+
+        // The old 5901 worker's late exit cannot remove the new worker's port.
+        XCTAssertNil(supervisor.handleWorkerExit(workerId: first[0].workerId, attemptId: attempt, epoch: oldEpoch, port: 5901, code: 1))
+        XCTAssertNil(supervisor.handleWorkerExit(workerId: first[0].workerId, attemptId: attempt, epoch: supervisor.poolEpoch, port: 5901, code: 1))
+        XCTAssertEqual(supervisor.activePorts, [5901])
+        XCTAssertEqual(pool.allPorts, [5901])
+    }
+
     func testRemoteRejectionClearsStaleFailureHistory() {
         let t0 = Date()
         let pool = OpenSshPortPool(ports: [5401, 5402])

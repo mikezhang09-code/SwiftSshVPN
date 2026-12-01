@@ -1302,9 +1302,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             let uniqueRetired = retired.filter { seenRetired.insert($0.workerId).inserted }
             self.supervisor.markConnected()
             let graceSeconds: TimeInterval = reason.contains("sleep") ? 1.5 : 0.4
+            // Drain by the retiring workers' own flow leases, not the manager-wide count, so
+            // they close as soon as their own streams finish even while new traffic flows.
+            let retiredPorts = uniqueRetired.map(\.socksPort)
+            let pool = self.openSshPool
             self.supervisor.retireWorkers(
                 uniqueRetired,
-                activeFlowCount: { self.activeConnections },
+                activeFlowCount: { pool?.activeFlowCount(onPorts: retiredPorts) ?? 0 },
                 graceSeconds: graceSeconds
             ) { [weak self] remaining in
                 if remaining > 0 {
@@ -1378,14 +1382,31 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             return
         }
         isProbingPoolLiveness = true
+        // The probe's verdict applies only to the pool it measured. A refresh, reconnect or
+        // disconnect while it awaits a result bumps the supervisor epoch (and re-registers
+        // ports), and the stale result must then change nothing.
+        let probeEpoch = poolEpoch
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.isProbingPoolLiveness = false }
+            let isCurrent = {
+                Self.isPoolProbeCurrent(
+                    capturedAttemptId: attemptId,
+                    capturedEpoch: probeEpoch,
+                    currentAttemptId: self.connectionAttemptId,
+                    currentEpoch: self.poolEpoch,
+                    canMaintain: self.canMaintainPool(attemptId: attemptId)
+                )
+            }
             let endpoints: [(String, Int)] = [("1.1.1.1", 443), ("8.8.8.8", 443)]
             var probeSucceeded = false
             for (host, port) in endpoints {
-                guard self.connectionAttemptId == attemptId, self.canMaintainPool(attemptId: attemptId) else { return }
+                guard isCurrent() else {
+                    self.recordStalePoolProbe()
+                    return
+                }
                 guard let workerPort = pool.nextPort() else { break }
+                let workerGeneration = pool.generation(of: workerPort)
                 do {
                     let (conn, _) = try await Socks5Dialer.openStream(
                         to: host,
@@ -1395,11 +1416,19 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         timeoutSeconds: 2.5
                     )
                     conn.cancel()
-                    pool.recordDialSuccess(on: workerPort)
+                    guard isCurrent() else {
+                        self.recordStalePoolProbe()
+                        return
+                    }
+                    pool.recordDialSuccess(on: workerPort, generation: workerGeneration)
                     probeSucceeded = true
                     break
                 } catch {
-                    let kind = pool.recordDialFailure(on: workerPort, error: error)
+                    guard isCurrent() else {
+                        self.recordStalePoolProbe()
+                        return
+                    }
+                    let kind = pool.recordDialFailure(on: workerPort, error: error, generation: workerGeneration)
                     if kind == .remoteRejection {
                         // A SOCKS remote rejection from 1.1.1.1 / 8.8.8.8 still proves the SSH
                         // worker is forwarding requests cleanly.
@@ -1409,7 +1438,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 }
             }
 
-            guard self.connectionAttemptId == attemptId, self.canMaintainPool(attemptId: attemptId) else { return }
+            guard isCurrent() else {
+                self.recordStalePoolProbe()
+                return
+            }
             self.consecutiveAllQuarantinedTicks = 0
             if probeSucceeded {
                 self.recordEvent(category: .pool, eventName: "pool_probe_passed", reasonCode: "tunnel_alive_dest_issue")
@@ -1424,6 +1456,23 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 )
             }
         }
+    }
+
+    /// True when a liveness probe begun for (`capturedAttemptId`, `capturedEpoch`) may still
+    /// update worker health or escalate: same connection attempt, same pool epoch, and the
+    /// pool is still in a maintainable state.
+    nonisolated static func isPoolProbeCurrent(
+        capturedAttemptId: UUID,
+        capturedEpoch: UInt64,
+        currentAttemptId: UUID,
+        currentEpoch: UInt64,
+        canMaintain: Bool
+    ) -> Bool {
+        capturedAttemptId == currentAttemptId && capturedEpoch == currentEpoch && canMaintain
+    }
+
+    private func recordStalePoolProbe() {
+        recordEvent(category: .pool, eventName: "pool_probe_stale", reasonCode: "pool_replaced_during_probe")
     }
 
     /// Launches replacement workers until the pool is back at its configured size. Workers already being
@@ -1481,6 +1530,19 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         )
                         proc.stop()
                         return
+                    }
+                    // A worker that died after readiness was confirmed is never published; its
+                    // exit callback (or the next respawn) handles the slot.
+                    guard proc.isRunning else {
+                        _ = self.supervisor.handleWorkerExit(
+                            workerId: proc.workerId,
+                            attemptId: attemptId,
+                            epoch: respawnEpoch,
+                            port: proc.socksPort,
+                            code: -1
+                        )
+                        attempt += 1
+                        continue
                     }
                     self.openSshProcesses.append(proc)
                     self.openSshPool?.add(port: proc.socksPort)

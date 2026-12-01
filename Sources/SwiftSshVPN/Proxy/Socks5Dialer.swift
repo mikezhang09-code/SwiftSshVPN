@@ -213,9 +213,22 @@ final class OpenSshPortPool: @unchecked Sendable {
         return .localWorkerFailure
     }
 
-    func recordDialSuccess(on port: UInt16) {
+    /// The registration generation of `port`, or nil when it is not registered. Pass it back to
+    /// the `record*` methods so a result for an old worker cannot land on a newer worker that
+    /// reuses the same port number.
+    func generation(of port: UInt16) -> UInt64? {
+        lock.withLock { ports.contains(port) ? generations[port] : nil }
+    }
+
+    /// Caller must hold `lock`. True when no generation was given or it still owns `port`.
+    private func generationMatchesLocked(_ port: UInt16, _ generation: UInt64?) -> Bool {
+        guard let generation else { return true }
+        return ports.contains(port) && generations[port] == generation
+    }
+
+    func recordDialSuccess(on port: UInt16, generation: UInt64? = nil) {
         lock.withLock {
-            guard var h = health[port] else { return }
+            guard generationMatchesLocked(port, generation), var h = health[port] else { return }
             h.dials &+= 1
             h.consecutiveFailures = 0
             h.consecutiveTimeouts = 0
@@ -277,15 +290,20 @@ final class OpenSshPortPool: @unchecked Sendable {
     }
 
     @discardableResult
-    func recordDialFailure(on port: UInt16, error: Error, now: Date = Date()) -> Socks5DialFailureKind {
+    func recordDialFailure(on port: UInt16, error: Error, now: Date = Date(), generation: UInt64? = nil) -> Socks5DialFailureKind {
         let kind = Self.classifyDialError(error)
-        return recordDialFailure(on: port, kind: kind, now: now)
+        return recordDialFailure(on: port, kind: kind, now: now, generation: generation)
     }
 
     @discardableResult
-    func recordDialFailure(on port: UInt16, kind: Socks5DialFailureKind, now: Date = Date()) -> Socks5DialFailureKind {
+    func recordDialFailure(
+        on port: UInt16,
+        kind: Socks5DialFailureKind,
+        now: Date = Date(),
+        generation: UInt64? = nil
+    ) -> Socks5DialFailureKind {
         lock.withLock {
-            guard var h = health[port] else { return kind }
+            guard generationMatchesLocked(port, generation), var h = health[port] else { return kind }
             switch kind {
             case .cancelled:
                 return kind
@@ -403,12 +421,22 @@ final class OpenSshPortPool: @unchecked Sendable {
         }
     }
 
+    /// Installs a new set of worker ports. Retired ports leave rotation immediately, but a
+    /// retired port that still carries flows keeps its flow count (and generation) until those
+    /// leases end, so the retiring worker can be drained by its own load.
     func replaceAll(ports newPorts: [UInt16]) {
         lock.withLock {
+            let retiring = ports.filter { !newPorts.contains($0) }
             self.ports = newPorts
             var updated: [UInt16: Int] = [:]
             var updatedGenerations: [UInt16: UInt64] = [:]
             var updatedHealth: [UInt16: WorkerHealth] = [:]
+            for p in retiring {
+                if let gen = generations[p], let flows = activeFlows[p], flows > 0 {
+                    updated[p] = flows
+                    updatedGenerations[p] = gen
+                }
+            }
             for p in newPorts {
                 updated[p] = 0
                 updatedHealth[p] = WorkerHealth()
@@ -426,6 +454,11 @@ final class OpenSshPortPool: @unchecked Sendable {
         lock.withLock { activeFlows[port, default: 0] }
     }
 
+    /// Total flows still leased on `ports`, including retired ports that are draining.
+    func activeFlowCount(onPorts ports: [UInt16]) -> Int {
+        lock.withLock { ports.reduce(0) { $0 + activeFlows[$1, default: 0] } }
+    }
+
     /// Counts a flow against `port` until the returned lease is ended or deallocated.
     func beginFlow(on port: UInt16) -> PoolFlowLease {
         let generation: UInt64? = lock.withLock {
@@ -439,8 +472,14 @@ final class OpenSshPortPool: @unchecked Sendable {
     fileprivate func endFlow(on port: UInt16, generation: UInt64) {
         lock.withLock {
             guard generations[port] == generation else { return }
-            let cur = activeFlows[port, default: 0]
-            activeFlows[port] = max(0, cur - 1)
+            let remaining = max(0, activeFlows[port, default: 0] - 1)
+            if remaining == 0, !ports.contains(port) {
+                // Last flow on a retired port: forget it entirely.
+                activeFlows.removeValue(forKey: port)
+                generations.removeValue(forKey: port)
+            } else {
+                activeFlows[port] = remaining
+            }
         }
     }
 }

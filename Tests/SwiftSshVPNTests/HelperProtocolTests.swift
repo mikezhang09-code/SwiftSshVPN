@@ -294,6 +294,75 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertNil(PfKillSwitchPolicy.extractEnableToken(from: "pf enabled\n"))
     }
 
+    func testRouteCIDRParsingMasksHostBits() {
+        let v4 = RouteCIDR("1.2.3.4/24")
+        XCTAssertEqual(v4?.family, .inet)
+        XCTAssertEqual(v4?.address, [1, 2, 3, 0])
+        XCTAssertEqual(v4?.prefixLength, 24)
+        XCTAssertEqual(RouteCIDR("10.255.255.255/9")?.address, [10, 128, 0, 0])
+        XCTAssertEqual(RouteCIDR("8.8.8.8")?.prefixLength, 32)
+
+        let v6 = RouteCIDR("2001:db8:abcd:12ff::1/52")
+        XCTAssertEqual(v6?.family, .inet6)
+        XCTAssertEqual(v6?.address.prefix(8), [0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd, 0x10, 0x00])
+        XCTAssertEqual(v6?.address.suffix(8), [0, 0, 0, 0, 0, 0, 0, 0])
+
+        XCTAssertNil(RouteCIDR("1.2.3.4/33"))
+        XCTAssertNil(RouteCIDR("1.2.3.4/x"))
+        XCTAssertNil(RouteCIDR("not-an-ip/8"))
+        XCTAssertNil(RouteCIDR("fe80::1%en0/64"), "scoped addresses are left to the /sbin/route fallback")
+
+        let list = RouteCIDR.parseList("# APNIC CN\n1.0.1.0/24\n\n  1.0.2.0/23  \nbogus\n2001:db8::/32\n")
+        XCTAssertEqual(list.count, 3)
+        XCTAssertEqual(list.map(\.prefixLength), [24, 23, 32])
+    }
+
+    func testRouteMessageLayoutForAddAndDelete() throws {
+        let dst = try XCTUnwrap(RouteCIDR("1.0.1.0/24"))
+        let gw = try XCTUnwrap(RouteAddress.parse("192.168.1.1")).bytes
+        let add = try XCTUnwrap(RouteMessage.build(.add, destination: dst, gateway: gw, sequence: 7))
+
+        let sinLen = MemoryLayout<sockaddr_in>.size
+        XCTAssertEqual(add.count, RouteMessage.headerSize + 3 * sinLen)
+        let header = add.withUnsafeBytes { $0.loadUnaligned(as: rt_msghdr.self) }
+        XCTAssertEqual(Int(header.rtm_msglen), add.count)
+        XCTAssertEqual(Int32(header.rtm_version), RTM_VERSION)
+        XCTAssertEqual(Int32(header.rtm_type), RTM_ADD)
+        XCTAssertEqual(header.rtm_addrs, RTA_DST | RTA_GATEWAY | RTA_NETMASK)
+        XCTAssertEqual(header.rtm_flags & RTF_GATEWAY, RTF_GATEWAY)
+        XCTAssertEqual(header.rtm_flags & RTF_UP, RTF_UP)
+        XCTAssertEqual(header.rtm_seq, 7)
+
+        // Addresses follow in RTA bit order: destination, gateway, netmask.
+        func sinAddress(at index: Int) -> [UInt8] {
+            let base = RouteMessage.headerSize + index * sinLen
+            let sa = add.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: base, as: sockaddr_in.self) }
+            XCTAssertEqual(Int(sa.sin_len), sinLen)
+            XCTAssertEqual(Int32(sa.sin_family), AF_INET)
+            var addr = sa.sin_addr
+            return withUnsafeBytes(of: &addr) { Array($0) }
+        }
+        XCTAssertEqual(sinAddress(at: 0), [1, 0, 1, 0])
+        XCTAssertEqual(sinAddress(at: 1), [192, 168, 1, 1])
+        XCTAssertEqual(sinAddress(at: 2), [255, 255, 255, 0])
+
+        let delete = try XCTUnwrap(RouteMessage.build(.delete, destination: dst, gateway: nil, sequence: 8))
+        XCTAssertEqual(delete.count, RouteMessage.headerSize + 2 * sinLen)
+        let delHeader = delete.withUnsafeBytes { $0.loadUnaligned(as: rt_msghdr.self) }
+        XCTAssertEqual(Int32(delHeader.rtm_type), RTM_DELETE)
+        XCTAssertEqual(delHeader.rtm_addrs, RTA_DST | RTA_NETMASK)
+
+        // IPv6 uses sockaddr_in6 for every address.
+        let dst6 = try XCTUnwrap(RouteCIDR("2001:db8::/32"))
+        let gw6 = try XCTUnwrap(RouteAddress.parse("2001:db8::1")).bytes
+        let add6 = try XCTUnwrap(RouteMessage.build(.add, destination: dst6, gateway: gw6, sequence: 9))
+        XCTAssertEqual(add6.count, RouteMessage.headerSize + 3 * MemoryLayout<sockaddr_in6>.size)
+
+        // Rejected combinations.
+        XCTAssertNil(RouteMessage.build(.add, destination: dst, gateway: nil, sequence: 1), "add needs a gateway")
+        XCTAssertNil(RouteMessage.build(.add, destination: dst, gateway: gw6, sequence: 1), "gateway family must match")
+    }
+
     func testParseNetworkRefreshFingerprint() {
         XCTAssertEqual(
             TunnelHelperClient.parseNetworkRefreshFingerprint(from: "[helper] network refresh complete (en0/172.20.10.1)"),

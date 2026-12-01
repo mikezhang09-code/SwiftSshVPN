@@ -489,6 +489,27 @@ verify_full_vpn_routing() {
     return 1
 }
 
+# Bulk route tool: the helper binary's `--routes` mode writes every prefix through one
+# routing socket instead of launching /sbin/route once per prefix.
+ROUTE_BATCH_TOOL="${ROUTE_BATCH_TOOL:-$(/usr/bin/dirname "$0")/SwiftSshVPNHelper}"
+
+# bulk_routes_batch add|delete FILE [GATEWAY]
+# Returns non-zero only when the tool could not run at all, so callers fall back to the
+# per-route path. Partial failures (exit 2) are logged and accepted.
+bulk_routes_batch() {
+    local op="$1" file="$2" gw="${3:-}" out rc
+    [ -x "$ROUTE_BATCH_TOOL" ] || return 1
+    if [ -n "$gw" ]; then
+        out="$("$ROUTE_BATCH_TOOL" --routes "$op" --file "$file" --gateway "$gw" 2>&1)"
+        rc=$?
+    else
+        out="$("$ROUTE_BATCH_TOOL" --routes "$op" --file "$file" 2>&1)"
+        rc=$?
+    fi
+    [ -n "$out" ] && echo "[helper] $out"
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]
+}
+
 apply_bypass_cidrs() {
     : > "$ACTIVE_BYPASS4_FILE"
     : > "$ACTIVE_BYPASS6_FILE"
@@ -511,7 +532,10 @@ apply_bypass_cidrs() {
 
     if [ "$count4" -gt 0 ]; then
         if [ -n "$GATEWAY" ]; then
-            /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n add -net {} "$GATEWAY" < "$ACTIVE_BYPASS4_FILE" >/dev/null 2>&1 || true
+            if ! bulk_routes_batch add "$ACTIVE_BYPASS4_FILE" "$GATEWAY"; then
+                echo "[helper] route batch tool unavailable; adding IPv4 bypass routes one by one"
+                /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n add -net {} "$GATEWAY" < "$ACTIVE_BYPASS4_FILE" >/dev/null 2>&1 || true
+            fi
         else
             /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n add -net {} -interface "$IFACE" < "$ACTIVE_BYPASS4_FILE" >/dev/null 2>&1 || true
         fi
@@ -519,7 +543,10 @@ apply_bypass_cidrs() {
     fi
 
     if [ "$count6" -gt 0 ] && [ -n "$GATEWAY6" ]; then
-        /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n add -inet6 -net {} "$GATEWAY6" < "$ACTIVE_BYPASS6_FILE" >/dev/null 2>&1 || true
+        # Link-local gateways carry a %scope the batch tool does not encode; those fall back.
+        if ! bulk_routes_batch add "$ACTIVE_BYPASS6_FILE" "$GATEWAY6"; then
+            /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n add -inet6 -net {} "$GATEWAY6" < "$ACTIVE_BYPASS6_FILE" >/dev/null 2>&1 || true
+        fi
         BYPASS_CIDRS_APPLIED=1
     fi
 
@@ -533,10 +560,12 @@ remove_bypass_cidrs() {
         return 0
     fi
     if [ -s "$ACTIVE_BYPASS4_FILE" ]; then
-        /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n delete -net {} < "$ACTIVE_BYPASS4_FILE" >/dev/null 2>&1 || true
+        bulk_routes_batch delete "$ACTIVE_BYPASS4_FILE" || \
+            /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n delete -net {} < "$ACTIVE_BYPASS4_FILE" >/dev/null 2>&1 || true
     fi
     if [ -s "$ACTIVE_BYPASS6_FILE" ]; then
-        /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n delete -inet6 -net {} < "$ACTIVE_BYPASS6_FILE" >/dev/null 2>&1 || true
+        bulk_routes_batch delete "$ACTIVE_BYPASS6_FILE" || \
+            /usr/bin/xargs -P 8 -n 1 -I {} /sbin/route -n delete -inet6 -net {} < "$ACTIVE_BYPASS6_FILE" >/dev/null 2>&1 || true
     fi
     : > "$ACTIVE_BYPASS4_FILE"
     : > "$ACTIVE_BYPASS6_FILE"

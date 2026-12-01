@@ -679,6 +679,18 @@ Implement A1–A4, including the `killswitch`-disable owner check and the awaite
 
 ### Sprint 2: SSH generation correctness, and performance
 
+**Status (2026-12-01):** B1, B3 and P1 implemented on `perf/sprint2-pool-and-routes`. P2 still needs measuring on a Mac.
+
+- **B1:** the liveness probe captures the attempt ID, supervisor pool epoch and the probed worker's port generation. A result that arrives after the pool was refreshed, reconnected or disconnected changes no worker health and does not escalate; it records a `pool_probe_stale` event instead. The pool's `record*` methods take an optional `generation`, so a result for an old worker cannot land on a new worker that reuses its port.
+- **B3:**
+  - A respawned worker that dies after its readiness check is never published.
+  - Retired workers drain by their own flow leases: `replaceAll` keeps a retiring port's lease count until its flows end, instead of waiting on the manager-wide connection count.
+  - Late exits from a replaced worker cannot remove a reused port; this case is now covered by tests.
+  - Items 1–2 were already in place and are now tested.
+- **P1:** `SwiftSshVPNHelper --routes add|delete --file F [--gateway G]` adds or deletes every prefix through one `PF_ROUTE` socket. `vpn-helper.sh` uses it for bypass routes and logs a one-line summary with the count and elapsed milliseconds. It falls back to the per-route `xargs` path when no gateway is set (interface routes), for scoped IPv6 gateways, or if the tool can't run.
+  - P1.2 (CIDR merging) was dropped: the bundled `china_ipv4.txt` is already fully merged (5,499 entries before and after).
+  - P1.3 (`RTM_CHANGE`) was dropped for the reason given in `switch_vps_bypass_route`: macOS keeps the old source address on a changed route, so delete-and-add stays.
+
 Implement B1 and B3 (B2 was done in 0.5): pool-generation tokens, stale-probe suppression, and deterministic replacement/exit interleaving tests. In parallel, implement P1 (single-process route installation) and P2 (hev memory measurement), since they touch different files.
 
 ### Sprint 3: Routing and preference ownership
