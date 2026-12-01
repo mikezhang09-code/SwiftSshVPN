@@ -691,6 +691,14 @@ Implement A1–A4, including the `killswitch`-disable owner check and the awaite
   - P1.2 (CIDR merging) was dropped: the bundled `china_ipv4.txt` is already fully merged (5,499 entries before and after).
   - P1.3 (`RTM_CHANGE`) was dropped for the reason given in `switch_vps_bypass_route`: macOS keeps the old source address on a changed route, so delete-and-add stays.
 
+**Verified on macOS (2026-12-01):** with the China preset, the route batch added 5,503 prefixes in 48 ms with 0 failures. On a Wi-Fi-to-hotspot switch it deleted and re-added the bypass routes, and disconnecting removed every route (5,531 routing-table lines down to 16).
+
+**Found during testing, fixed on the same branch.** Rejoining an iPhone hotspot (the gateway is always 172.20.10.1) can give the Mac a new IP address. The helper only watched the interface and gateway, so it did not rebuild the VPS host route. Every SSH attempt then failed with `Can't assign requested address`, and after three attempts the app failed over to a backup VPS. Changes:
+
+1. The watchdog also compares the interface's IPv4 address (`ipconfig getifaddr`) and refreshes when it changes. It waits while the address is empty mid-rejoin.
+2. The OpenSSH exit error now includes the last stderr line.
+3. Both reconnect loops treat `Can't assign requested address` as a local network fault: they retry without counting it toward failover, and record a `reconnect_local_network_fault` event.
+
 Implement B1 and B3 (B2 was done in 0.5): pool-generation tokens, stale-probe suppression, and deterministic replacement/exit interleaving tests. In parallel, implement P1 (single-process route installation) and P2 (hev memory measurement), since they touch different files.
 
 ### Sprint 3: Routing and preference ownership

@@ -25,6 +25,10 @@ echo "[helper] starting utun for VPS=$VPS_IP socks=127.0.0.1:$SOCKS_PORT app_pid
 UTUN_IF=""
 HEV_PID=""
 IFACE=""
+# IPv4 address of $IFACE when routes were last bound. Rejoining a network can hand out a new
+# address behind the same gateway (an iPhone hotspot is always 172.20.10.1); the VPS host route
+# must then be rebuilt or every new SSH connection fails with EADDRNOTAVAIL.
+IFACE_ADDR=""
 GATEWAY=""
 GATEWAY6=""
 SERVICE=""
@@ -50,6 +54,7 @@ BYPASS_CIDRS_APPLIED=0
 PROXY_CIDRS_APPLIED=0
 
 CUR_IFACE=""
+CUR_ADDR=""
 CUR_GATEWAY=""
 CUR_GATEWAY6=""
 CUR_SERVICE=""
@@ -73,6 +78,10 @@ resolve_physical_network() {
 
     CUR_IFACE="${ifc:-}"
     CUR_GATEWAY="${gw:-}"
+    CUR_ADDR=""
+    if [ -n "$CUR_IFACE" ]; then
+        CUR_ADDR="$(/usr/sbin/ipconfig getifaddr "$CUR_IFACE" 2>/dev/null || true)"
+    fi
     CUR_GATEWAY6=""
     CUR_SERVICE=""
 
@@ -707,6 +716,7 @@ trap cleanup EXIT INT TERM
 
 resolve_physical_network
 IFACE="$CUR_IFACE"
+IFACE_ADDR="$CUR_ADDR"
 GATEWAY="$CUR_GATEWAY"
 GATEWAY6="$CUR_GATEWAY6"
 SERVICE="$CUR_SERVICE"
@@ -832,13 +842,16 @@ while true; do
     if [ "$NET_CHECK_TICKS" -ge 8 ]; then
         NET_CHECK_TICKS=0
         resolve_physical_network
-        if [ -n "$CUR_IFACE" ] && [ -n "$CUR_GATEWAY" ] && \
-           { [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ]; }; then
-            echo "[helper] network changed ($IFACE/$GATEWAY -> $CUR_IFACE/$CUR_GATEWAY); refreshing bypass & DNS"
+        # An empty CUR_ADDR means the interface has no address yet (mid-rejoin); wait for it
+        # rather than treating it as a change.
+        if [ -n "$CUR_IFACE" ] && [ -n "$CUR_GATEWAY" ] && [ -n "$CUR_ADDR" ] && \
+           { [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ] || [ "$CUR_ADDR" != "$IFACE_ADDR" ]; }; then
+            echo "[helper] network changed ($IFACE/$GATEWAY addr=${IFACE_ADDR:-none} -> $CUR_IFACE/$CUR_GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
             # Switch the VPS host route first so SSH packets never loop into utun while bulk routes refresh
             switch_vps_bypass_route "$CUR_IFACE" "$CUR_GATEWAY" "$CUR_GATEWAY6"
             remove_physical_bindings "keep_vps"
             IFACE="$CUR_IFACE"
+            IFACE_ADDR="$CUR_ADDR"
             GATEWAY="$CUR_GATEWAY"
             GATEWAY6="$CUR_GATEWAY6"
             SERVICE="$CUR_SERVICE"

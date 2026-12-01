@@ -182,10 +182,18 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
                 while Date() < deadline {
                     if !proc.isRunning {
                         self.cleanupAskpass()
+                        // stderr is read on another queue; give its final line a moment to land
+                        // so callers can tell a local network fault from a server problem.
+                        var reason = self.lastErrorLine
+                        for _ in 0..<10 where reason == nil {
+                            usleep(10_000)
+                            reason = self.lastErrorLine
+                        }
+                        let detail = reason.map { ": \($0)" } ?? ""
                         cont.resume(throwing: NSError(
                             domain: "OpenSshTunnelProcess",
                             code: Int(proc.terminationStatus),
-                            userInfo: [NSLocalizedDescriptionKey: "OpenSSH exited with status \(proc.terminationStatus)"]
+                            userInfo: [NSLocalizedDescriptionKey: "OpenSSH exited with status \(proc.terminationStatus)\(detail)"]
                         ))
                         return
                     }

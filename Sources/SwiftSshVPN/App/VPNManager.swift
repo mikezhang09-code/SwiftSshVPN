@@ -1600,6 +1600,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         reconnectTask?.cancel()
         reconnectTask = Task { @MainActor in
             var retryIdx = 0
+            // Attempts that failed because of this Mac's own network (no usable source address
+            // while an interface rejoins) say nothing about the server, so they do not count
+            // toward failing over to a backup VPS.
+            var serverAttributableFailures = 0
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
                 let waitSec = Self.reconnectDelaySeconds(attempt: retryIdx, maxDelaySeconds: maxDelay)
                 retryIdx += 1
@@ -1642,7 +1646,19 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     return
                 } catch {
                     self.appendLog("[ssh] Reconnect attempt #\(retryIdx) failed: \(error.localizedDescription)")
-                    if retryIdx >= failoverThreshold,
+                    if Self.isLocalNetworkFault(error.localizedDescription) {
+                        self.recordEvent(
+                            category: .pool,
+                            eventName: "reconnect_local_network_fault",
+                            reasonCode: "address_not_available",
+                            detail: error.localizedDescription,
+                            retryNumber: retryIdx
+                        )
+                        self.appendLog("[ssh] Local network not ready (no usable source address); retrying without counting toward failover")
+                        continue
+                    }
+                    serverAttributableFailures += 1
+                    if serverAttributableFailures >= failoverThreshold,
                        self.store.autoFailover,
                        self.store.profiles.count > 1,
                        let nextProfile = self.nextFailoverProfile(after: self.activeProfile?.id) {
@@ -1664,6 +1680,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// holds a specific `SocketSession`, so a replacement session requires new proxy servers on
     /// the same ports. A helper-managed utun stays running throughout and reconnects to the SOCKS
     /// listener once it is back.
+    /// True for connection errors caused by this Mac's own network state rather than the
+    /// server: the source address went away (EADDRNOTAVAIL), typically while Wi-Fi or a
+    /// hotspot rejoins and before routes are rebuilt.
+    nonisolated static func isLocalNetworkFault(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("can't assign requested address")
+            || lower.contains("can\u{2019}t assign requested address")
+    }
+
     nonisolated static func classifyLibsshFailure(reason: String) -> LibsshFailureClass {
         let lower = reason.lowercased()
         if lower.contains("host key")
@@ -1715,6 +1740,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         reconnectTask = Task { @MainActor in
             var attempt = 0
             var consecutiveAuthFailures = 0
+            var serverAttributableFailures = 0
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
                 let waitSec = Self.reconnectDelaySeconds(attempt: attempt, maxDelaySeconds: maxDelay)
                 attempt += 1
@@ -1791,7 +1817,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         consecutiveAuthFailures = 0
                     }
 
-                    if attempt >= failoverThreshold,
+                    if Self.isLocalNetworkFault(reason) {
+                        self.appendLog("[CSSH] Local network not ready (no usable source address); retrying without counting toward failover")
+                        continue
+                    }
+                    serverAttributableFailures += 1
+                    if serverAttributableFailures >= failoverThreshold,
                        self.store.autoFailover,
                        self.store.profiles.count > 1,
                        let nextProfile = self.nextFailoverProfile(after: self.activeProfile?.id) {

@@ -472,6 +472,20 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertEqual(pool.workerHealth(on: 5301)?.consecutiveStalls, 0)
     }
 
+    func testLocalAddressFaultsDoNotCountAsServerFailures() {
+        // OpenSSH stderr carried into the exit error, and Network.framework's wording.
+        XCTAssertTrue(VPNManager.isLocalNetworkFault(
+            "OpenSSH exited with status 255: ssh: connect to host 168.138.193.187 port 22: Can't assign requested address"
+        ))
+        XCTAssertTrue(VPNManager.isLocalNetworkFault(
+            "The operation couldn\u{2019}t be completed. (Network.NWError error 49 - Can\u{2019}t assign requested address)"
+        ))
+        // Genuine server or path problems still count toward failover.
+        XCTAssertFalse(VPNManager.isLocalNetworkFault("OpenSSH exited with status 255: ssh: connect to host 1.2.3.4 port 22: Operation timed out"))
+        XCTAssertFalse(VPNManager.isLocalNetworkFault("kex_exchange_identification: read: Connection reset by peer"))
+        XCTAssertFalse(VPNManager.isLocalNetworkFault("OpenSSH exited with status 255"))
+    }
+
     func testPoolProbeCurrencyRequiresSameAttemptEpochAndMaintainableState() {
         let attempt = UUID()
         XCTAssertTrue(VPNManager.isPoolProbeCurrent(capturedAttemptId: attempt, capturedEpoch: 4, currentAttemptId: attempt, currentEpoch: 4, canMaintain: true))
