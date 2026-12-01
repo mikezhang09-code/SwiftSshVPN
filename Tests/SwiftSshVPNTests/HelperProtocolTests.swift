@@ -23,8 +23,76 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertFalse(HelperRunOwnership.stopShouldProceed(requestedRunId: "run-A", activeRunId: nil))
         XCTAssertFalse(HelperRunOwnership.stopShouldProceed(requestedRunId: "run-A", activeRunId: "run-B"))
         XCTAssertTrue(HelperRunOwnership.stopShouldProceed(requestedRunId: "run-B", activeRunId: "run-B"))
-        // Unscoped cleanup stop (runId == nil) stops whichever run is currently active.
-        XCTAssertTrue(HelperRunOwnership.stopShouldProceed(requestedRunId: nil, activeRunId: "run-B"))
+        // A client stop must name its run: an unscoped or empty stop can never stop run B.
+        XCTAssertFalse(HelperRunOwnership.stopShouldProceed(requestedRunId: nil, activeRunId: "run-B"))
+        XCTAssertFalse(HelperRunOwnership.stopShouldProceed(requestedRunId: "", activeRunId: "run-B"))
+    }
+
+    func testKillSwitchChangeRequiresOwningRun() {
+        // Blocking: only the active run.
+        XCTAssertTrue(HelperRunOwnership.killSwitchChangeAllowed(block: true, requestedRunId: "B", activeRunId: "B", pfOwnerRunId: "B"))
+        XCTAssertFalse(HelperRunOwnership.killSwitchChangeAllowed(block: true, requestedRunId: "A", activeRunId: "B", pfOwnerRunId: "B"))
+        XCTAssertFalse(HelperRunOwnership.killSwitchChangeAllowed(block: true, requestedRunId: nil, activeRunId: "B", pfOwnerRunId: "B"))
+        XCTAssertFalse(HelperRunOwnership.killSwitchChangeAllowed(block: true, requestedRunId: "A", activeRunId: nil, pfOwnerRunId: "A"))
+
+        // Unblocking: the active run, or the run still owning preserved protection.
+        XCTAssertTrue(HelperRunOwnership.killSwitchChangeAllowed(block: false, requestedRunId: "B", activeRunId: "B", pfOwnerRunId: "B"))
+        XCTAssertFalse(HelperRunOwnership.killSwitchChangeAllowed(block: false, requestedRunId: "A", activeRunId: "B", pfOwnerRunId: "A"),
+                       "a stale run must not clear PF while a successor is active")
+        XCTAssertFalse(HelperRunOwnership.killSwitchChangeAllowed(block: false, requestedRunId: nil, activeRunId: "B", pfOwnerRunId: "B"))
+        XCTAssertFalse(HelperRunOwnership.killSwitchChangeAllowed(block: false, requestedRunId: nil, activeRunId: nil, pfOwnerRunId: nil))
+        XCTAssertTrue(HelperRunOwnership.killSwitchChangeAllowed(block: false, requestedRunId: "A", activeRunId: nil, pfOwnerRunId: "A"))
+        XCTAssertFalse(HelperRunOwnership.killSwitchChangeAllowed(block: false, requestedRunId: "A", activeRunId: nil, pfOwnerRunId: "C"))
+    }
+
+    func testStartupRecoveryDecisions() {
+        let live = HelperRunJournal(runId: "R", runDir: "/var/run/swiftsshvpn/session-1", pid: 42, appPid: 7, pfOwnerRunId: "R", pfActive: true)
+        let noPf = HelperRunJournal(runId: "R", runDir: "/var/run/swiftsshvpn/session-1", pid: 42, appPid: 7)
+        typealias R = HelperStartupRecovery
+
+        // Restarting the daemon with a live VPN process keeps it, and its protection.
+        XCTAssertEqual(R.decide(journal: .valid(live), runAlive: true, appAlive: true, anchorHasRules: true), .adopt)
+        XCTAssertEqual(R.decide(journal: .valid(noPf), runAlive: true, appAlive: false, anchorHasRules: false), .adopt)
+
+        // Run gone, app alive, protection configured: keep it for the app to hand over.
+        XCTAssertEqual(R.decide(journal: .valid(live), runAlive: false, appAlive: true, anchorHasRules: true), .keepProtection)
+
+        // Crashed run with nothing alive to own protection: clean up.
+        XCTAssertEqual(R.decide(journal: .valid(live), runAlive: false, appAlive: false, anchorHasRules: true), .cleanup)
+        XCTAssertEqual(R.decide(journal: .valid(noPf), runAlive: false, appAlive: true, anchorHasRules: false), .cleanup)
+
+        // Unreadable journal with our anchor loaded fails closed.
+        XCTAssertEqual(R.decide(journal: .malformed, runAlive: false, appAlive: false, anchorHasRules: true), .failClosed)
+        XCTAssertEqual(R.decide(journal: .malformed, runAlive: false, appAlive: false, anchorHasRules: false), .cleanup)
+
+        // No journal: nothing recorded as owned (also the upgrade path from older helpers).
+        XCTAssertEqual(R.decide(journal: .missing, runAlive: false, appAlive: false, anchorHasRules: true), .cleanup)
+    }
+
+    func testRunJournalRoundTripsAndReportsEmptiness() throws {
+        let journal = HelperRunJournal(runId: "R", runDir: "/d", pid: 1, appPid: 2, pfOwnerRunId: "R", pfActive: true, vpsIP: "203.0.113.5", sshPort: 2222)
+        let decoded = try JSONDecoder().decode(HelperRunJournal.self, from: JSONEncoder().encode(journal))
+        XCTAssertEqual(decoded, journal)
+        XCTAssertFalse(journal.isEmpty)
+        XCTAssertTrue(HelperRunJournal().isEmpty)
+        XCTAssertFalse(HelperRunJournal(pfOwnerRunId: "A").isEmpty, "preserved protection with no process is still owned")
+    }
+
+    func testClientNeverSendsUnscopedStop() {
+        XCTAssertNil(TunnelHelperClient.stopRequest(runId: nil))
+        XCTAssertNil(TunnelHelperClient.stopRequest(runId: ""))
+        let req = TunnelHelperClient.stopRequest(runId: "R", preserveKillSwitch: true)
+        XCTAssertEqual(req?.cmd, "stop")
+        XCTAssertEqual(req?.runId, "R")
+        XCTAssertEqual(req?.preserveKillSwitch, true)
+
+        XCTAssertEqual(TunnelHelperClient.stopOutcome(from: HelperControlResponse(ok: true, status: "stopped")), .stopped)
+        XCTAssertEqual(TunnelHelperClient.stopOutcome(from: HelperControlResponse(ok: true, status: "already_stopped")), .alreadyStopped)
+        XCTAssertEqual(TunnelHelperClient.stopOutcome(from: HelperControlResponse(ok: true, status: HelperStatus.superseded)), .superseded)
+        XCTAssertEqual(
+            TunnelHelperClient.stopOutcome(from: HelperControlResponse(ok: true, error: "slow", status: "stop_timed_out")),
+            .stopTimedOut("slow")
+        )
     }
 
     func testHevTunnelConfigDefaultsAndClamping() {
@@ -428,14 +496,14 @@ final class HelperProtocolTests: XCTestCase {
                             resp = HelperControlResponse(ok: true, runId: req.runId, status: "stopped", logDelta: "", nextOffset: req.offset ?? 0)
                         }
                     case "stop":
-                        let stopped: Bool = daemonState.lock.withLock {
+                        let status: String = daemonState.lock.withLock {
                             if HelperRunOwnership.stopShouldProceed(requestedRunId: req.runId, activeRunId: daemonState.activeRunId) {
                                 daemonState.activeRunId = nil
-                                return true
+                                return "stopped"
                             }
-                            return false
+                            return daemonState.activeRunId == nil ? "already_stopped" : HelperStatus.superseded
                         }
-                        resp = HelperControlResponse(ok: true, runId: req.runId, status: stopped ? "stopped" : "already_stopped")
+                        resp = HelperControlResponse(ok: true, runId: req.runId, status: status)
                     default:
                         resp = HelperControlResponse(ok: false, error: "unsupported")
                     }
@@ -468,7 +536,10 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertEqual(poll2.status, "running:utun9")
 
         let staleStop = try TunnelHelperClient.sendSocketRequest(HelperControlRequest(cmd: "stop", runId: "run-1"), socketPath: sockPath)
-        XCTAssertEqual(staleStop.status, "already_stopped")
+        XCTAssertEqual(staleStop.status, HelperStatus.superseded)
+
+        let unscopedStop = try TunnelHelperClient.sendSocketRequest(HelperControlRequest(cmd: "stop"), socketPath: sockPath)
+        XCTAssertEqual(unscopedStop.status, HelperStatus.superseded, "a stop without a run ID must not stop run-2")
 
         let pollStillAlive = try TunnelHelperClient.sendSocketRequest(HelperControlRequest(cmd: "poll", runId: "run-2", offset: 0), socketPath: sockPath)
         XCTAssertEqual(pollStillAlive.status, "running:utun9")
@@ -478,37 +549,28 @@ final class HelperProtocolTests: XCTestCase {
     }
 
     func testKillSwitchOwnershipPreservesActiveRunAgainstStaleStop() {
-        XCTAssertFalse(
+        func disables(_ requested: String?, active: String?, owner: String?, preserve: Bool = false) -> Bool {
             HelperRunOwnership.shouldDisableKillSwitchOnStop(
-                requestedRunId: "run-1",
-                activeRunId: "run-2",
-                preserveKillSwitch: false
-            ),
-            "stale stop for run-1 must never disable kill switch for active run-2"
-        )
-        XCTAssertFalse(
-            HelperRunOwnership.shouldDisableKillSwitchOnStop(
-                requestedRunId: "run-1",
-                activeRunId: nil,
-                preserveKillSwitch: false
-            ),
-            "late run-scoped stop after run ended must not clear protection blindly"
-        )
-        XCTAssertFalse(
-            HelperRunOwnership.shouldDisableKillSwitchOnStop(
-                requestedRunId: "run-2",
-                activeRunId: "run-2",
-                preserveKillSwitch: true
-            ),
-            "component replacement stop must preserve kill switch until successor is verified"
-        )
-        XCTAssertTrue(
-            HelperRunOwnership.shouldDisableKillSwitchOnStop(
-                requestedRunId: "run-2",
-                activeRunId: "run-2",
-                preserveKillSwitch: false
+                requestedRunId: requested,
+                activeRunId: active,
+                pfOwnerRunId: owner,
+                preserveKillSwitch: preserve
             )
-        )
+        }
+        XCTAssertFalse(disables("run-1", active: "run-2", owner: "run-2"),
+                       "stale stop for run-1 must never disable kill switch for active run-2")
+        XCTAssertFalse(disables(nil, active: "run-2", owner: "run-2"),
+                       "a stop without a run ID must never disable protection")
+        XCTAssertFalse(disables("run-1", active: nil, owner: "run-2"),
+                       "a late stop must not clear protection a successor has taken over")
+        XCTAssertFalse(disables("run-1", active: nil, owner: nil),
+                       "a late stop must not clear unowned protection blindly")
+        XCTAssertFalse(disables("run-2", active: "run-2", owner: "run-2", preserve: true),
+                       "component replacement stop must preserve kill switch until successor is verified")
+        XCTAssertTrue(disables("run-2", active: "run-2", owner: "run-2"),
+                      "the current run releases its own protection on disconnect")
+        XCTAssertTrue(disables("run-1", active: nil, owner: "run-1"),
+                      "a run whose start failed after taking over protection can still release it")
     }
 
     func testHelperHeartbeatLossThresholds() {

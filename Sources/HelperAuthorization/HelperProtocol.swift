@@ -3,7 +3,7 @@ import Foundation
 /// Shared control protocol contract and policy models between `SwiftSshVPN`,
 /// `SwiftSshVPNHelper`, and the unit test suite.
 public enum HelperProtocol {
-    public static let version = "8"
+    public static let version = "9"
 
     /// Validates that a decoded request carries the expected protocol version.
     /// Read-only `info` requests bypass version checking so an older or mismatched app
@@ -180,10 +180,29 @@ public enum HelperStopOutcome: Equatable, Sendable {
     case stopped
     case alreadyStopped
     case stopTimedOut(String)
+    /// A different run is active; this stop was stale and changed nothing.
+    case superseded
+    /// The client holds no run ID, so it owns nothing and sent no request.
+    case noActiveOwner
 }
 
-/// Manages active helper run-ID matching and validates `poll` / `stop` requests so a late
-/// stop or poll from a superseded run cannot tear down or read state from a newer run.
+/// Response `status` values the helper uses for ownership outcomes.
+public enum HelperStatus {
+    /// The request named a run that is no longer the owner; nothing was changed.
+    public static let superseded = "superseded"
+}
+
+/// Decides which run may stop the tunnel or change PF protection, so a late request from a
+/// superseded run (or from a client that never owned a run) cannot tear down a successor.
+///
+/// Two owners are tracked:
+/// - `activeRunId`: the run whose `vpn-helper.sh` process is (or was last) active.
+/// - `pfOwnerRunId`: the run that owns the kill-switch anchor and PF token. It outlives its
+///   process when a stop preserves protection, so that run can still release it later, and
+///   it moves to the next run when that run starts.
+///
+/// Every client mutation must name a nonempty run ID. Unscoped stops exist only inside the
+/// helper (daemon shutdown and a new `start` superseding the old run).
 public enum HelperRunOwnership {
     public static func pollMatches(requestedRunId: String?, activeRunId: String?) -> Bool {
         guard let activeRunId else { return false }
@@ -191,24 +210,132 @@ public enum HelperRunOwnership {
         return requestedRunId == activeRunId
     }
 
+    /// True when a client `stop` naming `requestedRunId` may stop the active process.
     public static func stopShouldProceed(requestedRunId: String?, activeRunId: String?) -> Bool {
-        guard let activeRunId else { return false }
-        guard let requestedRunId, !requestedRunId.isEmpty else { return true }
+        guard let requestedRunId, !requestedRunId.isEmpty, let activeRunId else { return false }
         return requestedRunId == activeRunId
     }
 
-    /// Ensures stale (mismatched) stop requests have zero side effects on PF protection and
-    /// allows matching stops during helper replacement to hand off PF ownership cleanly.
+    /// True when `requestedRunId` currently owns PF protection: it is the active run, or no
+    /// run is active and it is the run that last held protection.
+    public static func ownsProtection(
+        requestedRunId: String?,
+        activeRunId: String?,
+        pfOwnerRunId: String?
+    ) -> Bool {
+        guard let requestedRunId, !requestedRunId.isEmpty else { return false }
+        if let activeRunId {
+            return requestedRunId == activeRunId
+        }
+        return requestedRunId == pfOwnerRunId
+    }
+
+    /// Whether a client `stop` should also release PF protection.
     public static func shouldDisableKillSwitchOnStop(
         requestedRunId: String?,
         activeRunId: String?,
+        pfOwnerRunId: String?,
         preserveKillSwitch: Bool
     ) -> Bool {
-        if let requestedRunId, !requestedRunId.isEmpty {
-            guard activeRunId == requestedRunId else { return false }
-            return !preserveKillSwitch
+        guard !preserveKillSwitch else { return false }
+        return ownsProtection(requestedRunId: requestedRunId, activeRunId: activeRunId, pfOwnerRunId: pfOwnerRunId)
+    }
+
+    /// Whether a client `killswitch` request may change PF. Blocking requires the active run;
+    /// unblocking is also allowed for the run that still owns preserved protection.
+    public static func killSwitchChangeAllowed(
+        block: Bool,
+        requestedRunId: String?,
+        activeRunId: String?,
+        pfOwnerRunId: String?
+    ) -> Bool {
+        if block {
+            guard let requestedRunId, !requestedRunId.isEmpty, let activeRunId else { return false }
+            return requestedRunId == activeRunId
         }
-        return !preserveKillSwitch
+        return ownsProtection(requestedRunId: requestedRunId, activeRunId: activeRunId, pfOwnerRunId: pfOwnerRunId)
+    }
+}
+
+/// Root-owned record of what the helper owns, written whenever the active run or PF state
+/// changes, so a restarted daemon can tell a live run from a dead one before touching PF.
+public struct HelperRunJournal: Codable, Equatable, Sendable {
+    public var runId: String?
+    public var runDir: String?
+    /// PID of the `vpn-helper.sh` process for `runId`.
+    public var pid: Int32?
+    /// PID of the app that started `runId`.
+    public var appPid: Int32?
+    public var pfOwnerRunId: String?
+    public var pfActive: Bool
+    public var vpsIP: String?
+    public var sshPort: Int?
+
+    public init(
+        runId: String? = nil,
+        runDir: String? = nil,
+        pid: Int32? = nil,
+        appPid: Int32? = nil,
+        pfOwnerRunId: String? = nil,
+        pfActive: Bool = false,
+        vpsIP: String? = nil,
+        sshPort: Int? = nil
+    ) {
+        self.runId = runId
+        self.runDir = runDir
+        self.pid = pid
+        self.appPid = appPid
+        self.pfOwnerRunId = pfOwnerRunId
+        self.pfActive = pfActive
+        self.vpsIP = vpsIP
+        self.sshPort = sshPort
+    }
+
+    /// Nothing is owned, so the journal file should not exist.
+    public var isEmpty: Bool { runId == nil && pfOwnerRunId == nil && !pfActive }
+}
+
+/// What a freshly started daemon does with state left by its predecessor.
+public enum HelperStartupRecovery {
+    public enum JournalState: Equatable {
+        case missing
+        case malformed
+        case valid(HelperRunJournal)
+    }
+
+    public enum Action: Equatable {
+        /// The previous run is still alive: take it over and keep its PF protection.
+        case adopt
+        /// The run is gone but its app is alive and protection was on: keep the anchor and
+        /// token, owned by the dead run, so the app can hand over or release it.
+        case keepProtection
+        /// Nothing alive owns protection: release the app-owned anchor and token.
+        case cleanup
+        /// The journal cannot be read but our anchor has rules: keep them until the next
+        /// `start` takes ownership, rather than dropping protection blind.
+        case failClosed
+    }
+
+    public static func decide(
+        journal: JournalState,
+        runAlive: Bool,
+        appAlive: Bool,
+        anchorHasRules: Bool
+    ) -> Action {
+        switch journal {
+        case .missing:
+            return .cleanup
+        case .malformed:
+            return anchorHasRules ? .failClosed : .cleanup
+        case .valid(let record):
+            if record.runId != nil, runAlive {
+                return .adopt
+            }
+            if record.pfActive, appAlive {
+                return .keepProtection
+            }
+            return .cleanup
+        }
     }
 }
 
