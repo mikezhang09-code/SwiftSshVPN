@@ -490,6 +490,17 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertEqual(outOfRange.sshKeepaliveCountMax, SshKeepaliveSettings.countMaxRange.upperBound)
     }
 
+    func testIdleTimeoutMinutesMapsToHevReadWriteTimeout() {
+        var profile = VPNProfile()
+        XCTAssertEqual(profile.idleTimeoutMinutes, 10)
+        profile.idleTimeoutMinutes = 30
+        XCTAssertEqual(profile.hevConfig.readWriteTimeoutMs, 1_800_000)
+        profile.idleTimeoutMinutes = 500
+        XCTAssertEqual(profile.idleTimeoutMinutes, 60)
+        profile.idleTimeoutMinutes = 0
+        XCTAssertEqual(profile.idleTimeoutMinutes, 1)
+    }
+
     func testSplitTunnelCIDRValidationAndChinaList() {
         XCTAssertEqual(SplitTunnelCIDR.normalize("192.168.1.42/24"), "192.168.1.0/24")
         XCTAssertEqual(SplitTunnelCIDR.normalize("1.2.3.4"), "1.2.3.4/32")

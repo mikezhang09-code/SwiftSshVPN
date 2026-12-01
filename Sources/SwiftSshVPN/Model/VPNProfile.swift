@@ -238,6 +238,17 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         SshKeepaliveSettings(intervalSeconds: sshKeepaliveIntervalSeconds, countMax: sshKeepaliveCountMax)
     }
 
+    static let idleTimeoutMinutesRange = 1...(HevTunnelConfig.readWriteTimeoutRangeMs.upperBound / 60_000)
+
+    /// hev's idle (read-write) timeout in whole minutes, for the profile editor.
+    var idleTimeoutMinutes: Int {
+        get { max(Self.idleTimeoutMinutesRange.lowerBound, hevConfig.readWriteTimeoutMs / 60_000) }
+        set {
+            let minutes = max(Self.idleTimeoutMinutesRange.lowerBound, min(Self.idleTimeoutMinutesRange.upperBound, newValue))
+            hevConfig.readWriteTimeoutMs = minutes * 60_000
+        }
+    }
+
     /// Returns a new profile initialized with the recommended fast & Tailscale-safe configuration.
     static func recommendedDefault() -> VPNProfile {
         var profile = VPNProfile()
