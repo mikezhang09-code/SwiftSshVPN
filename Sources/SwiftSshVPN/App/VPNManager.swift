@@ -293,6 +293,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     @Published var tunnelTestResult: String?
     @Published var isTestingWebsites = false
     @Published var websiteCheckResults: [WebsiteCheckResult] = []
+    /// Route label of the most recent website check.
+    @Published var websiteCheckPath: String = ""
+    @Published var benchmarkHistory: [ThroughputBenchmarkResult] = []
+    @Published var isRunningBenchmark = false
+    @Published var benchmarkProgress: String = ""
     @Published var activeHttpPort: Int?
     @Published var systemProxyActive = false
     @Published var helperStatus: PrivilegedHelperStatus = TunnelHelperClient.daemonStatus()
@@ -1302,9 +1307,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             let uniqueRetired = retired.filter { seenRetired.insert($0.workerId).inserted }
             self.supervisor.markConnected()
             let graceSeconds: TimeInterval = reason.contains("sleep") ? 1.5 : 0.4
+            // Drain by the retiring workers' own flow leases, not the manager-wide count, so
+            // they close as soon as their own streams finish even while new traffic flows.
+            let retiredPorts = uniqueRetired.map(\.socksPort)
+            let pool = self.openSshPool
             self.supervisor.retireWorkers(
                 uniqueRetired,
-                activeFlowCount: { self.activeConnections },
+                activeFlowCount: { pool?.activeFlowCount(onPorts: retiredPorts) ?? 0 },
                 graceSeconds: graceSeconds
             ) { [weak self] remaining in
                 if remaining > 0 {
@@ -1378,14 +1387,31 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             return
         }
         isProbingPoolLiveness = true
+        // The probe's verdict applies only to the pool it measured. A refresh, reconnect or
+        // disconnect while it awaits a result bumps the supervisor epoch (and re-registers
+        // ports), and the stale result must then change nothing.
+        let probeEpoch = poolEpoch
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.isProbingPoolLiveness = false }
+            let isCurrent = {
+                Self.isPoolProbeCurrent(
+                    capturedAttemptId: attemptId,
+                    capturedEpoch: probeEpoch,
+                    currentAttemptId: self.connectionAttemptId,
+                    currentEpoch: self.poolEpoch,
+                    canMaintain: self.canMaintainPool(attemptId: attemptId)
+                )
+            }
             let endpoints: [(String, Int)] = [("1.1.1.1", 443), ("8.8.8.8", 443)]
             var probeSucceeded = false
             for (host, port) in endpoints {
-                guard self.connectionAttemptId == attemptId, self.canMaintainPool(attemptId: attemptId) else { return }
+                guard isCurrent() else {
+                    self.recordStalePoolProbe()
+                    return
+                }
                 guard let workerPort = pool.nextPort() else { break }
+                let workerGeneration = pool.generation(of: workerPort)
                 do {
                     let (conn, _) = try await Socks5Dialer.openStream(
                         to: host,
@@ -1395,11 +1421,19 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         timeoutSeconds: 2.5
                     )
                     conn.cancel()
-                    pool.recordDialSuccess(on: workerPort)
+                    guard isCurrent() else {
+                        self.recordStalePoolProbe()
+                        return
+                    }
+                    pool.recordDialSuccess(on: workerPort, generation: workerGeneration)
                     probeSucceeded = true
                     break
                 } catch {
-                    let kind = pool.recordDialFailure(on: workerPort, error: error)
+                    guard isCurrent() else {
+                        self.recordStalePoolProbe()
+                        return
+                    }
+                    let kind = pool.recordDialFailure(on: workerPort, error: error, generation: workerGeneration)
                     if kind == .remoteRejection {
                         // A SOCKS remote rejection from 1.1.1.1 / 8.8.8.8 still proves the SSH
                         // worker is forwarding requests cleanly.
@@ -1409,7 +1443,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 }
             }
 
-            guard self.connectionAttemptId == attemptId, self.canMaintainPool(attemptId: attemptId) else { return }
+            guard isCurrent() else {
+                self.recordStalePoolProbe()
+                return
+            }
             self.consecutiveAllQuarantinedTicks = 0
             if probeSucceeded {
                 self.recordEvent(category: .pool, eventName: "pool_probe_passed", reasonCode: "tunnel_alive_dest_issue")
@@ -1424,6 +1461,23 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 )
             }
         }
+    }
+
+    /// True when a liveness probe begun for (`capturedAttemptId`, `capturedEpoch`) may still
+    /// update worker health or escalate: same connection attempt, same pool epoch, and the
+    /// pool is still in a maintainable state.
+    nonisolated static func isPoolProbeCurrent(
+        capturedAttemptId: UUID,
+        capturedEpoch: UInt64,
+        currentAttemptId: UUID,
+        currentEpoch: UInt64,
+        canMaintain: Bool
+    ) -> Bool {
+        capturedAttemptId == currentAttemptId && capturedEpoch == currentEpoch && canMaintain
+    }
+
+    private func recordStalePoolProbe() {
+        recordEvent(category: .pool, eventName: "pool_probe_stale", reasonCode: "pool_replaced_during_probe")
     }
 
     /// Launches replacement workers until the pool is back at its configured size. Workers already being
@@ -1482,6 +1536,19 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         proc.stop()
                         return
                     }
+                    // A worker that died after readiness was confirmed is never published; its
+                    // exit callback (or the next respawn) handles the slot.
+                    guard proc.isRunning else {
+                        _ = self.supervisor.handleWorkerExit(
+                            workerId: proc.workerId,
+                            attemptId: attemptId,
+                            epoch: respawnEpoch,
+                            port: proc.socksPort,
+                            code: -1
+                        )
+                        attempt += 1
+                        continue
+                    }
                     self.openSshProcesses.append(proc)
                     self.openSshPool?.add(port: proc.socksPort)
                     self.appendLog("[ssh] replacement worker ready on :\(proc.socksPort) (\(self.openSshPool?.count ?? 0)/\(config.poolSize) active)")
@@ -1538,6 +1605,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         reconnectTask?.cancel()
         reconnectTask = Task { @MainActor in
             var retryIdx = 0
+            // Attempts that failed because of this Mac's own network (no usable source address
+            // while an interface rejoins) say nothing about the server, so they do not count
+            // toward failing over to a backup VPS.
+            var serverAttributableFailures = 0
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
                 let waitSec = Self.reconnectDelaySeconds(attempt: retryIdx, maxDelaySeconds: maxDelay)
                 retryIdx += 1
@@ -1580,7 +1651,19 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     return
                 } catch {
                     self.appendLog("[ssh] Reconnect attempt #\(retryIdx) failed: \(error.localizedDescription)")
-                    if retryIdx >= failoverThreshold,
+                    if Self.isLocalNetworkFault(error.localizedDescription) {
+                        self.recordEvent(
+                            category: .pool,
+                            eventName: "reconnect_local_network_fault",
+                            reasonCode: "address_not_available",
+                            detail: error.localizedDescription,
+                            retryNumber: retryIdx
+                        )
+                        self.appendLog("[ssh] Local network not ready (no usable source address); retrying without counting toward failover")
+                        continue
+                    }
+                    serverAttributableFailures += 1
+                    if serverAttributableFailures >= failoverThreshold,
                        self.store.autoFailover,
                        self.store.profiles.count > 1,
                        let nextProfile = self.nextFailoverProfile(after: self.activeProfile?.id) {
@@ -1602,6 +1685,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// holds a specific `SocketSession`, so a replacement session requires new proxy servers on
     /// the same ports. A helper-managed utun stays running throughout and reconnects to the SOCKS
     /// listener once it is back.
+    /// True for connection errors caused by this Mac's own network state rather than the
+    /// server: the source address went away (EADDRNOTAVAIL), typically while Wi-Fi or a
+    /// hotspot rejoins and before routes are rebuilt.
+    nonisolated static func isLocalNetworkFault(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("can't assign requested address")
+            || lower.contains("can\u{2019}t assign requested address")
+    }
+
     nonisolated static func classifyLibsshFailure(reason: String) -> LibsshFailureClass {
         let lower = reason.lowercased()
         if lower.contains("host key")
@@ -1653,6 +1745,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         reconnectTask = Task { @MainActor in
             var attempt = 0
             var consecutiveAuthFailures = 0
+            var serverAttributableFailures = 0
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
                 let waitSec = Self.reconnectDelaySeconds(attempt: attempt, maxDelaySeconds: maxDelay)
                 attempt += 1
@@ -1729,7 +1822,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         consecutiveAuthFailures = 0
                     }
 
-                    if attempt >= failoverThreshold,
+                    if Self.isLocalNetworkFault(reason) {
+                        self.appendLog("[CSSH] Local network not ready (no usable source address); retrying without counting toward failover")
+                        continue
+                    }
+                    serverAttributableFailures += 1
+                    if serverAttributableFailures >= failoverThreshold,
                        self.store.autoFailover,
                        self.store.profiles.count > 1,
                        let nextProfile = self.nextFailoverProfile(after: self.activeProfile?.id) {
@@ -2555,6 +2653,118 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
     }
 
+    // MARK: - Throughput benchmark
+
+    static let benchmarkDownloadBytes = 10_000_000
+    static let benchmarkUploadBytes = 2_000_000
+    static let benchmarkHistoryLimit = 10
+
+    /// Measures egress IP, latency, download and upload against Cloudflare's speed endpoints,
+    /// over the VPN tunnel when it is up and over the system network otherwise. Using the same
+    /// method on both routes makes the results comparable (e.g. VPN vs a Tailscale exit node).
+    func runThroughputBenchmark() {
+        guard !isRunningBenchmark else { return }
+        let socksPort = socksServer?.port
+        let path = diagnosticsRouteLabel
+        isRunningBenchmark = true
+        benchmarkProgress = "Checking egress IP…"
+        appendLog("[Bench] Starting throughput benchmark \(diagnosticsRouteDescription)")
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let session = Self.diagnosticsSession(socksPort: socksPort, requestTimeout: 20, resourceTimeout: 40)
+            defer { session.invalidateAndCancel() }
+
+            let trace = await Self.fetchCloudflareTrace(session: session)
+            self.benchmarkProgress = "Measuring latency…"
+            let latency = await Self.measureLatencyMs(session: session)
+            self.benchmarkProgress = "Measuring download (\(Self.benchmarkDownloadBytes / 1_000_000) MB)…"
+            let down = await Self.measureDownloadMbps(session: session, bytes: Self.benchmarkDownloadBytes)
+            self.benchmarkProgress = "Measuring upload (\(Self.benchmarkUploadBytes / 1_000_000) MB)…"
+            let up = await Self.measureUploadMbps(session: session, bytes: Self.benchmarkUploadBytes)
+
+            let allFailed = trace == nil && latency == nil && down == nil && up == nil
+            let result = ThroughputBenchmarkResult(
+                id: UUID(),
+                finishedAt: Date(),
+                path: path,
+                egressIP: trace?.ip,
+                colo: trace?.colo,
+                latencyMs: latency,
+                downloadMbps: down,
+                uploadMbps: up,
+                error: allFailed ? "speed.cloudflare.com unreachable on this route" : nil
+            )
+            self.benchmarkHistory.insert(result, at: 0)
+            if self.benchmarkHistory.count > Self.benchmarkHistoryLimit {
+                self.benchmarkHistory.removeLast(self.benchmarkHistory.count - Self.benchmarkHistoryLimit)
+            }
+            self.isRunningBenchmark = false
+            self.benchmarkProgress = ""
+            self.appendLog("[Bench] \(result.summary)")
+        }
+    }
+
+    nonisolated static func parseCloudflareTrace(_ text: String) -> (ip: String?, colo: String?) {
+        var ip: String?
+        var colo: String?
+        for line in text.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("ip=") { ip = String(line.dropFirst(3)) }
+            if line.hasPrefix("colo=") { colo = String(line.dropFirst(5)) }
+        }
+        return (ip, colo)
+    }
+
+    nonisolated private static func fetchCloudflareTrace(session: URLSession) async -> (ip: String?, colo: String?)? {
+        guard let url = URL(string: "https://speed.cloudflare.com/cdn-cgi/trace"),
+              let fetched = try? await session.data(from: url),
+              (fetched.1 as? HTTPURLResponse)?.statusCode == 200,
+              let text = String(data: fetched.0, encoding: .utf8) else {
+            return nil
+        }
+        return parseCloudflareTrace(text)
+    }
+
+    /// Best of three tiny requests on a warm connection, which approximates round-trip time
+    /// on the route without the TLS handshake.
+    nonisolated private static func measureLatencyMs(session: URLSession) async -> Int? {
+        guard let url = URL(string: "https://speed.cloudflare.com/__down?bytes=0") else { return nil }
+        _ = try? await session.data(from: url) // warm up DNS, TCP and TLS
+        var best: Int?
+        for _ in 0..<3 {
+            let start = Date()
+            guard let fetched = try? await session.data(from: url),
+                  (fetched.1 as? HTTPURLResponse)?.statusCode == 200 else { continue }
+            let ms = Int(Date().timeIntervalSince(start) * 1000)
+            best = min(best ?? ms, ms)
+        }
+        return best
+    }
+
+    nonisolated private static func measureDownloadMbps(session: URLSession, bytes: Int) async -> Double? {
+        guard let url = URL(string: "https://speed.cloudflare.com/__down?bytes=\(bytes)") else { return nil }
+        let start = Date()
+        guard let fetched = try? await session.data(from: url),
+              (fetched.1 as? HTTPURLResponse)?.statusCode == 200,
+              !fetched.0.isEmpty else { return nil }
+        let seconds = max(0.001, Date().timeIntervalSince(start))
+        return Double(fetched.0.count) * 8 / seconds / 1_000_000
+    }
+
+    nonisolated private static func measureUploadMbps(session: URLSession, bytes: Int) async -> Double? {
+        guard let url = URL(string: "https://speed.cloudflare.com/__up") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let payload = Data(count: bytes)
+        let start = Date()
+        guard let uploaded = try? await session.upload(for: request, from: payload),
+              let status = (uploaded.1 as? HTTPURLResponse)?.statusCode,
+              (200..<300).contains(status) else { return nil }
+        let seconds = max(0.001, Date().timeIntervalSince(start))
+        return Double(bytes) * 8 / seconds / 1_000_000
+    }
+
     private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         func urlSession(
             _ session: URLSession,
@@ -2567,10 +2777,57 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
     }
 
+    /// Where diagnostics traffic goes right now: through the local SOCKS tunnel while the VPN
+    /// is up, otherwise straight over the system network (which is whatever the Mac routes
+    /// through, such as a Tailscale exit node).
+    var diagnosticsRouteDescription: String {
+        if let port = socksServer?.port {
+            return "through the VPN tunnel (SOCKS5 :\(port))"
+        }
+        return "directly over the system network (a Tailscale exit node, if active)"
+    }
+
+    private var diagnosticsRouteLabel: String {
+        if socksServer != nil {
+            return "VPN tunnel (\(activeProfile?.name ?? "VPS"))"
+        }
+        return "Direct (system network)"
+    }
+
+    /// An ephemeral session for diagnostics: through the SOCKS tunnel when `socksPort` is set,
+    /// otherwise using the system's normal routing and proxy settings.
+    nonisolated private static func diagnosticsSession(
+        socksPort: UInt16?,
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval,
+        delegate: URLSessionDelegate? = nil
+    ) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if let socksPort {
+            config.connectionProxyDictionary = [
+                kCFNetworkProxiesSOCKSEnable as String: 1,
+                kCFNetworkProxiesSOCKSProxy as String: "127.0.0.1",
+                kCFNetworkProxiesSOCKSPort as String: Int(socksPort)
+            ]
+        }
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
     func runWebsiteConnectivityTests(customDomain: String = "") {
-        guard let server = socksServer, !isTestingWebsites else { return }
-        let socksPort = server.port
-        let attemptId = connectionAttemptId
+        guard !isTestingWebsites else { return }
+        // With the VPN down the checks run over the system network, so they can benchmark
+        // other routes (a Tailscale exit node, plain ISP) the same way.
+        let socksPort = socksServer?.port
+        let boundAttemptId: UUID? = socksPort != nil ? connectionAttemptId : nil
+        let isCurrent = { [weak self] () -> Bool in
+            guard let self else { return false }
+            return boundAttemptId == nil || self.connectionAttemptId == boundAttemptId
+        }
 
         var targets = Self.defaultWebsiteTargets
         if let customHost = Self.normalizeWebsiteHost(customDomain),
@@ -2589,22 +2846,17 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 detail: "Testing…"
             )
         }
-        appendLog("[Verify] Probing \(targets.count) common websites via SOCKS5 :\(socksPort)...")
+        websiteCheckPath = diagnosticsRouteLabel
+        appendLog("[Verify] Probing \(targets.count) common websites \(diagnosticsRouteDescription)...")
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 10.0
-            config.timeoutIntervalForResource = 15.0
-            config.httpShouldSetCookies = false
-            config.urlCache = nil
-            config.connectionProxyDictionary = [
-                kCFNetworkProxiesSOCKSEnable as String: 1,
-                kCFNetworkProxiesSOCKSProxy as String: "127.0.0.1",
-                kCFNetworkProxiesSOCKSPort as String: Int(socksPort)
-            ]
-            let delegate = NoRedirectSessionDelegate()
-            let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+            let session = Self.diagnosticsSession(
+                socksPort: socksPort,
+                requestTimeout: 10.0,
+                resourceTimeout: 15.0,
+                delegate: NoRedirectSessionDelegate()
+            )
             defer { session.invalidateAndCancel() }
 
             // Cap concurrent HTTPS probes so diagnostics do not self-congest high-RTT SSH workers.
@@ -2615,7 +2867,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     await Self.probeHttpsWebsite(target: target, session: session)
                 },
                 onResult: { res in
-                    guard self.connectionAttemptId == attemptId else { return false }
+                    guard isCurrent() else { return false }
                     if let idx = self.websiteCheckResults.firstIndex(where: { $0.host == res.host }) {
                         self.websiteCheckResults[idx] = res
                     }
@@ -2623,12 +2875,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 }
             )
 
-            guard self.connectionAttemptId == attemptId else { return }
+            guard isCurrent() else { return }
             self.isTestingWebsites = false
             let reachableCount = self.websiteCheckResults.filter { $0.status == .reachable }.count
             let latencies = self.websiteCheckResults.compactMap(\.latencyMs)
             let avgMs = latencies.isEmpty ? 0 : (latencies.reduce(0, +) / latencies.count)
-            self.appendLog("[Verify] Website checks complete: \(reachableCount)/\(self.websiteCheckResults.count) reachable (avg \(avgMs)ms)")
+            self.appendLog("[Verify] Website checks complete (\(self.websiteCheckPath)): \(reachableCount)/\(self.websiteCheckResults.count) reachable (avg \(avgMs)ms)")
             self.recordEvent(
                 category: .control,
                 eventName: "website_diagnostics",

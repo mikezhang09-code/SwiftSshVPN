@@ -768,6 +768,7 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
                 env["HEV_TCP_BUFFER_SIZE"] = "\(hevConfig.tcpBufferSize)"
                 env["HEV_CONNECT_TIMEOUT"] = "\(hevConfig.connectTimeoutMs)"
                 env["HEV_RW_TIMEOUT"] = "\(hevConfig.readWriteTimeoutMs)"
+                env["ROUTE_BATCH_TOOL"] = "\(helperInstallDir)/SwiftSshVPNHelper"
                 proc.environment = env
                 proc.standardInput = FileHandle.nullDevice
                 proc.standardOutput = FileHandle.nullDevice
@@ -958,9 +959,119 @@ private func runDaemon() -> Never {
     }
 }
 
-if CommandLine.arguments.contains("--daemon") {
+/// `--routes add|delete --file PATH [--gateway IP]`: adds or deletes every prefix in PATH
+/// through one `PF_ROUTE` socket. `vpn-helper.sh` uses it for split-tunnel bypass routes,
+/// which otherwise cost one `/sbin/route` process launch per prefix (about 5,500 for the
+/// China list). Prints one summary line.
+///
+/// Exit status: 0 when every route was applied (an existing route on add, or a missing route
+/// on delete, counts as applied), 2 when some routes failed, 1 when nothing could be done.
+/// Requires root to write routes; it grants nothing to an unprivileged caller.
+private func runRouteBatch(arguments: [String]) -> Never {
+    func value(after flag: String) -> String? {
+        guard let i = arguments.firstIndex(of: flag), i + 1 < arguments.count else { return nil }
+        return arguments[i + 1]
+    }
+    let usage = "Usage: SwiftSshVPNHelper --routes add|delete --file PATH [--gateway IP]\n"
+    guard let opText = value(after: "--routes"),
+          let file = value(after: "--file") else {
+        fputs(usage, stderr)
+        exit(1)
+    }
+    let operation: RouteMessage.Operation
+    switch opText {
+    case "add": operation = .add
+    case "delete": operation = .delete
+    default:
+        fputs(usage, stderr)
+        exit(1)
+    }
+
+    var gateway: (family: RouteCIDR.Family, bytes: [UInt8])?
+    if let gwText = value(after: "--gateway") {
+        guard let parsed = RouteAddress.parse(gwText) else {
+            fputs("route batch: invalid gateway \(gwText)\n", stderr)
+            exit(1)
+        }
+        gateway = parsed
+    }
+    if operation == .add, gateway == nil {
+        fputs("route batch: add requires --gateway\n", stderr)
+        exit(1)
+    }
+    guard let text = try? String(contentsOfFile: file, encoding: .utf8) else {
+        fputs("route batch: cannot read \(file)\n", stderr)
+        exit(1)
+    }
+    var routes = RouteCIDR.parseList(text)
+    if let gateway {
+        routes = routes.filter { $0.family == gateway.family }
+    }
+
+    let sock = socket(PF_ROUTE, SOCK_RAW, 0)
+    guard sock >= 0 else {
+        fputs("route batch: cannot open routing socket: \(String(cString: strerror(errno)))\n", stderr)
+        exit(1)
+    }
+    // Replies to our own writes are not needed; errors come back from write() itself.
+    shutdown(sock, SHUT_RD)
+    defer { close(sock) }
+
+    let started = DispatchTime.now().uptimeNanoseconds
+    var applied = 0
+    var alreadyInPlace = 0
+    var failed = 0
+    var firstError: String?
+    var sequence: Int32 = 0
+    for route in routes {
+        sequence &+= 1
+        guard let message = RouteMessage.build(
+            operation,
+            destination: route,
+            gateway: gateway?.bytes,
+            sequence: sequence
+        ) else {
+            failed += 1
+            continue
+        }
+        var attemptsLeft = 3
+        while true {
+            let written = message.withUnsafeBytes { Darwin.write(sock, $0.baseAddress, $0.count) }
+            if written == message.count {
+                applied += 1
+                break
+            }
+            let err = errno
+            if (operation == .add && err == EEXIST) || (operation == .delete && err == ESRCH) {
+                alreadyInPlace += 1
+                break
+            }
+            if err == ENOBUFS && attemptsLeft > 0 {
+                attemptsLeft -= 1
+                usleep(2_000)
+                continue
+            }
+            failed += 1
+            if firstError == nil {
+                firstError = String(cString: strerror(err))
+            }
+            break
+        }
+    }
+    let elapsedMs = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+    var summary = "route batch \(opText): \(routes.count) prefixes (\(applied) applied, \(alreadyInPlace) already in place, \(failed) failed) in \(elapsedMs) ms"
+    if let firstError {
+        summary += "; first error: \(firstError)"
+    }
+    print(summary)
+    exit(failed == 0 ? 0 : 2)
+}
+
+if CommandLine.arguments.contains("--routes") {
+    runRouteBatch(arguments: CommandLine.arguments)
+} else if CommandLine.arguments.contains("--daemon") {
     runDaemon()
 } else {
-    fputs("Usage: SwiftSshVPNHelper --daemon\n", stderr)
+    fputs("Usage: SwiftSshVPNHelper --daemon | --routes add|delete --file PATH [--gateway IP]\n", stderr)
     exit(1)
 }

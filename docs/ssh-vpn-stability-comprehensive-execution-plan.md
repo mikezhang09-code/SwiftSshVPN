@@ -679,6 +679,30 @@ Implement A1–A4, including the `killswitch`-disable owner check and the awaite
 
 ### Sprint 2: SSH generation correctness, and performance
 
+**Status (2026-12-01):** B1, B3 and P1 implemented on `perf/sprint2-pool-and-routes`. P2 still needs measuring on a Mac.
+
+- **B1:** the liveness probe captures the attempt ID, supervisor pool epoch and the probed worker's port generation. A result that arrives after the pool was refreshed, reconnected or disconnected changes no worker health and does not escalate; it records a `pool_probe_stale` event instead. The pool's `record*` methods take an optional `generation`, so a result for an old worker cannot land on a new worker that reuses its port.
+- **B3:**
+  - A respawned worker that dies after its readiness check is never published.
+  - Retired workers drain by their own flow leases: `replaceAll` keeps a retiring port's lease count until its flows end, instead of waiting on the manager-wide connection count.
+  - Late exits from a replaced worker cannot remove a reused port; this case is now covered by tests.
+  - Items 1–2 were already in place and are now tested.
+- **P1:** `SwiftSshVPNHelper --routes add|delete --file F [--gateway G]` adds or deletes every prefix through one `PF_ROUTE` socket. `vpn-helper.sh` uses it for bypass routes and logs a one-line summary with the count and elapsed milliseconds. It falls back to the per-route `xargs` path when no gateway is set (interface routes), for scoped IPv6 gateways, or if the tool can't run.
+  - P1.2 (CIDR merging) was dropped: the bundled `china_ipv4.txt` is already fully merged (5,499 entries before and after).
+  - P1.3 (`RTM_CHANGE`) was dropped for the reason given in `switch_vps_bypass_route`: macOS keeps the old source address on a changed route, so delete-and-add stays.
+
+**Verified on macOS (2026-12-01):** with the China preset, the route batch added 5,503 prefixes in 48 ms with 0 failures. On a Wi-Fi-to-hotspot switch it deleted and re-added the bypass routes, and disconnecting removed every route (5,531 routing-table lines down to 16).
+
+**Found during testing, fixed on the same branch.** Rejoining an iPhone hotspot (the gateway is always 172.20.10.1) can give the Mac a new IP address. The helper only watched the interface and gateway, so it did not rebuild the VPS host route. Every SSH attempt then failed with `Can't assign requested address`, and after three attempts the app failed over to a backup VPS. Changes:
+
+1. The watchdog also compares the interface's IPv4 address (`ipconfig getifaddr`) and refreshes when it changes. It waits while the address is empty mid-rejoin.
+2. The OpenSSH exit error now includes the last stderr line.
+3. Both reconnect loops treat `Can't assign requested address` as a local network fault: they retry without counting it toward failover, and record a `reconnect_local_network_fault` event.
+
+The owner confirmed on macOS (2026-12-01) that the VPN recovers on the same VPS after the hotspot is turned off and back on.
+
+**Also added in this PR:** Diagnostics now works with the VPN off, so other routes can be benchmarked. Website checks run over the system network when no tunnel is up, and are labelled with their route. A new Throughput Benchmark measures egress IP and Cloudflare colo, latency, a 10 MB download and a 2 MB upload, over whichever route is active. It keeps the last 10 runs, so a VPN run and a Tailscale exit-node run can be compared directly.
+
 Implement B1 and B3 (B2 was done in 0.5): pool-generation tokens, stale-probe suppression, and deterministic replacement/exit interleaving tests. In parallel, implement P1 (single-process route installation) and P2 (hev memory measurement), since they touch different files.
 
 ### Sprint 3: Routing and preference ownership
