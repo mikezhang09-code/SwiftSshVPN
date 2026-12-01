@@ -282,9 +282,8 @@ final class TunnelHelperClient: @unchecked Sendable {
         )
         let startResp = try await Self.sendSocketRequestAsync(startReq)
         guard startResp.ok else {
-            lock.withLock {
-                if activeRunId == runId { activeRunId = nil }
-            }
+            // Keep `activeRunId`: the helper may have handed PF protection to this run before
+            // failing, and only a stop naming this run can release it.
             throw NSError(
                 domain: "TunnelHelperClient",
                 code: 2,
@@ -339,8 +338,12 @@ final class TunnelHelperClient: @unchecked Sendable {
         sshPort: Int = 22,
         bypassCidrs: [String] = []
     ) async -> String? {
+        guard let runId = lock.withLock({ activeRunId }) else {
+            return "No helper run owns the system kill switch"
+        }
         let req = HelperControlRequest(
             cmd: "killswitch",
+            runId: runId,
             vpsIP: vpsIP,
             sshPort: sshPort,
             bypassCidrs: bypassCidrs,
@@ -367,8 +370,31 @@ final class TunnelHelperClient: @unchecked Sendable {
             return (m, r)
         }
         monitor?.cancel()
+        // Without a run ID this client owns nothing; an unscoped stop could tear down a
+        // successor run started by another client.
+        guard let request = Self.stopRequest(runId: runId) else { return }
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = try? Self.sendSocketRequest(HelperControlRequest(cmd: "stop", runId: runId))
+            _ = try? Self.sendSocketRequest(request)
+        }
+    }
+
+    /// The `stop` request for `runId`, or nil when there is no run to stop.
+    static func stopRequest(runId: String?, preserveKillSwitch: Bool = false) -> HelperControlRequest? {
+        guard let runId, !runId.isEmpty else { return nil }
+        return HelperControlRequest(cmd: "stop", runId: runId, preserveKillSwitch: preserveKillSwitch)
+    }
+
+    /// Maps a `stop` response to its outcome.
+    static func stopOutcome(from resp: HelperControlResponse) -> HelperStopOutcome {
+        switch resp.status ?? "" {
+        case "already_stopped":
+            return .alreadyStopped
+        case HelperStatus.superseded:
+            return .superseded
+        case "stop_timed_out":
+            return .stopTimedOut(resp.error ?? "Helper stop timed out")
+        default:
+            return resp.ok ? .stopped : .stopTimedOut(resp.error ?? "Helper stop error")
         }
     }
 
@@ -401,18 +427,12 @@ final class TunnelHelperClient: @unchecked Sendable {
             return (m, r)
         }
         monitor?.cancel()
+        guard let request = Self.stopRequest(runId: runId, preserveKillSwitch: preserveKillSwitch) else {
+            return .noActiveOwner
+        }
         do {
-            let resp = try await Self.sendSocketRequestAsync(
-                HelperControlRequest(cmd: "stop", runId: runId, preserveKillSwitch: preserveKillSwitch)
-            )
-            switch resp.status {
-            case "already_stopped":
-                return .alreadyStopped
-            case "stop_timed_out":
-                return .stopTimedOut(resp.error ?? "Helper stop timed out")
-            default:
-                return resp.ok ? .stopped : .stopTimedOut(resp.error ?? "Helper stop error")
-            }
+            let resp = try await Self.sendSocketRequestAsync(request)
+            return Self.stopOutcome(from: resp)
         } catch {
             return .stopTimedOut(error.localizedDescription)
         }

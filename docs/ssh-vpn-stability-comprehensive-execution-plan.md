@@ -664,6 +664,15 @@ Take the 0.0 baseline. On macOS, confirm F10 (idle `ssh` dropped at about 120 s)
 
 ### Sprint 1: Safety invariants
 
+**Status (2026-12-01):** implemented on `fix/sprint1-helper-safety` (helper protocol version 9).
+
+- **A1:** every client `stop` and `killswitch` must name the owning run. The helper tracks `pfOwnerRunId` alongside the active run, so a run that preserved protection, or whose start failed after taking it over, can still release it. A stale request gets a `superseded` response and changes nothing. The client never sends a stop without a run ID.
+- **A2:** SIGTERM shutdown runs on the lifecycle queue. Unscoped stops exist only inside the helper (shutdown, and a new `start` superseding the old run). Repeated stops are idempotent.
+- **A3:** a root-only journal (`/var/run/swiftsshvpn/helper_journal.json`) records the run, its PID, the app's PID and PF ownership. At startup the daemon adopts a live run instead of flushing its protection. If the run is dead but its app is alive, the daemon keeps protection so the app can hand it over. With an unreadable journal and rules loaded, it fails closed until the next start. Otherwise it cleans up. A missing journal is treated as nothing owned, which is also the upgrade path from older helpers.
+- **A4:** reconnect loops (OpenSSH and CSSH) confirm the system kill switch through the helper before each attempt. If it isn't confirmed, they keep traffic blocked and retry instead of reconnecting. Kill-switch failures are recorded as `system_kill_switch_unconfirmed` events.
+
+Not covered: unit tests drive the ownership and recovery decisions as pure functions, but the helper daemon itself (SIGTERM ordering, real PF, adoption of a live process) still needs verification on macOS. A4.4 (keep blocking after an unrecoverable repair, instead of disconnecting with an error) is not done.
+
 Implement A1–A4, including the `killswitch`-disable owner check and the awaited kill-switch result in `setProxyKillSwitchBlocking`. Add lifecycle dependency injection and tests for stale nil-ID stops, daemon restart, SIGTERM ordering, and PF failure. Block normal connected state when required kill-switch activation fails.
 
 ### Sprint 2: SSH generation correctness, and performance

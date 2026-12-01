@@ -9,6 +9,8 @@ private let vpnHelperShPath = "\(helperInstallDir)/vpn-helper.sh"
 private let socketPath = "/var/run/com.swiftsshvpn.helper.sock"
 private let runRootDir = "/var/run/swiftsshvpn"
 private let pfTokenFilePath = "\(runRootDir)/pf_killswitch.token"
+/// Root-only record of the active run and PF ownership, read by the next daemon at startup.
+private let journalFilePath = "\(runRootDir)/helper_journal.json"
 private let authorizedClientPath = "\(helperInstallDir)/\(HelperAuthorization.recordFileName)"
 /// Serializes all mutating lifecycle & PF operations (`start`, `stop`, `killswitch`) so
 /// overlapping requests cannot interleave teardown, PF rules, and successor startup.
@@ -24,10 +26,15 @@ private final class HelperDaemonState {
     private let lock = NSLock()
     private var activeRunId: String?
     private var activeRunDir: String?
+    /// The run's process when this daemon started it. Nil for a run adopted at startup.
     private var activeProcess: Process?
+    private var activePid: pid_t?
+    private var activeAppPid: pid_t?
     private var activeUtunInterface: String?
     private var pfEnableToken: String?
     private var pfKillSwitchActive = false
+    /// The run that owns the anchor and PF token. See `HelperRunOwnership`.
+    private var pfOwnerRunId: String?
     private var pfConfig: PfConfig?
 
     func currentSession(requestedRunId: String?) -> (runId: String, runDir: String)? {
@@ -41,12 +48,33 @@ private final class HelperDaemonState {
         }
     }
 
-    func setActive(runId: String, runDir: String, process: Process) {
+    func setActive(runId: String, runDir: String, process: Process, appPid: pid_t) {
         lock.withLock {
             activeRunId = runId
             activeRunDir = runDir
             activeProcess = process
+            activePid = process.processIdentifier
+            activeAppPid = appPid
             activeUtunInterface = nil
+        }
+        persistJournal()
+    }
+
+    /// Makes `runId` the owner of PF protection. A starting run takes over whatever protection
+    /// a preserving predecessor left in place.
+    func takePfOwnership(runId: String) {
+        lock.withLock { pfOwnerRunId = runId }
+        persistJournal()
+    }
+
+    func killSwitchChangeAllowed(block: Bool, requestedRunId: String?) -> Bool {
+        lock.withLock {
+            HelperRunOwnership.killSwitchChangeAllowed(
+                block: block,
+                requestedRunId: requestedRunId,
+                activeRunId: activeRunId,
+                pfOwnerRunId: pfOwnerRunId
+            )
         }
     }
 
@@ -82,6 +110,7 @@ private final class HelperDaemonState {
     }
 
     func enableSystemKillSwitch(vpsIP: String, sshPort: Int, utunInterface: String?, bypassCidrs: [String]) -> String? {
+        defer { persistJournal() }
         guard let rules = PfKillSwitchPolicy.renderAnchorRules(
             vpsIP: vpsIP,
             sshPort: sshPort,
@@ -138,59 +167,247 @@ private final class HelperDaemonState {
         return nil
     }
 
+    /// Flushes the app's anchor and releases its PF token. Idempotent: a second call only
+    /// flushes an already-empty anchor.
     func disableSystemKillSwitch() {
         let token = lock.withLock { () -> String? in
             let t = pfEnableToken
             pfEnableToken = nil
             pfKillSwitchActive = false
+            pfOwnerRunId = nil
             pfConfig = nil
             return t
         }
         _ = runPfctl(arguments: ["-a", PfKillSwitchPolicy.anchorName, "-F", "all"], stdinText: nil)
-        let effectiveToken = token ?? (try? String(contentsOfFile: pfTokenFilePath, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines))
+        let effectiveToken = token ?? Self.readTokenFile()
         if let effectiveToken, !effectiveToken.isEmpty {
             _ = runPfctl(arguments: ["-X", effectiveToken], stdinText: nil)
         }
         try? FileManager.default.removeItem(atPath: pfTokenFilePath)
+        persistJournal()
     }
 
-    /// Cleans up any abandoned PF kill-switch anchor left over from a prior crashed daemon run.
-    func cleanupOrphanedKillSwitchAtStartup() {
-        _ = runPfctl(arguments: ["-a", PfKillSwitchPolicy.anchorName, "-F", "all"], stdinText: nil)
-        if let token = try? String(contentsOfFile: pfTokenFilePath, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !token.isEmpty {
-            _ = runPfctl(arguments: ["-X", token], stdinText: nil)
+    // MARK: - Journal and startup recovery
+
+    private static func readTokenFile() -> String? {
+        guard let text = try? String(contentsOfFile: pfTokenFilePath, encoding: .utf8) else { return nil }
+        let token = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token
+    }
+
+    private func journalSnapshot() -> HelperRunJournal {
+        lock.withLock {
+            HelperRunJournal(
+                runId: activeRunId,
+                runDir: activeRunDir,
+                pid: activePid,
+                appPid: activeAppPid,
+                pfOwnerRunId: pfOwnerRunId,
+                pfActive: pfKillSwitchActive,
+                vpsIP: pfConfig?.vpsIP,
+                sshPort: pfConfig?.sshPort
+            )
         }
-        try? FileManager.default.removeItem(atPath: pfTokenFilePath)
     }
 
-    @discardableResult
-    func stopActive(expectedRunId: String? = nil, preserveKillSwitch: Bool = false) -> HelperStopOutcome {
-        let (matched, previousRunId, dir, proc) = lock.withLock { () -> (Bool, String?, String?, Process?) in
-            let currentId = activeRunId
-            guard HelperRunOwnership.stopShouldProceed(requestedRunId: expectedRunId, activeRunId: currentId) else {
-                return (false, currentId, nil, nil)
+    /// Writes what this daemon owns to a root-only file, or removes it when nothing is owned.
+    private func persistJournal() {
+        let journal = journalSnapshot()
+        if journal.isEmpty {
+            try? FileManager.default.removeItem(atPath: journalFilePath)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(journal) else { return }
+        let url = URL(fileURLWithPath: journalFilePath)
+        do {
+            if !FileManager.default.fileExists(atPath: runRootDir) {
+                try FileManager.default.createDirectory(
+                    atPath: runRootDir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o755]
+                )
             }
-            let d = activeRunDir
-            let p = activeProcess
-            activeRunId = nil
-            activeRunDir = nil
-            activeProcess = nil
-            activeUtunInterface = nil
-            return (true, currentId, d, p)
+            try data.write(to: url, options: .atomic)
+            chmod(journalFilePath, 0o600)
+        } catch {
+            fputs("[helper] Warning: could not write run journal: \(error.localizedDescription)\n", stderr)
         }
-        let shouldDisablePf = HelperRunOwnership.shouldDisableKillSwitchOnStop(
-            requestedRunId: expectedRunId,
-            activeRunId: previousRunId,
-            preserveKillSwitch: preserveKillSwitch
+    }
+
+    private static func loadJournal() -> HelperStartupRecovery.JournalState {
+        guard FileManager.default.fileExists(atPath: journalFilePath) else { return .missing }
+        guard let data = FileManager.default.contents(atPath: journalFilePath),
+              let journal = try? JSONDecoder().decode(HelperRunJournal.self, from: data) else {
+            return .malformed
+        }
+        return .valid(journal)
+    }
+
+    private static func isProcessAlive(_ pid: pid_t) -> Bool {
+        pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)
+    }
+
+    /// True when `pid` is still the `vpn-helper.sh` process for `runDir`, not a reused PID.
+    private static func runProcessIsAlive(pid: pid_t, runDir: String) -> Bool {
+        guard isProcessAlive(pid), FileManager.default.fileExists(atPath: runDir) else { return false }
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-o", "command=", "-p", "\(pid)"]
+        let out = Pipe()
+        ps.standardOutput = out
+        ps.standardError = FileHandle.nullDevice
+        guard (try? ps.run()) != nil else { return false }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        ps.waitUntilExit()
+        let command = String(data: data, encoding: .utf8) ?? ""
+        return command.contains(vpnHelperShPath) && command.contains(runDir)
+    }
+
+    private static func readBypassCidrs(runDir: String?) -> [String] {
+        guard let runDir,
+              let text = try? String(contentsOfFile: "\(runDir)/bypass_cidrs.txt", encoding: .utf8) else {
+            return []
+        }
+        return text.split(whereSeparator: \.isNewline).map(String.init)
+    }
+
+    /// Replaces the old unconditional anchor flush: decides from the journal whether the
+    /// previous daemon's run and protection are still in use before touching PF.
+    func recoverAtStartup() {
+        let journalState = Self.loadJournal()
+        var record: HelperRunJournal?
+        if case .valid(let j) = journalState { record = j }
+
+        let runAlive: Bool = {
+            guard let j = record, j.runId != nil, let pid = j.pid, let dir = j.runDir else { return false }
+            return Self.runProcessIsAlive(pid: pid, runDir: dir)
+        }()
+        let appAlive = record?.appPid.map(Self.isProcessAlive) ?? false
+        let anchorRules = runPfctl(arguments: ["-a", PfKillSwitchPolicy.anchorName, "-s", "rules"], stdinText: nil)
+        let anchorHasRules = anchorRules.exitCode == 0
+            && !anchorRules.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        let action = HelperStartupRecovery.decide(
+            journal: journalState,
+            runAlive: runAlive,
+            appAlive: appAlive,
+            anchorHasRules: anchorHasRules
         )
-        guard matched, let dir else {
-            if shouldDisablePf {
-                disableSystemKillSwitch()
+        let token = Self.readTokenFile()
+
+        switch action {
+        case .adopt:
+            guard let j = record, let runId = j.runId, let dir = j.runDir, let pid = j.pid else { return }
+            let status = (try? String(contentsOfFile: "\(dir)/status", encoding: .utf8)) ?? ""
+            lock.withLock {
+                activeRunId = runId
+                activeRunDir = dir
+                activeProcess = nil
+                activePid = pid
+                activeAppPid = j.appPid
+                activeUtunInterface = PfKillSwitchPolicy.utunInterface(fromStatus: status)
+                pfOwnerRunId = j.pfOwnerRunId
+                pfKillSwitchActive = j.pfActive && anchorHasRules
+                pfEnableToken = token
+                if let ip = j.vpsIP {
+                    pfConfig = PfConfig(vpsIP: ip, sshPort: j.sshPort ?? 22, bypassCidrs: Self.readBypassCidrs(runDir: dir))
+                }
             }
-            return .alreadyStopped
+            fputs("[helper] Adopted live run \(runId) (pid \(pid)) from the previous daemon\n", stderr)
+            persistJournal()
+
+        case .keepProtection:
+            guard let j = record else { return }
+            lock.withLock {
+                pfOwnerRunId = j.pfOwnerRunId ?? j.runId
+                pfKillSwitchActive = anchorHasRules
+                pfEnableToken = token
+                if let ip = j.vpsIP {
+                    pfConfig = PfConfig(vpsIP: ip, sshPort: j.sshPort ?? 22, bypassCidrs: Self.readBypassCidrs(runDir: j.runDir))
+                }
+            }
+            if let dir = j.runDir { try? FileManager.default.removeItem(atPath: dir) }
+            fputs("[helper] Previous run is gone but its app is alive; keeping kill-switch protection for hand-over\n", stderr)
+            persistJournal()
+
+        case .failClosed:
+            lock.withLock {
+                pfOwnerRunId = nil
+                pfKillSwitchActive = true
+                pfEnableToken = token
+            }
+            fputs("[helper] Run journal unreadable while the kill-switch anchor has rules; keeping protection until the next start\n", stderr)
+            persistJournal()
+
+        case .cleanup:
+            if let dir = record?.runDir { try? FileManager.default.removeItem(atPath: dir) }
+            disableSystemKillSwitch()
+        }
+    }
+
+    // MARK: - Stop
+
+    /// Stops the active run.
+    ///
+    /// - Parameters:
+    ///   - expectedRunId: the run a client asks to stop. Ignored when `force` is true.
+    ///   - force: helper-internal unscoped stop (daemon shutdown, a new `start` superseding the
+    ///     old run). Never reachable from a client request.
+    ///   - preserveKillSwitch: keep PF protection in place for a successor to take over.
+    @discardableResult
+    func stopActive(expectedRunId: String?, force: Bool = false, preserveKillSwitch: Bool = false) -> HelperStopOutcome {
+        struct Decision {
+            var proceed = false
+            var superseded = false
+            var disablePf = false
+            var dir: String?
+            var proc: Process?
+            var pid: pid_t?
+        }
+        let decision = lock.withLock { () -> Decision in
+            var d = Decision()
+            let current = activeRunId
+            d.proceed = force
+                ? current != nil
+                : HelperRunOwnership.stopShouldProceed(requestedRunId: expectedRunId, activeRunId: current)
+            d.superseded = !force && !d.proceed && current != nil
+            d.disablePf = force
+                ? !preserveKillSwitch
+                : HelperRunOwnership.shouldDisableKillSwitchOnStop(
+                    requestedRunId: expectedRunId,
+                    activeRunId: current,
+                    pfOwnerRunId: pfOwnerRunId,
+                    preserveKillSwitch: preserveKillSwitch
+                )
+            if d.proceed {
+                d.dir = activeRunDir
+                d.proc = activeProcess
+                d.pid = activePid
+                activeRunId = nil
+                activeRunDir = nil
+                activeProcess = nil
+                activePid = nil
+                activeAppPid = nil
+                activeUtunInterface = nil
+            }
+            return d
+        }
+
+        guard decision.proceed, let dir = decision.dir else {
+            if decision.disablePf {
+                disableSystemKillSwitch()
+            } else {
+                persistJournal()
+            }
+            return decision.superseded ? .superseded : .alreadyStopped
+        }
+
+        let proc = decision.proc
+        let pid = decision.pid
+        func isRunning() -> Bool {
+            if let proc { return proc.isRunning }
+            if let pid { return Self.isProcessAlive(pid) }
+            return false
         }
 
         let stopFile = "\(dir)/stop"
@@ -206,22 +423,28 @@ private final class HelperDaemonState {
                 cleanExit = true
                 break
             }
-            if let proc, !proc.isRunning {
+            if !isRunning() {
                 cleanExit = true
                 break
             }
             usleep(100_000)
         }
-        if let proc, proc.isRunning {
-            proc.terminate()
+        if isRunning() {
+            if let proc {
+                proc.terminate()
+            } else if let pid {
+                kill(pid, SIGTERM)
+            }
             usleep(200_000)
-            if proc.isRunning {
-                kill(proc.processIdentifier, SIGKILL)
+            if isRunning(), let pid {
+                kill(pid, SIGKILL)
             }
         }
         try? FileManager.default.removeItem(atPath: dir)
-        if shouldDisablePf {
+        if decision.disablePf {
             disableSystemKillSwitch()
+        } else {
+            persistJournal()
         }
         return cleanExit ? .stopped : .stopTimedOut("vpn-helper.sh did not report stopped within 3.5s")
     }
@@ -506,7 +729,13 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
         let keepPf = (req.enableSystemKillSwitch == true) || (req.preserveKillSwitch == true)
 
         return lifecycleQueue.sync {
-            _ = state.stopActive(preserveKillSwitch: keepPf)
+            // A new start supersedes whatever run is active, whoever owns it.
+            _ = state.stopActive(expectedRunId: nil, force: true, preserveKillSwitch: keepPf)
+            if keepPf {
+                // Protection moves to this run before anything can fail, so the client that
+                // sent this start can always release it with its run ID.
+                state.takePfOwnership(runId: runId)
+            }
             do {
                 let runDir = try ensureRootRunDirectory()
                 let bypassFile = "\(runDir)/bypass_cidrs.txt"
@@ -545,7 +774,7 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
                 proc.standardError = FileHandle.nullDevice
 
                 try proc.run()
-                state.setActive(runId: runId, runDir: runDir, process: proc)
+                state.setActive(runId: runId, runDir: runDir, process: proc, appPid: peerPid)
 
                 if req.enableSystemKillSwitch == true {
                     if let pfErr = state.enableSystemKillSwitch(
@@ -564,7 +793,7 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
                 if !keepPf {
                     state.disableSystemKillSwitch()
                 }
-                return HelperControlResponse(ok: false, error: error.localizedDescription)
+                return HelperControlResponse(ok: false, error: error.localizedDescription, runId: runId)
             }
         }
 
@@ -598,7 +827,16 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
 
     case "killswitch":
         return lifecycleQueue.sync {
-            if req.block == true {
+            let block = req.block == true
+            guard state.killSwitchChangeAllowed(block: block, requestedRunId: req.runId) else {
+                return HelperControlResponse(
+                    ok: false,
+                    error: "Kill switch change refused: run \(req.runId ?? "(none)") does not own protection",
+                    runId: req.runId,
+                    status: HelperStatus.superseded
+                )
+            }
+            if block {
                 guard let vpsIP = req.vpsIP?.trimmingCharacters(in: .whitespacesAndNewlines), isValidIP(vpsIP) else {
                     return HelperControlResponse(ok: false, error: "Invalid VPS IP for kill switch")
                 }
@@ -609,12 +847,15 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
                     utunInterface: state.currentUtunInterface(),
                     bypassCidrs: validatedBypass
                 ) {
-                    return HelperControlResponse(ok: false, error: err)
+                    return HelperControlResponse(ok: false, error: err, runId: req.runId)
                 }
-                return HelperControlResponse(ok: true, status: "blocking")
+                if let runId = req.runId {
+                    state.takePfOwnership(runId: runId)
+                }
+                return HelperControlResponse(ok: true, runId: req.runId, status: "blocking")
             } else {
                 state.disableSystemKillSwitch()
-                return HelperControlResponse(ok: true, status: "unblocked")
+                return HelperControlResponse(ok: true, runId: req.runId, status: "unblocked")
             }
         }
 
@@ -631,6 +872,10 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
                 return HelperControlResponse(ok: true, runId: req.runId, status: "already_stopped")
             case .stopTimedOut(let reason):
                 return HelperControlResponse(ok: true, error: reason, runId: req.runId, status: "stop_timed_out")
+            case .superseded:
+                return HelperControlResponse(ok: true, runId: req.runId, status: HelperStatus.superseded)
+            case .noActiveOwner:
+                return HelperControlResponse(ok: true, runId: req.runId, status: "already_stopped")
             }
         }
 
@@ -642,14 +887,18 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
 private func runDaemon() -> Never {
     signal(SIGPIPE, SIG_IGN)
     let state = HelperDaemonState()
-    state.cleanupOrphanedKillSwitchAtStartup()
+    state.recoverAtStartup()
 
     signal(SIGTERM, SIG_IGN)
     let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
     sigTermSrc.setEventHandler {
-        _ = state.stopActive()
-        unlink(socketPath)
-        exit(0)
+        // Runs on the lifecycle queue so shutdown waits for any in-flight start, stop, or
+        // kill-switch change, and nothing queued after it can run before the process exits.
+        lifecycleQueue.sync {
+            _ = state.stopActive(expectedRunId: nil, force: true, preserveKillSwitch: false)
+            unlink(socketPath)
+            exit(0)
+        }
     }
     sigTermSrc.resume()
 

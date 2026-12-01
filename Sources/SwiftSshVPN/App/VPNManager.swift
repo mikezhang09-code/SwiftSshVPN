@@ -1196,12 +1196,52 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 bypassChinaIPs: profile.bypassChinaIPs,
                 customBypassCIDRs: profile.customBypassCIDRs
             )
+            // Early re-assertion only; reconnect loops wait for a confirmed result through
+            // `confirmSystemKillSwitchForRecovery()` before handing traffic to a new transport.
             Task { @MainActor in
                 if let err = await helper.setSystemKillSwitch(block: true, vpsIP: remoteIP, sshPort: profile.port, bypassCidrs: bypass) {
                     self.appendLog("[VPN] Failed to enforce system kill switch: \(err)")
+                    self.recordEvent(
+                        category: .helper,
+                        eventName: "system_kill_switch_unconfirmed",
+                        reasonCode: "pf_enable_failed",
+                        detail: err
+                    )
                 }
             }
         }
+    }
+
+    /// When the profile requires the system kill switch, re-applies it through the helper and
+    /// waits for the result. Returns why protection could not be confirmed, or nil when it is
+    /// confirmed or not required. Recovery must not hand traffic to a new transport until this
+    /// returns nil.
+    private func confirmSystemKillSwitchForRecovery() async -> String? {
+        guard let profile = activeProfile,
+              profile.systemKillSwitch,
+              profile.proxyMode == .fullVPN else { return nil }
+        guard let helper = tunnelHelper, let remoteIP = activeRemoteIP else {
+            return "the tunnel helper is not running"
+        }
+        let bypass = SplitTunnelCIDR.effectiveBypassCIDRs(
+            bypassLAN: profile.bypassLAN,
+            bypassChinaIPs: profile.bypassChinaIPs,
+            customBypassCIDRs: profile.customBypassCIDRs
+        )
+        return await helper.setSystemKillSwitch(block: true, vpsIP: remoteIP, sshPort: profile.port, bypassCidrs: bypass)
+    }
+
+    /// Records a failed kill-switch confirmation during recovery and keeps traffic blocked.
+    private func noteUnconfirmedKillSwitch(_ reason: String, retryNumber: Int) {
+        appendLog("[VPN] System kill switch not confirmed (\(reason)); keeping traffic blocked and retrying")
+        recordEvent(
+            category: .helper,
+            eventName: "system_kill_switch_unconfirmed",
+            reasonCode: "pf_enable_failed",
+            detail: reason,
+            retryNumber: retryNumber
+        )
+        state = .reconnecting("System kill switch not confirmed; retrying...")
     }
 
     private func canMaintainPool(attemptId: UUID) -> Bool {
@@ -1505,6 +1545,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 try? await Task.sleep(nanoseconds: waitSec * 1_000_000_000)
                 guard !Task.isCancelled, self.connectionAttemptId == attemptId, self.isReconnecting else { return }
 
+                if let pfError = await self.confirmSystemKillSwitchForRecovery() {
+                    guard !Task.isCancelled, self.connectionAttemptId == attemptId, self.isReconnecting else { return }
+                    self.noteUnconfirmedKillSwitch(pfError, retryNumber: retryIdx)
+                    continue
+                }
+                guard !Task.isCancelled, self.connectionAttemptId == attemptId, self.isReconnecting else { return }
+
                 self.state = .reconnecting("Connecting SSH workers (attempt #\(retryIdx))...")
                 do {
                     let procs = try await self.launchOpenSshPool(config: config, attemptId: attemptId)
@@ -1611,6 +1658,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 attempt += 1
                 self.state = .reconnecting("Attempt #\(attempt) in \(waitSec)s...")
                 try? await Task.sleep(nanoseconds: waitSec * 1_000_000_000)
+                guard !Task.isCancelled, self.connectionAttemptId == attemptId, self.isReconnecting else { return }
+
+                if let pfError = await self.confirmSystemKillSwitchForRecovery() {
+                    guard !Task.isCancelled, self.connectionAttemptId == attemptId, self.isReconnecting else { return }
+                    self.noteUnconfirmedKillSwitch(pfError, retryNumber: attempt)
+                    continue
+                }
                 guard !Task.isCancelled, self.connectionAttemptId == attemptId, self.isReconnecting else { return }
 
                 self.state = .reconnecting("Reconnecting SSH session (attempt #\(attempt))...")
