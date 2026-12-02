@@ -2711,6 +2711,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         guard !isRunningBenchmark else { return }
         let socksPort = socksServer?.port
         let path = diagnosticsRouteLabel
+        // The VPS address the tunnel uses; its host route bypasses utun, so a plain TCP connect
+        // to it measures the network round trip with no tunnel in the way.
+        let vpsEndpoint: (host: String, port: Int)? = socksPort == nil ? nil : activeRemoteIP.flatMap { ip in
+            activeProfile.map { (host: ip, port: $0.port) }
+        }
         isRunningBenchmark = true
         benchmarkProgress = "Checking egress IP…"
         appendLog("[Bench] Starting throughput benchmark \(diagnosticsRouteDescription)")
@@ -2722,7 +2727,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
             let trace = await Self.fetchCloudflareTrace(session: session)
             var tunnelOpen: Int?
+            var vpsRoundTrip: Int?
             if let socksPort {
+                if let vpsEndpoint {
+                    self.benchmarkProgress = "Measuring round trip to the VPS…"
+                    vpsRoundTrip = await Self.measureTcpConnectMs(host: vpsEndpoint.host, port: vpsEndpoint.port)
+                }
                 self.benchmarkProgress = "Measuring tunnel open time…"
                 tunnelOpen = await Self.measureTunnelOpenMs(socksPort: socksPort)
             }
@@ -2754,6 +2764,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             result.downloadSamplesMbps = downs
             result.uploadSamplesMbps = ups
             result.tunnelOpenMs = tunnelOpen
+            result.vpsRoundTripMs = vpsRoundTrip
             self.benchmarkHistory.insert(result, at: 0)
             if self.benchmarkHistory.count > Self.benchmarkHistoryLimit {
                 self.benchmarkHistory.removeLast(self.benchmarkHistory.count - Self.benchmarkHistoryLimit)
@@ -2761,10 +2772,51 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             self.isRunningBenchmark = false
             self.benchmarkProgress = ""
             self.appendLog("[Bench] \(result.summary)")
-            if let overhead = result.dataPathOverheadMs {
-                self.appendLog("[Bench] Request latency is \(overhead) ms above the tunnel open time; a large gap points to delay inside the tunnel data path rather than distance to the VPS")
+            if let breakdown = result.latencyBreakdown {
+                self.appendLog("[Bench] \(breakdown)")
             }
         }
+    }
+
+    /// Best of `attempts` plain TCP connect times to `host:port` (SYN to SYN-ACK, one network
+    /// round trip). Nil when every attempt fails or times out.
+    nonisolated static func measureTcpConnectMs(
+        host: String,
+        port: Int,
+        attempts: Int = 3,
+        timeoutSeconds: Double = 5
+    ) async -> Int? {
+        guard (1...65535).contains(port), let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { return nil }
+        var best: Int?
+        for _ in 0..<attempts {
+            let elapsed: Int? = await withCheckedContinuation { cont in
+                let queue = DispatchQueue(label: "swiftsshvpn.bench.vps-rtt")
+                let parameters = NWParameters.tcp
+                parameters.preferNoProxies = true
+                let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: parameters)
+                let once = BenchmarkOnce()
+                let start = DispatchTime.now().uptimeNanoseconds
+                let finish: @Sendable (Int?) -> Void = { value in
+                    guard once.claim() else { return }
+                    connection.cancel()
+                    cont.resume(returning: value)
+                }
+                connection.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        finish(Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000))
+                    case .failed, .waiting, .cancelled:
+                        finish(nil)
+                    default:
+                        break
+                    }
+                }
+                queue.asyncAfter(deadline: .now() + timeoutSeconds) { finish(nil) }
+                connection.start(queue: queue)
+            }
+            if let elapsed { best = min(best ?? elapsed, elapsed) }
+        }
+        return best
     }
 
     /// Best of `attempts` times to open a stream to `host:port` through the local SOCKS server:
@@ -3805,6 +3857,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             events: eventBuffer.snapshot(),
             logs: logs,
             websiteChecks: websiteCheckResults,
+            benchmarks: benchmarkHistory.map { item in
+                "\(ISO8601DateFormatter().string(from: item.finishedAt)) \(item.summary)"
+            },
             runtime: supportRuntimeState()
         )
     }
@@ -3851,5 +3906,19 @@ final class WebsiteProbeTaskRecorder: NSObject, URLSessionTaskDelegate, @uncheck
             tlsMs: ms(tx.secureConnectionStartDate, tx.secureConnectionEndDate),
             firstByteMs: ms(tx.requestStartDate, tx.responseStartDate)
         )
+    }
+}
+
+/// Lets exactly one of several racing callbacks (state change, timeout) finish a measurement.
+final class BenchmarkOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }

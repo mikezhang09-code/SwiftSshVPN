@@ -375,6 +375,9 @@ struct ThroughputBenchmarkResult: Identifiable, Equatable, Sendable {
     /// Best time to open a stream through the tunnel (SOCKS CONNECT to the test host): the
     /// SSH round trip plus the VPS's connect. Nil when not measured (VPN off).
     var tunnelOpenMs: Int? = nil
+    /// Best plain TCP connect time to the VPS's SSH port over the physical network: the
+    /// network round trip with no tunnel involved. Nil when not measured (VPN off).
+    var vpsRoundTripMs: Int? = nil
 
     var summary: String {
         func mbps(_ v: Double?, _ samples: [Double]) -> String {
@@ -386,8 +389,11 @@ struct ThroughputBenchmarkResult: Identifiable, Equatable, Sendable {
             return text
         }
         var latency = "latency \(latencyMs.map { "\($0) ms" } ?? "n/a")"
-        if let tunnelOpenMs {
-            latency += " (tunnel open \(tunnelOpenMs) ms)"
+        var latencyDetail: [String] = []
+        if let tunnelOpenMs { latencyDetail.append("tunnel open \(tunnelOpenMs) ms") }
+        if let vpsRoundTripMs { latencyDetail.append("VPS RTT \(vpsRoundTripMs) ms") }
+        if !latencyDetail.isEmpty {
+            latency += " (\(latencyDetail.joined(separator: ", ")))"
         }
         var parts = [
             path,
@@ -400,12 +406,25 @@ struct ThroughputBenchmarkResult: Identifiable, Equatable, Sendable {
         return parts.joined(separator: " · ")
     }
 
-    /// Request latency beyond the time to open a tunnel stream. Opening a stream costs one
-    /// round trip through SSH, as does a small request on an open stream, so a large positive
-    /// gap means delay inside the tunnel's data path (buffering or queuing) rather than distance.
-    var dataPathOverheadMs: Int? {
-        guard let latencyMs, let tunnelOpenMs else { return nil }
-        return latencyMs - tunnelOpenMs
+    /// Time the tunnel adds on top of the network round trip to the VPS. Opening a tunnel stream
+    /// costs one round trip through SSH plus the VPS's own connect (about 1 ms to a nearby
+    /// Cloudflare site), so this stays near zero unless SSH or the local proxy adds delay.
+    /// Single samples are noisy, so small negative values just mean "no measurable overhead".
+    var tunnelOverheadMs: Int? {
+        guard let tunnelOpenMs, let vpsRoundTripMs else { return nil }
+        return tunnelOpenMs - vpsRoundTripMs
+    }
+
+    /// One log line explaining where the latency comes from, or nil when the VPN was off.
+    var latencyBreakdown: String? {
+        guard let tunnelOpenMs, let vpsRoundTripMs, let overhead = tunnelOverheadMs else { return nil }
+        let verdict: String
+        if overhead <= 15 {
+            verdict = "the tunnel adds no measurable delay; latency is the network distance to the VPS"
+        } else {
+            verdict = "the tunnel adds \(overhead) ms beyond the network round trip (SSH or local proxy delay)"
+        }
+        return "Network round trip to the VPS \(vpsRoundTripMs) ms, opening a tunnel stream \(tunnelOpenMs) ms: \(verdict)"
     }
 
     static func median(_ values: [Double]) -> Double? {
@@ -454,6 +473,22 @@ struct WebsiteCheckResult: Identifiable, Codable, Equatable, Sendable {
     var latencyMs: Int?
     var detail: String
     var failedStage: Stage? = nil
+
+    /// Plain-text results for the clipboard: a summary line, then one line per site.
+    static func copyText(_ results: [WebsiteCheckResult], path: String) -> String {
+        let reachable = results.filter { $0.status == .reachable }.count
+        var lines = ["Website checks · \(path) · \(reachable)/\(results.count) reachable"]
+        for item in results {
+            let mark: String
+            switch item.status {
+            case .reachable: mark = "OK  "
+            case .failed: mark = "FAIL"
+            case .pending: mark = "... "
+            }
+            lines.append("\(mark)  \(item.host)  \(item.detail)")
+        }
+        return lines.joined(separator: "\n")
+    }
 }
 
 /// Identifiers and recovery state at export time, so a support bundle can be matched to helper
@@ -489,6 +524,7 @@ struct SupportBundleExporter {
         events: [ConnectionEvent],
         logs: [String],
         websiteChecks: [WebsiteCheckResult] = [],
+        benchmarks: [String] = [],
         runtime: SupportBundleRuntimeState? = nil
     ) throws -> Data {
         struct BundlePayload: Encodable {
@@ -500,6 +536,7 @@ struct SupportBundleExporter {
             let runtime: SupportBundleRuntimeState?
             let counters: [String: UInt64]
             let websiteChecks: [WebsiteCheckResult]
+            let benchmarks: [String]
             let events: [ConnectionEvent]
             let recentLogs: [String]
         }
@@ -530,6 +567,7 @@ struct SupportBundleExporter {
                 "udpBytesReceived": snapshot.udpBytesReceived
             ],
             websiteChecks: websiteChecks,
+            benchmarks: benchmarks.map { ConnectionEvent.redactSensitiveTokens($0) },
             events: events,
             recentLogs: sanitizedLogs
         )

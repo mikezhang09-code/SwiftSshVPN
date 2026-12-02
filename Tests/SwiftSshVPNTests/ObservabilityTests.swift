@@ -86,9 +86,11 @@ final class ObservabilityTests: XCTestCase {
             snapshot: collector.buildSnapshot(bytesSent: 0, bytesReceived: 0, workers: []),
             events: [],
             logs: ["[09:00:00] passphrase=hunter2 SSH_ASKPASS_SECRET=topsecret"],
+            benchmarks: ["2026-12-02T03:40:24Z VPN tunnel (e2-ubuntu) · latency 137 ms"],
             runtime: runtime
         )
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(root["benchmarks"] as? [String], ["2026-12-02T03:40:24Z VPN tunnel (e2-ubuntu) · latency 137 ms"])
         let rt = try XCTUnwrap(root["runtime"] as? [String: Any])
         XCTAssertEqual(rt["helperRunId"] as? String, "RUN-1")
         XCTAssertEqual(rt["poolEpoch"] as? Int, 7)
@@ -197,26 +199,63 @@ final class ObservabilityTests: XCTestCase {
 
     // MARK: - Benchmark statistics
 
-    func testBenchmarkMedianRangeAndDataPathOverhead() {
+    func testBenchmarkMedianRangeAndTunnelOverhead() {
         XCTAssertEqual(ThroughputBenchmarkResult.median([39.8, 7.2, 28.1]), 28.1)
         XCTAssertEqual(ThroughputBenchmarkResult.median([10, 20]), 15)
         XCTAssertNil(ThroughputBenchmarkResult.median([]))
 
         var result = ThroughputBenchmarkResult(
             id: UUID(), finishedAt: Date(), path: "VPN tunnel (e2-ubuntu)",
-            egressIP: "203.0.113.9", colo: "NRT", latencyMs: 135,
+            egressIP: "203.0.113.9", colo: "NRT", latencyMs: 137,
             downloadMbps: 28.1, uploadMbps: 3.8, error: nil
         )
         result.downloadSamplesMbps = [39.8, 7.2, 28.1]
         result.uploadSamplesMbps = [3.1, 5.0, 3.8]
-        result.tunnelOpenMs = 85
+        result.tunnelOpenMs = 135
+        result.vpsRoundTripMs = 128
         XCTAssertEqual(
             result.summary,
-            "VPN tunnel (e2-ubuntu) · egress 203.0.113.9 (NRT) · latency 135 ms (tunnel open 85 ms) · down 28.1 Mbps (7.2–39.8) · up 3.8 Mbps (3.1–5.0)"
+            "VPN tunnel (e2-ubuntu) · egress 203.0.113.9 (NRT) · latency 137 ms (tunnel open 135 ms, VPS RTT 128 ms) · down 28.1 Mbps (7.2–39.8) · up 3.8 Mbps (3.1–5.0)"
         )
-        XCTAssertEqual(result.dataPathOverheadMs, 50)
+        XCTAssertEqual(result.tunnelOverheadMs, 7)
+        XCTAssertEqual(
+            result.latencyBreakdown,
+            "Network round trip to the VPS 128 ms, opening a tunnel stream 135 ms: the tunnel adds no measurable delay; latency is the network distance to the VPS"
+        )
+
+        result.tunnelOpenMs = 200
+        XCTAssertEqual(result.tunnelOverheadMs, 72)
+        XCTAssertTrue(result.latencyBreakdown?.hasSuffix("the tunnel adds 72 ms beyond the network round trip (SSH or local proxy delay)") == true)
+
         result.tunnelOpenMs = nil
-        XCTAssertNil(result.dataPathOverheadMs, "no tunnel measurement with the VPN off")
+        result.vpsRoundTripMs = nil
+        XCTAssertNil(result.tunnelOverheadMs, "no tunnel measurement with the VPN off")
+        XCTAssertNil(result.latencyBreakdown)
+        XCTAssertEqual(
+            result.summary,
+            "VPN tunnel (e2-ubuntu) · egress 203.0.113.9 (NRT) · latency 137 ms · down 28.1 Mbps (7.2–39.8) · up 3.8 Mbps (3.1–5.0)"
+        )
+    }
+
+    func testTcpConnectTimingAgainstLocalListener() async throws {
+        let server = try LocalHttpTestServer()
+        let ms = await VPNManager.measureTcpConnectMs(host: "127.0.0.1", port: Int(server.port), attempts: 2)
+        withExtendedLifetime(server) {}
+        XCTAssertNotNil(ms)
+        XCTAssertLessThan(ms ?? .max, 1000)
+        let closed = await VPNManager.measureTcpConnectMs(host: "127.0.0.1", port: 1, attempts: 1, timeoutSeconds: 2)
+        XCTAssertNil(closed, "a refused port has no round trip")
+    }
+
+    func testWebsiteResultsCopyText() {
+        let results = [
+            WebsiteCheckResult(host: "google.com", label: "Google", status: .reachable, httpStatusCode: 200, latencyMs: 180, detail: "OK · 180ms · connect 60 · TLS 61 · first byte 59 ms"),
+            WebsiteCheckResult(host: "x.com", label: "X", status: .failed, httpStatusCode: nil, latencyMs: nil, detail: "Timed out after 8s")
+        ]
+        XCTAssertEqual(
+            WebsiteCheckResult.copyText(results, path: "VPN tunnel (e2-ubuntu)"),
+            "Website checks · VPN tunnel (e2-ubuntu) · 1/2 reachable\nOK    google.com  OK · 180ms · connect 60 · TLS 61 · first byte 59 ms\nFAIL  x.com  Timed out after 8s"
+        )
     }
 
     // MARK: - D4: UI state

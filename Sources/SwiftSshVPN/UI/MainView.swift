@@ -494,7 +494,7 @@ struct MainView: View {
                 .font(.caption)
                 .disabled(vpn.isRunningBenchmark)
             }
-            Text("Runs \(vpn.diagnosticsRouteDescription). Measures egress IP, then \(VPNManager.benchmarkRounds) rounds of latency, a 10 MB download and a 2 MB upload against speed.cloudflare.com (median shown, range in brackets). Through the VPN it also times opening a tunnel stream. Disconnect the VPN to measure another route.")
+            Text("Runs \(vpn.diagnosticsRouteDescription). Measures egress IP, then \(VPNManager.benchmarkRounds) rounds of latency, a 10 MB download and a 2 MB upload against speed.cloudflare.com (median shown, range in brackets). Through the VPN it also compares the network round trip to the VPS with the time to open a tunnel stream, to show whether the tunnel adds delay. Disconnect the VPN to measure another route.")
                 .font(.caption2)
                 .foregroundColor(.secondary)
             ForEach(vpn.benchmarkHistory) { item in
@@ -513,6 +513,7 @@ struct MainView: View {
                         .truncationMode(.tail)
                         .textSelection(.enabled)
                 }
+                .help(item.summary)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 4)
                 .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
@@ -528,7 +529,11 @@ struct MainView: View {
         if let error = item.error { return error }
         func mbps(_ v: Double?) -> String { v.map { String(format: "%.1f", $0) } ?? "–" }
         var latency = item.latencyMs.map { "\($0)ms" } ?? "–"
-        if let open = item.tunnelOpenMs { latency += " (open \(open)ms)" }
+        let breakdown = [
+            item.tunnelOpenMs.map { "open \($0)ms" },
+            item.vpsRoundTripMs.map { "VPS \($0)ms" }
+        ].compactMap { $0 }
+        if !breakdown.isEmpty { latency += " (\(breakdown.joined(separator: ", ")))" }
         let egress = item.egressIP.map { ip in item.colo.map { "\(ip) \($0)" } ?? ip } ?? "–"
         return "↓\(mbps(item.downloadMbps)) ↑\(mbps(item.uploadMbps)) Mbps · \(latency) · \(egress)"
     }
@@ -630,6 +635,15 @@ struct MainView: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.caption)
                             .frame(width: 170)
+                        Button("Copy Results") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(
+                                WebsiteCheckResult.copyText(vpn.websiteCheckResults, path: vpn.websiteCheckPath),
+                                forType: .string
+                            )
+                        }
+                        .font(.caption)
+                        .disabled(vpn.websiteCheckResults.isEmpty || vpn.isTestingWebsites)
                         Button(vpn.isTestingWebsites ? "Testing…" : "Test Websites") {
                             vpn.runWebsiteConnectivityTests(customDomain: customWebsiteHost)
                         }
@@ -661,7 +675,9 @@ struct MainView: View {
                                         .foregroundColor(item.status == .failed ? .red : .secondary)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
+                                        .textSelection(.enabled)
                                 }
+                                .help("\(item.host): \(item.detail)")
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 4)
                                 .background(Color(NSColor.controlBackgroundColor).opacity(0.6))

@@ -740,7 +740,7 @@ Implement C1 and C3, plus the minimal C2 fix. Test IPv6 route matrices, Tailscal
 
 Implement D1–D4, run the integration matrix, compare performance against the Sprint 0 baseline, perform packet-leakage checks, and conduct an extended soak.
 
-**Status (2026-12-02):** D1–D4 implemented on `feat/sprint4-observability`. The integration matrix, packet checks and soak are still to run on a Mac.
+**Status (2026-12-02):** D1–D4 implemented on `feat/sprint4-observability` (PR #10) and partly verified on a Mac (below). The integration matrix, packet checks and soak are still to run on a Mac.
 
 - **D1:**
   - `TunnelHelperClient` exposes `diagnosticsRunId` (kept after stop, so late events still name the run) and `systemKillSwitchStatus`. Both are lock-protected reads.
@@ -762,7 +762,16 @@ Implement D1–D4, run the integration matrix, compare performance against the S
   - Equal metric snapshots compare equal, so the sampler skips publishing them.
 - **Benchmark (from Sprint 3 testing):**
   - Each benchmark runs 3 rounds and reports the median download and upload with the range, and the best latency.
-  - Through the VPN it also reports "tunnel open": the best time to open a stream through SOCKS → SSH → VPS → Cloudflare. A request latency well above the tunnel open time points to delay inside the tunnel's data path rather than distance. This was prompted by the 40–100 ms extra latency seen against a Tailscale exit node on the same VPS.
+  - Through the VPN it also reports "tunnel open": the best time to open a stream through SOCKS → SSH → VPS → Cloudflare. This was prompted by the 40–100 ms extra latency seen against a Tailscale exit node on the same VPS.
+  - It also reports "VPS RTT": the best plain TCP connect time to the VPS's SSH port, over the bypass host route. Tunnel open minus VPS RTT is what the tunnel itself adds. The first version compared tunnel open with request latency instead, but both cost one round trip through SSH, so they always matched.
+  - Website check results can be copied (Copy Results), and support bundles now include the benchmark history.
+- **Mac verification (2026-12-02), e2-ubuntu, Recommended profile:**
+  - Two runs: latency 137 ms with tunnel open 135 ms (down 47.4 Mbps, range 34.6–47.7; up 6.4 Mbps, range 2.8–8.6), and latency 247 ms with tunnel open 298 ms on a congested moment.
+    - Latency matches tunnel open, so a warm request costs no more than one SSH round trip. Nagle-style delay inside the data path is ruled out.
+    - The remaining gap to the Tailscale exit node is either the network round trip to the VPS itself or SSH channel setup. The new VPS RTT figure separates the two.
+  - The support bundle `runtime` section was present: helper run ID, pool epoch 3, two worker generations, `systemKillSwitch: not_requested`.
+  - Tailscale peers stayed reachable with the Recommended profile.
+  - **Found:** the System Kill Switch (Strict PF) blocks all Tailscale traffic: tailnet packets on Tailscale's utun, and its encrypted transport on the physical interface. Planned as a separate change: an allowance for Tailscale's traffic, timestamps in the helper log, and re-authorizing a rebuilt app at launch when the helper still has an active run.
 
 ## Review evidence and limitations
 
