@@ -207,12 +207,17 @@ Build from `test/sprint4-mac-validation`. The app asks for an admin password onc
 **Script fixes.**
 - `kill-hev` printed "cleanup after ? ms" and no log. The helper deletes the killed run's folder within a second of the repair, before the script polled it. The script now follows the run's log live from before the kill, with each line stamped in ms since the kill. This will show where the 21–23 s goes.
 
+**From the round 2 app log (`logs/disconnects.log`).**
+- **The `kill-hev` delay is the helper's cleanup.** The helper noticed the kill within 1 s (15:43:48), but its cleanup took 20 s (until 15:44:08). Once the app saw the run stop, it rebuilt the tunnel in under 1 s. When hev dies, macOS removes its utun along with every route bound to it. The six `route delete … -interface utun8` commands in the cleanup could not find the interface, so `route` fell back to looking up "utun8" as a host name, and each delete stalled. Fix: the cleanup skips those deletes when the interface is already gone. This changes `vpn-helper.sh`, so the app asks for the admin password once on Connect to update the helper.
+- **The log shows nothing during either long outage**, but that proves nothing. The SOCKS server could log only 30 trace lines and 40 error lines per connection, and both budgets had run out within minutes. Fix: at most 10 trace and 20 error lines per minute, refilled every minute. Each new minute's first line notes how many lines the previous minute dropped.
+- **Both outages began right after the same sequence.** The Mac moved from home Wi-Fi to the hotspot. A fresh worker failed with `Can't assign requested address`. The helper rebuilt its routes twice in one second: once for the network change, once on the app's request. Then the pool swapped to 2 fresh workers, which passed the website check. In round 3, the per-minute log, the soak's `diag` column and a support bundle exported during an outage should show which layer stops.
+
 ### Third round: what to run
 
-Pull the branch, quit the app, rebuild and open it. Then:
+Pull the branch, quit the app, rebuild and open it. The app asks for the admin password once on Connect, to update the helper. Then:
 
-1. **Before anything else**, copy `logs/disconnects.log` from the repository folder on the Mac into `test_results/`. It holds the app's log, with helper lines and times, around every recovery from round 2. That includes the `kill-hev` repair at 15:43–15:44 and the network switches before both long outages.
-2. **Session 1**, with Tailscale **and Cloudflare WARP** quit. Connect, wait a minute, then run `leak 60`. Expected: PASS, or at most the "opened before the capture" warning. Then run `fault kill-hev` and `fault restart-helper`, and keep their full output.
+1. Copy `logs/disconnects.log` from the repository folder on the Mac into `test_results/` (done for round 2).
+2. **Session 1**, with Tailscale **and Cloudflare WARP** quit. Connect, wait a minute, then run `leak 60`. Expected: PASS, or at most the "opened before the capture" warning. Then run `fault kill-hev`: the helper's cleanup should now finish in about 1 s, and traffic should be back in a few seconds instead of 23 s. Then run `fault restart-helper`. Keep the full output of both.
 3. **Session 2**: `leak 90` in a second Terminal window while `fault restart-helper` runs in the first. This checks for leaks while the run is rebuilt.
 4. **Session 3**: `soak 180`, with at least one home Wi-Fi → hotspot switch and one sleep of 20 minutes or more. When a sample fails, note the `diag` column:
    - `dns:fail ip:ok socks:ok`: DNS through the tunnel is broken.

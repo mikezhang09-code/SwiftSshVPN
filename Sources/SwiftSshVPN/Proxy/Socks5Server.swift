@@ -115,8 +115,10 @@ final class Socks5Server: @unchecked Sendable {
     private var totalBytesReceived: UInt64 = 0
     private let udpTrafficShard = TrafficShard()
     private let fallbackTrafficShard = TrafficShard()
-    private var traceLogBudget = 30
-    private var errorLogBudget = 40
+    // Per-minute budgets, so failures late in a long session still reach the log. A
+    // per-session budget ran out in the first minutes and hid two long outages entirely.
+    private var traceLogLimiter = LogRateLimiter(limit: 10, windowSeconds: 60)
+    private var errorLogLimiter = LogRateLimiter(limit: 20, windowSeconds: 60)
     private var stopped = false
     private var killSwitchBlocking = false
     private var statsDirty = false
@@ -143,23 +145,21 @@ final class Socks5Server: @unchecked Sendable {
     }
 
     fileprivate func logTrace(_ message: String) {
-        let shouldLog: Bool = lock.withLock {
-            guard traceLogBudget > 0 else { return false }
-            traceLogBudget -= 1
-            return true
+        let decision = lock.withLock { traceLogLimiter.admit(now: Date()) }
+        if decision.suppressedEarlier > 0 {
+            transport.log("[SOCKS5] \(decision.suppressedEarlier) trace line(s) were not logged in the previous minute")
         }
-        if shouldLog {
+        if decision.log {
             transport.log(message)
         }
     }
 
     fileprivate func logError(_ message: String) {
-        let shouldLog: Bool = lock.withLock {
-            guard errorLogBudget > 0 else { return false }
-            errorLogBudget -= 1
-            return true
+        let decision = lock.withLock { errorLogLimiter.admit(now: Date()) }
+        if decision.suppressedEarlier > 0 {
+            transport.log("[SOCKS5] \(decision.suppressedEarlier) error line(s) were not logged in the previous minute")
         }
-        if shouldLog {
+        if decision.log {
             transport.log(message)
         }
     }
@@ -2014,5 +2014,38 @@ private final class Socks5TcpConnection: @unchecked Sendable {
             }
         }
         onClose(self, countedAsActiveTcp)
+    }
+}
+
+/// Lets at most `limit` lines through per window, and reports how many the previous window
+/// dropped so the log shows that a burst was cut.
+struct LogRateLimiter {
+    let limit: Int
+    let windowSeconds: TimeInterval
+    private var windowStart: Date?
+    private var used = 0
+    private var suppressed = 0
+
+    init(limit: Int, windowSeconds: TimeInterval) {
+        self.limit = limit
+        self.windowSeconds = windowSeconds
+    }
+
+    /// `log`: whether this line goes through. `suppressedEarlier`: lines dropped in the window
+    /// that just ended, reported once, with the first line of a new window.
+    mutating func admit(now: Date) -> (log: Bool, suppressedEarlier: Int) {
+        var carried = 0
+        if windowStart == nil || now.timeIntervalSince(windowStart!) >= windowSeconds {
+            carried = suppressed
+            windowStart = now
+            used = 0
+            suppressed = 0
+        }
+        guard used < limit else {
+            suppressed += 1
+            return (false, carried)
+        }
+        used += 1
+        return (true, carried)
     }
 }

@@ -828,18 +828,31 @@ cleanup() {
     CLEANED=1
     echo "[helper] cleaning up..."
 
-    if [ "$ROUTES_ADDED" -eq 1 ] && [ -n "$UTUN_IF" ]; then
+    # When hev dies its utun goes with it, and the kernel drops every route bound to that
+    # interface. `route ... -interface utunN` then cannot find the interface and falls back to
+    # resolving "utunN" as a host name, which stalled each delete for seconds (a hev crash took
+    # 20 s to clean up), so only delete those routes while the interface still exists.
+    local utun_present=0
+    if [ -n "$UTUN_IF" ] && /sbin/ifconfig "$UTUN_IF" >/dev/null 2>&1; then
+        utun_present=1
+    elif [ -n "$UTUN_IF" ]; then
+        echo "[helper] $UTUN_IF is already gone; its routes went with it"
+    fi
+
+    if [ "$ROUTES_ADDED" -eq 1 ] && [ "$utun_present" -eq 1 ]; then
         /sbin/route -n delete -net 0.0.0.0/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
         /sbin/route -n delete -net 128.0.0.0/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
     fi
 
-    if [ -n "$UTUN_IF" ]; then
+    if [ "$utun_present" -eq 1 ]; then
         [ "$ROUTES6_LOW_ADDED" -eq 1 ] && { /sbin/route -n delete -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true; }
         [ "$ROUTES6_HIGH_ADDED" -eq 1 ] && { /sbin/route -n delete -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true; }
     fi
 
     if [ -n "$UTUN_IF" ]; then
         remove_proxy_cidrs
+    fi
+    if [ "$utun_present" -eq 1 ]; then
         local dns_ip
         for dns_ip in $DNS_SERVERS; do
             /sbin/route -n delete -host "$dns_ip" -interface "$UTUN_IF" >/dev/null 2>&1 || true

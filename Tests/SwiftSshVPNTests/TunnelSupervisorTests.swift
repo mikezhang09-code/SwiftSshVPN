@@ -504,6 +504,21 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertFalse(VPNManager.isLocalNetworkFault("OpenSSH exited with status 255"))
     }
 
+    func testLogRateLimiterRefillsEachMinuteAndReportsDrops() {
+        var limiter = LogRateLimiter(limit: 2, windowSeconds: 60)
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        XCTAssertTrue(limiter.admit(now: t0).log)
+        XCTAssertTrue(limiter.admit(now: t0.addingTimeInterval(1)).log)
+        XCTAssertFalse(limiter.admit(now: t0.addingTimeInterval(2)).log)
+        XCTAssertFalse(limiter.admit(now: t0.addingTimeInterval(3)).log)
+        // Hours into a session, failures are logged again, with a note of what was dropped.
+        let later = limiter.admit(now: t0.addingTimeInterval(3_600))
+        XCTAssertTrue(later.log)
+        XCTAssertEqual(later.suppressedEarlier, 2)
+        // The note is given once.
+        XCTAssertEqual(limiter.admit(now: t0.addingTimeInterval(3_601)).suppressedEarlier, 0)
+    }
+
     func testUnreachableNetworkAfterWakeDoesNotCountTowardFailover() {
         // Seen in the Mac soak: two attempts in the 4 s after a wake failed this way and,
         // counted as server failures, moved the session to a slower backup VPS.
