@@ -216,6 +216,12 @@ final class OpenSshPortPool: @unchecked Sendable {
     /// The registration generation of `port`, or nil when it is not registered. Pass it back to
     /// the `record*` methods so a result for an old worker cannot land on a newer worker that
     /// reuses the same port number.
+    /// Registration generation of every port still tracked, including retired ports that are
+    /// draining. For diagnostics.
+    func registrationGenerations() -> [UInt16: UInt64] {
+        lock.withLock { generations }
+    }
+
     func generation(of port: UInt16) -> UInt64? {
         lock.withLock { ports.contains(port) ? generations[port] : nil }
     }

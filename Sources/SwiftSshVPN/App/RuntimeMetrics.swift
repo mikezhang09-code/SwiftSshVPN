@@ -23,6 +23,8 @@ struct ConnectionEvent: Identifiable, Codable, Equatable, Sendable {
     let workerId: UUID?
     let workerPort: UInt16?
     let helperRunId: String?
+    /// Groups the events of one coordinated repair (see `VPNManager.recoveryEpisodeId`).
+    let recoveryEpisodeId: UUID?
     let transport: String
     let profileId: UUID?
     let vpnState: String
@@ -43,6 +45,7 @@ struct ConnectionEvent: Identifiable, Codable, Equatable, Sendable {
         workerId: UUID? = nil,
         workerPort: UInt16? = nil,
         helperRunId: String? = nil,
+        recoveryEpisodeId: UUID? = nil,
         transport: String = "unknown",
         profileId: UUID? = nil,
         vpnState: String = "",
@@ -63,6 +66,7 @@ struct ConnectionEvent: Identifiable, Codable, Equatable, Sendable {
         self.workerId = workerId
         self.workerPort = workerPort
         self.helperRunId = helperRunId
+        self.recoveryEpisodeId = recoveryEpisodeId
         self.transport = transport
         self.profileId = profileId
         self.vpnState = vpnState
@@ -358,22 +362,76 @@ struct ThroughputBenchmarkResult: Identifiable, Equatable, Sendable {
     let egressIP: String?
     /// Cloudflare data center that served the test (from `/cdn-cgi/trace`).
     let colo: String?
+    /// Best round-trip time of a small request on a warm connection, over all rounds.
     let latencyMs: Int?
+    /// Median over the rounds.
     let downloadMbps: Double?
+    /// Median over the rounds.
     let uploadMbps: Double?
     let error: String?
+    /// Per-round values, so the spread is visible (single runs vary widely on lossy paths).
+    var downloadSamplesMbps: [Double] = []
+    var uploadSamplesMbps: [Double] = []
+    /// Best time to open a stream through the tunnel (SOCKS CONNECT to the test host): the
+    /// SSH round trip plus the VPS's connect. Nil when not measured (VPN off).
+    var tunnelOpenMs: Int? = nil
+    /// Best plain TCP connect time to the VPS's SSH port over the physical network: the
+    /// network round trip with no tunnel involved. Nil when not measured (VPN off).
+    var vpsRoundTripMs: Int? = nil
 
     var summary: String {
-        func mbps(_ v: Double?) -> String { v.map { String(format: "%.1f Mbps", $0) } ?? "n/a" }
+        func mbps(_ v: Double?, _ samples: [Double]) -> String {
+            guard let v else { return "n/a" }
+            var text = String(format: "%.1f Mbps", v)
+            if samples.count > 1, let lo = samples.min(), let hi = samples.max() {
+                text += String(format: " (%.1f–%.1f)", lo, hi)
+            }
+            return text
+        }
+        var latency = "latency \(latencyMs.map { "\($0) ms" } ?? "n/a")"
+        var latencyDetail: [String] = []
+        if let tunnelOpenMs { latencyDetail.append("tunnel open \(tunnelOpenMs) ms") }
+        if let vpsRoundTripMs { latencyDetail.append("VPS RTT \(vpsRoundTripMs) ms") }
+        if !latencyDetail.isEmpty {
+            latency += " (\(latencyDetail.joined(separator: ", ")))"
+        }
         var parts = [
             path,
             "egress \(egressIP ?? "n/a")\(colo.map { " (\($0))" } ?? "")",
-            "latency \(latencyMs.map { "\($0) ms" } ?? "n/a")",
-            "down \(mbps(downloadMbps))",
-            "up \(mbps(uploadMbps))"
+            latency,
+            "down \(mbps(downloadMbps, downloadSamplesMbps))",
+            "up \(mbps(uploadMbps, uploadSamplesMbps))"
         ]
         if let error { parts.append("error: \(error)") }
         return parts.joined(separator: " · ")
+    }
+
+    /// Time the tunnel adds on top of the network round trip to the VPS. Opening a tunnel stream
+    /// costs one round trip through SSH plus the VPS's own connect (about 1 ms to a nearby
+    /// Cloudflare site), so this stays near zero unless SSH or the local proxy adds delay.
+    /// Single samples are noisy, so small negative values just mean "no measurable overhead".
+    var tunnelOverheadMs: Int? {
+        guard let tunnelOpenMs, let vpsRoundTripMs else { return nil }
+        return tunnelOpenMs - vpsRoundTripMs
+    }
+
+    /// One log line explaining where the latency comes from, or nil when the VPN was off.
+    var latencyBreakdown: String? {
+        guard let tunnelOpenMs, let vpsRoundTripMs, let overhead = tunnelOverheadMs else { return nil }
+        let verdict: String
+        if overhead <= 15 {
+            verdict = "the tunnel adds no measurable delay; latency is the network distance to the VPS"
+        } else {
+            verdict = "the tunnel adds \(overhead) ms beyond the network round trip (SSH or local proxy delay)"
+        }
+        return "Network round trip to the VPS \(vpsRoundTripMs) ms, opening a tunnel stream \(tunnelOpenMs) ms: \(verdict)"
+    }
+
+    static func median(_ values: [Double]) -> Double? {
+        guard !values.isEmpty else { return nil }
+        let sorted = values.sorted()
+        let mid = sorted.count / 2
+        return sorted.count % 2 == 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
     }
 }
 
@@ -384,6 +442,29 @@ struct WebsiteCheckResult: Identifiable, Codable, Equatable, Sendable {
         case failed
     }
 
+    /// The part of a website check that failed, so a tunnel problem can be told apart from a
+    /// site's own DNS, TLS or HTTP error.
+    enum Stage: String, Codable, Equatable, Sendable {
+        case dns
+        case connect
+        case tls
+        case timeout
+        /// The SOCKS tunnel itself (handshake or remote connect through SSH).
+        case tunnel
+        case http
+
+        var label: String {
+            switch self {
+            case .dns: return "DNS failed"
+            case .connect: return "Connect failed"
+            case .tls: return "TLS failed"
+            case .timeout: return "Timed out"
+            case .tunnel: return "Tunnel failed"
+            case .http: return "HTTP failed"
+            }
+        }
+    }
+
     var id: String { host }
     let host: String
     let label: String
@@ -391,6 +472,64 @@ struct WebsiteCheckResult: Identifiable, Codable, Equatable, Sendable {
     var httpStatusCode: Int?
     var latencyMs: Int?
     var detail: String
+    var failedStage: Stage? = nil
+
+    /// Plain-text results for the clipboard: a summary line, then one line per site.
+    static func copyText(_ results: [WebsiteCheckResult], path: String) -> String {
+        let reachable = results.filter { $0.status == .reachable }.count
+        var lines = ["Website checks · \(path) · \(reachable)/\(results.count) reachable"]
+        for item in results {
+            let mark: String
+            switch item.status {
+            case .reachable: mark = "OK  "
+            case .failed: mark = "FAIL"
+            case .pending: mark = "... "
+            }
+            lines.append("\(mark)  \(item.host)  \(item.detail)")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// One completed "Test Websites" run, kept so runs over different routes (VPN, exit node,
+/// direct) can be copied and compared together.
+struct WebsiteCheckRun: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let finishedAt: Date
+    let path: String
+    let results: [WebsiteCheckResult]
+
+    func copyText(timeLabel: (Date) -> String) -> String {
+        "\(timeLabel(finishedAt)) \(WebsiteCheckResult.copyText(results, path: path))"
+    }
+
+    /// All runs for the clipboard, newest first, separated by a blank line.
+    static func copyText(_ runs: [WebsiteCheckRun], timeLabel: (Date) -> String) -> String {
+        runs.map { $0.copyText(timeLabel: timeLabel) }.joined(separator: "\n\n")
+    }
+}
+
+/// Identifiers and recovery state at export time, so a support bundle can be matched to helper
+/// logs and the repair that was running. Contains no credentials.
+struct SupportBundleRuntimeState: Codable, Equatable, Sendable {
+    struct WorkerGeneration: Codable, Equatable, Sendable {
+        let port: UInt16
+        let generation: UInt64
+    }
+
+    let attemptId: String
+    let helperRunId: String?
+    /// The client's view of the PF kill switch (`SystemKillSwitchStatus`).
+    let systemKillSwitch: String
+    let poolEpoch: UInt64
+    let workerGenerations: [WorkerGeneration]
+    let recoveryEpisodeId: String?
+    let recoveryEpisodeKind: String?
+    let escalationsInWindow: Int
+    let maxEscalationsInWindow: Int
+    let escalationWindowSeconds: Int
+    let isReconnecting: Bool
+    let isRefreshingPool: Bool
 }
 
 struct SupportBundleExporter {
@@ -402,7 +541,10 @@ struct SupportBundleExporter {
         snapshot: RuntimeMetricsSnapshot,
         events: [ConnectionEvent],
         logs: [String],
-        websiteChecks: [WebsiteCheckResult] = []
+        websiteChecks: [WebsiteCheckResult] = [],
+        benchmarks: [String] = [],
+        websiteCheckHistory: [String] = [],
+        runtime: SupportBundleRuntimeState? = nil
     ) throws -> Data {
         struct BundlePayload: Encodable {
             let exportedAt: Date
@@ -410,8 +552,11 @@ struct SupportBundleExporter {
             let endpoint: String
             let mode: String
             let utunName: String
+            let runtime: SupportBundleRuntimeState?
             let counters: [String: UInt64]
             let websiteChecks: [WebsiteCheckResult]
+            let benchmarks: [String]
+            let websiteCheckHistory: [String]
             let events: [ConnectionEvent]
             let recentLogs: [String]
         }
@@ -423,6 +568,7 @@ struct SupportBundleExporter {
             endpoint: endpoint ?? "none",
             mode: mode ?? "none",
             utunName: utunName ?? "none",
+            runtime: runtime,
             counters: [
                 "disconnects": snapshot.disconnects,
                 "reconnectAttempts": snapshot.reconnectAttempts,
@@ -441,6 +587,8 @@ struct SupportBundleExporter {
                 "udpBytesReceived": snapshot.udpBytesReceived
             ],
             websiteChecks: websiteChecks,
+            benchmarks: benchmarks.map { ConnectionEvent.redactSensitiveTokens($0) },
+            websiteCheckHistory: websiteCheckHistory.map { ConnectionEvent.redactSensitiveTokens($0) },
             events: events,
             recentLogs: sanitizedLogs
         )
