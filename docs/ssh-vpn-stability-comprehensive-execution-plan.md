@@ -740,7 +740,7 @@ Implement C1 and C3, plus the minimal C2 fix. Test IPv6 route matrices, Tailscal
 
 Implement D1–D4, run the integration matrix, compare performance against the Sprint 0 baseline, perform packet-leakage checks, and conduct an extended soak.
 
-**Status (2026-12-02):** D1–D4 merged (PR #10) and partly verified on a Mac (below). The first round of the integration matrix, packet checks and soak ran on a Mac and found two bugs, fixed on PR #11. A second round is needed to confirm the fixes and finish the soak. The procedure is in [sprint4-mac-validation.md](sprint4-mac-validation.md), automated by `Scripts/mac-validate.sh`.
+**Status (2026-12-02):** D1–D4 merged (PR #10) and partly verified on a Mac (below). Two rounds of the integration matrix, packet checks and soak have run on a Mac. The first found two bugs, fixed on PR #11. The second confirmed both fixes and passed the Strict PF leak test. It found a needless failover after a wake (fixed on PR #11), and long outages with a healthy-looking tunnel, whose cause the third round will pin down. The procedure is in [sprint4-mac-validation.md](sprint4-mac-validation.md), automated by `Scripts/mac-validate.sh`.
 
 - **D1:**
   - `TunnelHelperClient` exposes `diagnosticsRunId` (kept after stop, so late events still name the run) and `systemKillSwitchStatus`. Both are lock-protected reads.
@@ -776,6 +776,12 @@ Implement D1–D4, run the integration matrix, compare performance against the S
   - **Stale bypass routes after a network rejoin.** After an iPhone hotspot rejoin, and after a switch to home Wi-Fi, every SSH reconnect failed with `Can't assign requested address` (EADDRNOTAVAIL). The first case lasted 3 minutes, until a manual reconnect. The second lasted 19 minutes and never recovered. The helper only rebuilds routes when the interface, gateway or address value changes. When macOS replaces the address with the same value, the VPS host route keeps pointing at the old address object. Fix: a `refresh_routes` helper command (protocol 10). The app sends it, at most every 10 s, when a reconnect or fresh worker fails with EADDRNOTAVAIL. `vpn-helper.sh` then deletes and re-adds its bypass routes and DNS bindings even if nothing looks changed.
   - **Only one helper repair per connection.** `kill-hev` used the only repair, so a helper restart 8 s later disconnected the VPN. Helper repairs now share a budget of 3 per 10 minutes, so a long session survives several faults but a crash loop still ends in a disconnect.
   - The script's own false failures are fixed as well. It took the VPS address from the wrong `@` argument, so every SSH packet counted as a leak. It counted ICMPv6 to the on-link router as a leak. It printed stale helper-log lines.
+- **Mac validation, second round (2026-12-02, build from `347649d`):**
+  - Both first-round fixes held. EADDRNOTAVAIL reconnects after a network switch recovered in 7–15 s, and `kill-hev` followed by `restart-helper` no longer disconnects. The Strict PF capture stayed clean through a forced repair.
+  - **Fixed on PR #11:** after a 33-minute sleep, two reconnect attempts failed with `Network is unreachable` before Wi-Fi was back. They counted as server failures and failed the session over to a slower backup VPS. ENETUNREACH and ENETDOWN are now local faults that never count toward failover.
+  - **Open:** two outages of 13 and 19 minutes, after network switches back to the hotspot. The app saw nothing wrong: its SOCKS path worked, but traffic through the tunnel interface failed, and both cleared on their own. The soak now tests DNS, the utun/hev path and the SOCKS path separately when a sample fails.
+  - **Open:** a helper daemon restart does not adopt the live run; the app rebuilds it within 1–12 s. launchd probably ends the daemon's process group, run included.
+  - **Explained:** in the Recommended profile, connections opened before Connect stay on Wi-Fi until they close. Only the Strict PF profile blocks them. The leak check now tells those apart from new connections.
 
 ## Review evidence and limitations
 

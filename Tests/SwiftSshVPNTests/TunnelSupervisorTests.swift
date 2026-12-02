@@ -504,6 +504,26 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertFalse(VPNManager.isLocalNetworkFault("OpenSSH exited with status 255"))
     }
 
+    func testUnreachableNetworkAfterWakeDoesNotCountTowardFailover() {
+        // Seen in the Mac soak: two attempts in the 4 s after a wake failed this way and,
+        // counted as server failures, moved the session to a slower backup VPS.
+        XCTAssertEqual(
+            VPNManager.localNetworkFault("OpenSSH exited with status 255: ssh: connect to host 138.2.31.190 port 22: Network is unreachable"),
+            .networkUnreachable
+        )
+        XCTAssertEqual(
+            VPNManager.localNetworkFault("The operation couldn\u{2019}t be completed. (Network.NWError error 50 - Network is down)"),
+            .networkUnreachable
+        )
+        // Only a missing source address asks the helper to rebuild routes.
+        XCTAssertEqual(
+            VPNManager.localNetworkFault("ssh: connect to host 1.2.3.4 port 22: Can't assign requested address"),
+            .addressNotAvailable
+        )
+        // An unreachable host can be the server's side, so it still counts.
+        XCTAssertNil(VPNManager.localNetworkFault("ssh: connect to host 1.2.3.4 port 22: No route to host"))
+    }
+
     func testRouteRefreshRequestsAreSpacedOut() {
         let t0 = Date(timeIntervalSince1970: 1_000_000)
         XCTAssertTrue(VPNManager.routeRefreshDue(lastRequestAt: nil, now: t0))

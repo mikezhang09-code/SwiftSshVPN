@@ -1309,7 +1309,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     self.appendLog("[ssh] fresh workers failed (\(error.localizedDescription)); keeping existing workers")
                     if ownsEpisode { self.endRecoveryEpisode("kept_existing_workers") }
                     self.ensurePoolCapacity(config: config, attemptId: attemptId)
-                    if Self.isLocalNetworkFault(error.localizedDescription) {
+                    if Self.localNetworkFault(error.localizedDescription) == .addressNotAvailable {
                         await self.requestHelperRouteRefreshIfDue(reason: "fresh SSH workers could not get a source address")
                     }
                 }
@@ -1689,16 +1689,18 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     return
                 } catch {
                     self.appendLog("[ssh] Reconnect attempt #\(retryIdx) failed: \(error.localizedDescription)")
-                    if Self.isLocalNetworkFault(error.localizedDescription) {
+                    if let fault = Self.localNetworkFault(error.localizedDescription) {
                         self.recordEvent(
                             category: .pool,
                             eventName: "reconnect_local_network_fault",
-                            reasonCode: "address_not_available",
+                            reasonCode: fault.rawValue,
                             detail: error.localizedDescription,
                             retryNumber: retryIdx
                         )
-                        self.appendLog("[ssh] Local network not ready (no usable source address); retrying without counting toward failover")
-                        await self.requestHelperRouteRefreshIfDue(reason: "SSH reconnect could not get a source address")
+                        self.appendLog("[ssh] Local network not ready (\(fault.logDescription)); retrying without counting toward failover")
+                        if fault == .addressNotAvailable {
+                            await self.requestHelperRouteRefreshIfDue(reason: "SSH reconnect could not get a source address")
+                        }
                         continue
                     }
                     serverAttributableFailures += 1
@@ -1748,13 +1750,22 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
     }
 
-    /// True for connection errors caused by this Mac's own network state rather than the
-    /// server: the source address went away (EADDRNOTAVAIL), typically while Wi-Fi or a
-    /// hotspot rejoins and before routes are rebuilt.
-    nonisolated static func isLocalNetworkFault(_ message: String) -> Bool {
+    /// Classifies connection errors caused by this Mac's own network state rather than the
+    /// server; those never count toward failing over to a backup VPS.
+    nonisolated static func localNetworkFault(_ message: String) -> LocalNetworkFault? {
         let lower = message.lowercased()
-        return lower.contains("can't assign requested address")
-            || lower.contains("can\u{2019}t assign requested address")
+        if lower.contains("can't assign requested address")
+            || lower.contains("can\u{2019}t assign requested address") {
+            return .addressNotAvailable
+        }
+        if lower.contains("network is unreachable") || lower.contains("network is down") {
+            return .networkUnreachable
+        }
+        return nil
+    }
+
+    nonisolated static func isLocalNetworkFault(_ message: String) -> Bool {
+        localNetworkFault(message) != nil
     }
 
     nonisolated static func classifyLibsshFailure(reason: String) -> LibsshFailureClass {
@@ -1893,9 +1904,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         consecutiveAuthFailures = 0
                     }
 
-                    if Self.isLocalNetworkFault(reason) {
-                        self.appendLog("[CSSH] Local network not ready (no usable source address); retrying without counting toward failover")
-                        await self.requestHelperRouteRefreshIfDue(reason: "CSSH reconnect could not get a source address")
+                    if let fault = Self.localNetworkFault(reason) {
+                        self.appendLog("[CSSH] Local network not ready (\(fault.logDescription)); retrying without counting toward failover")
+                        if fault == .addressNotAvailable {
+                            await self.requestHelperRouteRefreshIfDue(reason: "CSSH reconnect could not get a source address")
+                        }
                         continue
                     }
                     serverAttributableFailures += 1
@@ -3973,5 +3986,22 @@ final class BenchmarkOnce: @unchecked Sendable {
         if done { return false }
         done = true
         return true
+    }
+}
+
+/// Connection errors caused by this Mac's own network state rather than the server.
+enum LocalNetworkFault: String, Sendable {
+    /// EADDRNOTAVAIL: the source address went away, or a route still holds an address object
+    /// macOS replaced, typically while Wi-Fi or a hotspot rejoins.
+    case addressNotAvailable = "address_not_available"
+    /// ENETUNREACH or ENETDOWN: no route or no interface at all, typically in the seconds
+    /// after a wake before the network is back.
+    case networkUnreachable = "network_unreachable"
+
+    var logDescription: String {
+        switch self {
+        case .addressNotAvailable: return "no usable source address"
+        case .networkUnreachable: return "network unreachable"
+        }
     }
 }

@@ -96,6 +96,18 @@ trace() {
     echo "$((end - start)) $ip"
 }
 
+# When the trace fails with the tunnel up, tests each layer on its own and prints e.g.
+# "dns:fail ip:ok socks:ok": a name lookup through the tunnel, HTTPS to an IP literal through
+# the tunnel (no DNS), and HTTPS straight through the app's SOCKS port (no utun, no hev).
+diagnose_layers() {
+    local dns=fail ipr=fail socks=fail host="${TRACE_URL#https://}"
+    host="${host%%/*}"
+    dig +time=2 +tries=1 +short "$host" 2>/dev/null | grep -qE '^[0-9.]+$' && dns=ok
+    curl -s -m 5 "https://1.1.1.1/cdn-cgi/trace" 2>/dev/null | grep -q '^ip=' && ipr=ok
+    curl -s -m 5 --socks5-hostname "127.0.0.1:${SOCKS_PORT:-1088}" "$TRACE_URL" 2>/dev/null | grep -q '^ip=' && socks=ok
+    echo "dns:$dns ip:$ipr socks:$socks"
+}
+
 pf_rule_count() { sudo -n /sbin/pfctl -a "$ANCHOR" -sr 2>/dev/null | grep -c . | tr -d ' '; }
 
 need_sudo() {
@@ -302,10 +314,14 @@ cmd_leak() {
             if (!(src in mine)) next
             key = dst ":" port($5)
             if (lan(dst)) { if (port($5) == "53") dns[key]++; else lanc[key]++ }
-            else leak[key]++
+            else {
+                leak[key]++
+                # A TCP flow is new if we sent its SYN during the capture; UDP and ICMP count as new.
+                if ($0 !~ /Flags \[/ || $0 ~ /Flags \[S\]/) fresh[key] = 1
+            }
         }
         END {
-            for (k in leak) { printf "LEAK %s %d\n", k, leak[k] }
+            for (k in leak) { printf "LEAK %s %d %s\n", k, leak[k], (k in fresh) ? "new" : "old" }
             for (k in dns)  { printf "LANDNS %s %d\n", k, dns[k] }
             for (k in lanc) { printf "LAN %s %d\n", k, lanc[k] }
         }' > "$dir/classified.txt"
@@ -322,16 +338,22 @@ cmd_leak() {
             split($0, f, " "); dst = f[2]; sub(/:[^:]*$/, "", dst)
             who = ""
             for (c in owner) if (index(c, "->" dst ":") || index(c, "->[" dst "]:")) { if (index(who, owner[c]) == 0) who = who (who ? ", " : "") owner[c] }
-            printf "        %s  %s packets  (%s)\n", f[2], f[3], who ? who : "process unknown"
+            printf "        %s  %s packets  (%s)%s\n", f[2], f[3], who ? who : "process unknown", f[4] == "old" ? "  [opened before the capture]" : ""
         }' "$dir/sockets.txt" "$dir/classified.txt" | sort -k2 -nr > "$dir/leaks.txt"
 
+    # Other VPN clients send their own encrypted traffic on the physical interface by design.
+    local vpn_clients='tailscale|IPNExtension|CloudflareWARP' others
+    others="$(grep -v -iE "$vpn_clients" "$dir/leaks.txt")"
     if [ "$leaks" -eq 0 ]; then
         pass "no packets to the internet outside the SSH connection"
-    elif ! grep -qv -iE 'tailscale|IPNExtension' "$dir/leaks.txt"; then
-        warn "$leaks packet(s) left $PHYS from Tailscale's own connections (it binds to the physical interface); quit Tailscale for a clean result:"
+    elif [ -z "$others" ]; then
+        warn "$leaks packet(s) left $PHYS from another VPN client's own connections (Tailscale, Cloudflare WARP); quit them for a clean result:"
+        head -15 "$dir/leaks.txt"
+    elif ! echo "$others" | grep -qv 'opened before the capture'; then
+        warn "$leaks packet(s) left $PHYS on connections that were already open before the capture began. macOS keeps a connection on the interface it started on, so connections opened before Connect stay outside the tunnel until they close; the Strict Kill Switch profile blocks them. Destinations:"
         head -15 "$dir/leaks.txt"
     else
-        fail "$leaks packet(s) left $PHYS for the internet outside the tunnel; top destinations:"
+        fail "$leaks packet(s) left $PHYS for the internet outside the tunnel, including new connections; top destinations:"
         head -15 "$dir/leaks.txt"
     fi
     if [ "$landns" -eq 0 ]; then
@@ -370,6 +392,23 @@ still_up() {
     else
         fail "tunnel gone $1 s later; the app gave up after the repair (check its log)"
     fi
+}
+
+# follow_log FILE T0 [sudo]: prints each line appended to FILE as "<ms since T0> <line>" until
+# stop_follow ends it. Run it in the background with stderr discarded (its shell reports the
+# tail it was following as "Terminated").
+follow_log() {
+    local file="$1" t0="$2" line
+    if [ "${3:-}" = "sudo" ]; then sudo -n tail -n 0 -F "$file" 2>/dev/null; else tail -n 0 -F "$file" 2>/dev/null; fi |
+        while IFS= read -r line; do echo "$(($(now_ms) - t0)) $line"; done
+}
+
+stop_follow() {
+    [ -n "${1:-}" ] || return 0
+    # Ending its tail lets the follower exit on its own, without a "Terminated" notice.
+    sudo -n pkill -TERM -P "$1" 2>/dev/null || pkill -TERM -P "$1" 2>/dev/null
+    wait "$1" 2>/dev/null
+    return 0
 }
 
 # The helper run directory whose status is running:<utun>, if any.
@@ -412,14 +451,21 @@ cmd_fault() {
             info "killing hev-socks5-tunnel; the helper should repair the tunnel"
             local rules_before
             rules_before="$(pf_rule_count)"
-            local old_run t0 now stopped="" newrun="" back=""
+            local old_run t0 now newrun="" back="" tlog tail_pid=""
             old_run="$(active_session)"
+            tlog="$(mktemp /tmp/swiftsshvpn-hevlog.XXXXXX)"
+            # The helper deletes the run directory within a second of the repair, so follow its
+            # log live, stamping each line with the milliseconds since the kill (1 s from now).
+            if [ -n "$old_run" ]; then
+                follow_log "$old_run/helper.log" "$(($(now_ms) + 1000))" > "$tlog" 2>/dev/null &
+                tail_pid=$!
+                sleep 1
+            fi
             t0="$(now_ms)"
             sudo pkill -9 -f "$HEV_PATTERN"
             # Time each stage: the helper notices and cleans up, the app starts a new run, traffic flows.
             while :; do
                 now="$(now_ms)"
-                if [ -z "$stopped" ] && [ "$(cat "$old_run/status" 2>/dev/null)" = "stopped" ]; then stopped=$((now - t0)); fi
                 if [ -z "$newrun" ]; then
                     case "$(active_session)" in "" | "$old_run") ;; *) newrun=$((now - t0));; esac
                 fi
@@ -430,25 +476,36 @@ cmd_fault() {
                 [ $((now - t0)) -ge 120000 ] && break
                 sleep 0.5
             done
-            info "helper finished its cleanup after ${stopped:-?} ms; the app's new tunnel was up after ${newrun:-?} ms"
+            stop_follow "$tail_pid"
+            local noticed cleaned
+            noticed="$(awk '/hev-socks5-tunnel exited/ {print $1; exit}' "$tlog")"
+            cleaned="$(awk '/cleanup complete/ {print $1; exit}' "$tlog")"
+            info "helper noticed after ${noticed:-?} ms, finished its cleanup after ${cleaned:-?} ms; the app's new tunnel was up after ${newrun:-?} ms"
             if [ -n "$back" ]; then
                 pass "traffic recovered $((back / 1000)) s after hev was killed"
                 still_up 10
             else
                 fail "no recovery within 120 s"
             fi
-            if [ -n "$old_run" ]; then
-                info "end of the killed run's helper log:"
-                tail -12 "$old_run/helper.log" 2>/dev/null | sed 's/^/        /'
+            if [ -s "$tlog" ]; then
+                info "the killed run's helper log (ms since the kill):"
+                head -30 "$tlog" | sed 's/^/        /'
+            else
+                info "no helper log lines captured from the killed run (${old_run:-run not found})"
             fi
+            rm -f "$tlog"
             [ "${rules_before:-0}" -gt 0 ] && info "kill switch rules before $rules_before, after $(pf_rule_count); run 'leak 90' during this fault to prove nothing escaped"
             ;;
         restart-helper)
             local rules_before
             rules_before="$(pf_rule_count)"
             info "restarting the privileged helper daemon while the VPN is up"
-            local log=/var/log/swiftsshvpn-helper.log log_size
-            log_size="$(sudo stat -f %z "$log" 2>/dev/null || echo 0)"
+            local log=/var/log/swiftsshvpn-helper.log run_before run_after dlog dpid
+            run_before="$(active_session)"
+            dlog="$(mktemp /tmp/swiftsshvpn-daemonlog.XXXXXX)"
+            follow_log "$log" "$(($(now_ms) + 1000))" sudo > "$dlog" 2>/dev/null &
+            dpid=$!
+            sleep 1
             sudo launchctl kickstart -k "system/$HELPER_LABEL"
             sleep 3
             if secs="$(wait_recovered 60)"; then
@@ -458,8 +515,22 @@ cmd_fault() {
                 fail "traffic did not come back within 60 s of the helper restart"
             fi
             check "kill switch rules unchanged by the restart" "${rules_before:-0}" "$(pf_rule_count)"
-            info "helper daemon log since the restart:"
-            sudo tail -c +$((log_size + 1)) "$log" 2>/dev/null | tail -15 | sed 's/^/        /'
+            # The new daemon is meant to adopt the live run; otherwise the app had to repair it,
+            # and with the Kill Switch on, run 'leak 90' alongside to see whether anything escaped.
+            run_after="$(active_session)"
+            if [ -n "$run_before" ] && [ "$run_after" = "$run_before" ]; then
+                pass "the restarted daemon adopted the live run ($run_before)"
+            else
+                warn "the live run did not survive the restart (${run_before:-none} -> ${run_after:-none}); the app rebuilt the tunnel instead"
+            fi
+            stop_follow "$dpid"
+            if [ -s "$dlog" ]; then
+                info "helper daemon log since the restart (ms since the restart):"
+                tail -20 "$dlog" | sed 's/^/        /'
+            else
+                info "the helper daemon wrote nothing to $log during the restart"
+            fi
+            rm -f "$dlog"
             ;;
         *)
             echo "usage: $0 fault <freeze-ssh|kill-hev|restart-helper>"
@@ -475,12 +546,12 @@ cmd_soak() {
     need_sudo
     need_vpn
     local csv="$HOME/Desktop/swiftsshvpn-soak-$(date +%Y%m%d-%H%M%S).csv"
-    echo "time,app_rss_mb,hev_rss_mb,ssh_workers,ssh_pids,app_fds,tunnel_up,pf_rules,trace_ms,egress,network" > "$csv"
+    echo "time,app_rss_mb,hev_rss_mb,ssh_workers,ssh_pids,app_fds,tunnel_up,pf_rules,trace_ms,egress,network,diag" > "$csv"
     info "sampling every $interval s for $minutes min into $csv"
     info "use the Mac normally; also try sleep/wake and a Wi-Fi change during the run"
     info "press Ctrl-C to stop early; the summary is still printed"
 
-    local i=0 end app hev rss_app rss_hev pids workers fds up rules t ms ip net
+    local i=0 end app hev rss_app rss_hev pids workers fds up rules t ms ip net diag
     SOAK_STOP=0
     trap 'SOAK_STOP=1' INT
     end=$(($(date +%s) + minutes * 60))
@@ -497,11 +568,12 @@ cmd_soak() {
         sudo -n true 2>/dev/null
         rules="$(pf_rule_count)"
         ms=""; ip=""
-        if t="$(trace 8)"; then set -- $t; ms="$1"; ip="$2"; fi
+        diag=""
+        if t="$(trace 8)"; then set -- $t; ms="$1"; ip="$2"; elif [ "$up" -eq 1 ]; then diag="$(diagnose_layers)"; fi
         net="$(physical_default | awk '{print $2 "/" $1}')"
-        echo "$(date +%H:%M:%S),${rss_app:-},${rss_hev:-},$workers,$(echo "$pids" | tr ' ' '/'),${fds:-},$up,${rules:-0},$ms,$ip,$net" >> "$csv"
-        printf '%s  app %s MB  hev %s MB  workers %s  fds %s  tunnel %s  trace %s  %s\n' \
-            "$(date +%H:%M:%S)" "${rss_app:--}" "${rss_hev:--}" "$workers" "${fds:--}" "$up" "${ms:-FAIL}" "${net:-no network}"
+        echo "$(date +%H:%M:%S),${rss_app:-},${rss_hev:-},$workers,$(echo "$pids" | tr ' ' '/'),${fds:-},$up,${rules:-0},$ms,$ip,$net,$diag" >> "$csv"
+        printf '%s  app %s MB  hev %s MB  workers %s  fds %s  tunnel %s  trace %s  %s%s\n' \
+            "$(date +%H:%M:%S)" "${rss_app:--}" "${rss_hev:--}" "$workers" "${fds:--}" "$up" "${ms:-FAIL}" "${net:-no network}" "${diag:+  [$diag]}"
         [ "$SOAK_STOP" -eq 0 ] && sleep "$interval"
     done
     trap - INT
@@ -520,13 +592,16 @@ cmd_soak() {
           prev = $5
           if ($9 == "" && $7 == 1) { run++; if (run == 1) outages++; if (run > longest) longest = run } else run = 0
           if ($11 != pnet && n > 1) netchanges++
-          pnet = $11 }
+          pnet = $11
+          if ($12 != "") diag[$12]++ }
         END {
           printf "INFO  %d samples, %d without traffic, %d with the tunnel down (VPN disconnected)\n", n, fails, down
           printf "INFO  %d outage(s) with the tunnel up but no traffic, longest %d sample(s); %d network change(s)\n", outages, longest, netchanges
           printf "INFO  app memory %s -> %s MB (max %.1f); hev %s -> %s MB (max %.1f)\n", a0, a1, amax, h0, h1, hmax
           printf "INFO  app open files %s -> %s (max %d); SSH worker set changed %d times\n", f0, f1, fmax, changes
+          for (d in diag) printf "INFO  failed samples with %s: %d\n", d, diag[d]
         }' "$csv"
+    info "in the diag column, dns = a name lookup through the tunnel, ip = HTTPS to 1.1.1.1 through the tunnel (no DNS), socks = HTTPS straight through the app's SOCKS port (no tunnel interface)"
     info "a steady climb in memory or open files over hours, or many worker changes while idle, needs a look; paste this summary and the CSV"
     summary
 }

@@ -16,18 +16,18 @@ Most checks are automated by `Scripts/mac-validate.sh`:
    git fetch origin && git checkout test/sprint4-mac-validation
    ```
    Once PR #11 is merged, use `main` instead.
-3. Quit Tailscale for sessions 1 and 2. Its own encrypted traffic leaves on Wi-Fi and would show up in the leak check, and the Strict PF profile blocks it anyway.
+3. Quit Tailscale and Cloudflare WARP for sessions 1 and 2. Their own encrypted traffic leaves on Wi-Fi and would show up in the leak check, and the Strict PF profile blocks it anyway.
 
 ## Script commands
 
 | Command | Run when | What it checks |
 |---|---|---|
 | `routes` | VPN connected | The VPS SSH route bypasses the tunnel. IPv4, IPv6 and DNS go through the tunnel. The LAN gateway stays on the physical interface. Tailscale addresses stay on Tailscale's interface. With the Kill Switch on, its PF rules allow the live tunnel. Exactly one hev process, SSH workers running, and traffic flowing. |
-| `leak [secs] [recovery]` | VPN connected | Captures the physical interface with `tcpdump` while generating HTTPS, DNS, IPv6 and ICMP traffic. Every outbound packet to the internet that is not SSH to the VPS is a leak, listed with the process that owned the connection when it can be found. DNS sent to the router is flagged. Traffic to on-link IPv6 neighbors counts as LAN. If every leaked packet belongs to Tailscale, the result is a warning rather than a failure. With `recovery`, it freezes the SSH workers for the middle third of the capture, so the capture also covers a repair. |
+| `leak [secs] [recovery]` | VPN connected | Captures the physical interface with `tcpdump` while generating HTTPS, DNS, IPv6 and ICMP traffic. Every outbound packet to the internet that is not SSH to the VPS is a leak, listed with the process that owned the connection when it can be found, and marked when the connection was already open before the capture. DNS sent to the router is flagged. Traffic to on-link IPv6 neighbors counts as LAN. If every leaked packet belongs to another VPN client (Tailscale, Cloudflare WARP), or to connections opened before the capture, the result is a warning rather than a failure. With `recovery`, it freezes the SSH workers for the middle third of the capture, so the capture also covers a repair. |
 | `fault freeze-ssh` | VPN connected | Freezes every SSH worker, so the tunnel looks blackholed. Expects bounded detection, new workers and traffic back. |
-| `fault kill-hev` | VPN connected | Kills `hev-socks5-tunnel`. Expects the helper to repair the tunnel, and that the tunnel is still up 10 s later. Times each stage: the helper's cleanup, the app's new tunnel, traffic back. Prints the end of the killed run's helper log. |
-| `fault restart-helper` | VPN connected | Restarts the privileged helper daemon. Expects traffic to keep flowing, the tunnel to still be up 10 s later, and the kill-switch rules to stay unchanged. Prints only the daemon log written since the restart. |
-| `soak [minutes]` | VPN connected | Every 60 s: app and hev memory, the app's open files, the SSH worker set, tunnel state, reachability with latency, and the physical network. Writes a CSV, then summarizes it: outages, longest outage, network changes. Ctrl-C stops early and still prints the summary. |
+| `fault kill-hev` | VPN connected | Kills `hev-socks5-tunnel`. Expects the helper to repair the tunnel, and that the tunnel is still up 10 s later. Follows the killed run's helper log live, with each line in ms since the kill, and times each stage: the helper noticing, its cleanup, the app's new tunnel, traffic back. |
+| `fault restart-helper` | VPN connected | Restarts the privileged helper daemon. Expects traffic to keep flowing, the tunnel to still be up 10 s later, the kill-switch rules to stay unchanged, and the new daemon to adopt the live run (a warning if the app had to rebuild it). Follows the daemon log live during the restart. |
+| `soak [minutes]` | VPN connected | Every 60 s: app and hev memory, the app's open files, the SSH worker set, tunnel state, reachability with latency, and the physical network. When traffic fails with the tunnel up, tests each layer on its own (DNS through the tunnel, HTTPS to an IP through the tunnel, HTTPS straight through the app's SOCKS port) into the `diag` column. Writes a CSV, then summarizes it: outages, longest outage, network changes, failed layers. Ctrl-C stops early and still prints the summary. |
 | `cleanup` | After Disconnect | No utun, tunnel routes, VPS host route, kill-switch rules, hev or SSH workers left behind. Lists DNS per network service and the Tailscale exit node state, and checks that the internet works without the VPN. |
 
 The script reads the VPS address from the SSH workers' own TCP connections. If it cannot, set the address explicitly, for example `VPS_IP=138.2.31.190 Scripts/mac-validate.sh routes`.
@@ -142,6 +142,9 @@ Record outcomes here, with the commit tested.
 | 2026-12-02 | `b2552d7` | 1 Recommended | Partly passed | `freeze-ssh` recovered in 27 s with new workers. `kill-hev` recovered in 22 s. `cleanup` passed. `restart-helper` failed: the VPN disconnected (bug 2). `routes` and `leak` failures were the script's mistake (see script fixes). With that removed, 16 packets to two HTTPS hosts were left unattributed while Tailscale was running. Re-run with Tailscale quit. |
 | 2026-12-02 | `b2552d7` | 2 Strict PF | Passed after review | "17 rules", allowing the live tunnel. In `leak 120 recovery`, every flagged packet was SSH to the real VPS (the script's mistake) or ICMPv6 to the on-link router. Nothing else escaped during the forced recovery. `restart-helper` passed, rules unchanged. `cleanup` passed. |
 | 2026-12-02 | `b2552d7` | 3 Soak | Failed, stopped at ~85 min | Memory and open files were flat: app 206–230 MB, hev 17–45 MB, open files back to 160–260 after each outage. Two outages never recovered on their own, after a hotspot rejoin and after a switch to home Wi-Fi (bug 1). The summary was lost because Ctrl-C also stopped the report writer (fixed). |
+| 2026-12-02 | `347649d` | 1 Recommended | Partly passed | `routes` 13/13. `freeze-ssh` recovered in 30 s with new workers. `kill-hev` recovered in 23 s and stayed up (bug 2 fixed). `restart-helper` passed, but the app rebuilt the run instead of the daemon adopting it. `cleanup` passed. `leak 60` failed: 47 packets from Chrome, Electron apps, `node`, Cloudflare WARP and Tailscale left Wi-Fi. The capture began 30 s after Connect, so these are probably connections opened before Connect (round 3 checks this). |
+| 2026-12-02 | `347649d` | 2 Strict PF | Passed | `routes` 14/14. `leak 120 recovery` was clean, including the forced repair: **the key Kill Switch test passed**. `restart-helper` passed, rules unchanged (the run was again rebuilt, not adopted). `cleanup` passed. |
+| 2026-12-02 | `347649d` | 3 Soak | Failed (173 min) | Memory and open files level off: app 188–221 MB, hev back to 19 MB, open files back to 180–300. The bug 1 fix works: after a network switch, reconnects that failed with `Can't assign requested address` recovered in 15 s and 7 s, against 3–19 min in round 1. Two long outages remain (bug 3), plus a needless failover after a wake (bug 4). |
 | | | Tailscale user change | Not run | |
 
 ### First round findings (2026-12-02)
@@ -174,3 +177,47 @@ Build from `test/sprint4-mac-validation`. The app asks for an admin password onc
 2. **Session 2**: `routes` and `leak 120 recovery`. Both should now pass outright.
 3. **Session 3** with at least one hotspot ⇄ Wi-Fi switch. After each switch, the app log should show "Asked the helper to rebuild bypass routes" and then "route rebuild requested by the app", and traffic should come back within about 30 s without a manual reconnect.
 4. The **Tailscale user-change check**.
+
+### Second round findings (2026-12-02)
+
+**Bug 1 fix confirmed.** Every `Can't assign requested address` failure was followed by "route rebuild requested by the app" and a reconnect within 7–15 s.
+
+**Bug 3: long outages with a healthy-looking tunnel.**
+- After switching from home Wi-Fi back to the hotspot, system traffic failed for about 19 min (16:01–16:20), and later for 13 min (17:02–17:15) after a wake.
+- During both, the app saw nothing wrong. It recorded no events, and its own website check through its SOCKS port passed 10/10 at 16:02:45, while the script's request through the tunnel interface failed.
+- The app held about 1,150 open files (normally 200–400), and hev used 50–60 MB (normally 20–35 MB). Both outages ended on their own, with the same SSH workers.
+- So the SSH side worked, and the fault was between the system and the app: DNS, the utun routes, or hev. The data cannot yet tell which. The soak now tests each layer whenever a sample fails (see the `diag` column below).
+
+**Bug 4: failover to a slower backup VPS after a wake.**
+- At 18:15, right after a 33-minute sleep, two reconnect attempts failed with `Network is unreachable` before Wi-Fi was back. They counted as server failures, so the app moved from the Tokyo VPS (114 ms) to the GCP backup (230 ms) for the rest of the session.
+- Fix: `Network is unreachable` and `Network is down` are now local faults, like `Can't assign requested address`. They never count toward failover. Only a missing source address asks the helper to rebuild routes.
+
+**Leaks in the Recommended profile.**
+- The 47 packets came from Chrome, Electron apps, `node`, Cloudflare WARP and Tailscale.
+- macOS keeps a TCP connection on the interface it started on, so connections opened before Connect stay outside the tunnel until they close. The capture began 30 s after Connect, and Strict PF blocked all of it.
+- The leak check now marks connections whose opening (SYN) it did not see as "opened before the capture". If all leaked traffic is like that, it reports a warning that explains it. Any new connection outside the tunnel still fails.
+- Cloudflare WARP is treated like Tailscale: another VPN client whose own traffic uses Wi-Fi by design.
+- One packet was SSH to the second VPS, from a terminal `ssh`, not from the app.
+
+**`restart-helper` rebuilds rather than adopts.**
+- Both runs ended with the app repairing the tunnel ("tunnel helper stopped unexpectedly", repaired in 1–12 s), not with the new daemon adopting the run, and the daemon log showed nothing.
+- The likely cause: launchd ends the daemon's whole process group when it restarts the daemon, so the run dies with it.
+- The script now reports adoption as PASS or WARN, and follows the daemon log live.
+
+**Script fixes.**
+- `kill-hev` printed "cleanup after ? ms" and no log. The helper deletes the killed run's folder within a second of the repair, before the script polled it. The script now follows the run's log live from before the kill, with each line stamped in ms since the kill. This will show where the 21–23 s goes.
+
+### Third round: what to run
+
+Pull the branch, quit the app, rebuild and open it. Then:
+
+1. **Before anything else**, copy `logs/disconnects.log` from the repository folder on the Mac into `test_results/`. It holds the app's log, with helper lines and times, around every recovery from round 2. That includes the `kill-hev` repair at 15:43–15:44 and the network switches before both long outages.
+2. **Session 1**, with Tailscale **and Cloudflare WARP** quit. Connect, wait a minute, then run `leak 60`. Expected: PASS, or at most the "opened before the capture" warning. Then run `fault kill-hev` and `fault restart-helper`, and keep their full output.
+3. **Session 2**: `leak 90` in a second Terminal window while `fault restart-helper` runs in the first. This checks for leaks while the run is rebuilt.
+4. **Session 3**: `soak 180`, with at least one home Wi-Fi → hotspot switch and one sleep of 20 minutes or more. When a sample fails, note the `diag` column:
+   - `dns:fail ip:ok socks:ok`: DNS through the tunnel is broken.
+   - `dns:fail ip:fail socks:ok`: the tunnel interface or hev is broken.
+   - `socks:fail`: the SSH side is broken.
+
+   After a long sleep, the app should reconnect to the same VPS, not a backup. During an outage, also export a support bundle.
+5. The **Tailscale user-change check**.
