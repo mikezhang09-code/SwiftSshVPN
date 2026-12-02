@@ -87,10 +87,12 @@ final class ObservabilityTests: XCTestCase {
             events: [],
             logs: ["[09:00:00] passphrase=hunter2 SSH_ASKPASS_SECRET=topsecret"],
             benchmarks: ["2026-12-02T03:40:24Z VPN tunnel (e2-ubuntu) · latency 137 ms"],
+            websiteCheckHistory: ["2026-12-02T04:10:00Z Website checks · Direct (system network) · 10/10 reachable"],
             runtime: runtime
         )
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(root["benchmarks"] as? [String], ["2026-12-02T03:40:24Z VPN tunnel (e2-ubuntu) · latency 137 ms"])
+        XCTAssertEqual(root["websiteCheckHistory"] as? [String], ["2026-12-02T04:10:00Z Website checks · Direct (system network) · 10/10 reachable"])
         let rt = try XCTUnwrap(root["runtime"] as? [String: Any])
         XCTAssertEqual(rt["helperRunId"] as? String, "RUN-1")
         XCTAssertEqual(rt["poolEpoch"] as? Int, 7)
@@ -255,6 +257,17 @@ final class ObservabilityTests: XCTestCase {
         XCTAssertEqual(
             WebsiteCheckResult.copyText(results, path: "VPN tunnel (e2-ubuntu)"),
             "Website checks · VPN tunnel (e2-ubuntu) · 1/2 reachable\nOK    google.com  OK · 180ms · connect 60 · TLS 61 · first byte 59 ms\nFAIL  x.com  Timed out after 8s"
+        )
+
+        let vpnRun = WebsiteCheckRun(id: UUID(), finishedAt: Date(timeIntervalSince1970: 200), path: "VPN tunnel (e2-ubuntu)", results: results)
+        let directRun = WebsiteCheckRun(id: UUID(), finishedAt: Date(timeIntervalSince1970: 100), path: "Direct (system network)", results: [results[0]])
+        let copied = WebsiteCheckRun.copyText([vpnRun, directRun]) { "t\(Int($0.timeIntervalSince1970))" }
+        XCTAssertEqual(
+            copied,
+            "t200 Website checks · VPN tunnel (e2-ubuntu) · 1/2 reachable\nOK    google.com  OK · 180ms · connect 60 · TLS 61 · first byte 59 ms\nFAIL  x.com  Timed out after 8s"
+                + "\n\n"
+                + "t100 Website checks · Direct (system network) · 1/1 reachable\nOK    google.com  OK · 180ms · connect 60 · TLS 61 · first byte 59 ms",
+            "every kept run is copied, newest first"
         )
     }
 

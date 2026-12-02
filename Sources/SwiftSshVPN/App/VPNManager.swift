@@ -298,6 +298,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// Route label of the most recent website check.
     @Published var websiteCheckPath: String = ""
     @Published var benchmarkHistory: [ThroughputBenchmarkResult] = []
+    /// Completed website test runs, newest first; survives disconnects like `benchmarkHistory`.
+    @Published var websiteCheckHistory: [WebsiteCheckRun] = []
     @Published var isRunningBenchmark = false
     @Published var benchmarkProgress: String = ""
     @Published var activeHttpPort: Int?
@@ -2700,6 +2702,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     static let benchmarkDownloadBytes = 10_000_000
     static let benchmarkUploadBytes = 2_000_000
     static let benchmarkHistoryLimit = 10
+    static let websiteCheckHistoryLimit = 10
     /// Single transfers vary several-fold on lossy long-haul paths, so each benchmark takes
     /// the median of this many rounds.
     static let benchmarkRounds = 3
@@ -3032,6 +3035,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
             guard isCurrent() else { return }
             self.isTestingWebsites = false
+            self.websiteCheckHistory.insert(
+                WebsiteCheckRun(id: UUID(), finishedAt: Date(), path: self.websiteCheckPath, results: self.websiteCheckResults),
+                at: 0
+            )
+            if self.websiteCheckHistory.count > Self.websiteCheckHistoryLimit {
+                self.websiteCheckHistory.removeLast(self.websiteCheckHistory.count - Self.websiteCheckHistoryLimit)
+            }
             let reachableCount = self.websiteCheckResults.filter { $0.status == .reachable }.count
             let latencies = self.websiteCheckResults.compactMap(\.latencyMs)
             let avgMs = latencies.isEmpty ? 0 : (latencies.reduce(0, +) / latencies.count)
@@ -3859,6 +3869,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             websiteChecks: websiteCheckResults,
             benchmarks: benchmarkHistory.map { item in
                 "\(ISO8601DateFormatter().string(from: item.finishedAt)) \(item.summary)"
+            },
+            websiteCheckHistory: websiteCheckHistory.map { run in
+                run.copyText { ISO8601DateFormatter().string(from: $0) }
             },
             runtime: supportRuntimeState()
         )

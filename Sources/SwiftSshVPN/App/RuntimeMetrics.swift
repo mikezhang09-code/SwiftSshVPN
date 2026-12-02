@@ -491,6 +491,24 @@ struct WebsiteCheckResult: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+/// One completed "Test Websites" run, kept so runs over different routes (VPN, exit node,
+/// direct) can be copied and compared together.
+struct WebsiteCheckRun: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let finishedAt: Date
+    let path: String
+    let results: [WebsiteCheckResult]
+
+    func copyText(timeLabel: (Date) -> String) -> String {
+        "\(timeLabel(finishedAt)) \(WebsiteCheckResult.copyText(results, path: path))"
+    }
+
+    /// All runs for the clipboard, newest first, separated by a blank line.
+    static func copyText(_ runs: [WebsiteCheckRun], timeLabel: (Date) -> String) -> String {
+        runs.map { $0.copyText(timeLabel: timeLabel) }.joined(separator: "\n\n")
+    }
+}
+
 /// Identifiers and recovery state at export time, so a support bundle can be matched to helper
 /// logs and the repair that was running. Contains no credentials.
 struct SupportBundleRuntimeState: Codable, Equatable, Sendable {
@@ -525,6 +543,7 @@ struct SupportBundleExporter {
         logs: [String],
         websiteChecks: [WebsiteCheckResult] = [],
         benchmarks: [String] = [],
+        websiteCheckHistory: [String] = [],
         runtime: SupportBundleRuntimeState? = nil
     ) throws -> Data {
         struct BundlePayload: Encodable {
@@ -537,6 +556,7 @@ struct SupportBundleExporter {
             let counters: [String: UInt64]
             let websiteChecks: [WebsiteCheckResult]
             let benchmarks: [String]
+            let websiteCheckHistory: [String]
             let events: [ConnectionEvent]
             let recentLogs: [String]
         }
@@ -568,6 +588,7 @@ struct SupportBundleExporter {
             ],
             websiteChecks: websiteChecks,
             benchmarks: benchmarks.map { ConnectionEvent.redactSensitiveTokens($0) },
+            websiteCheckHistory: websiteCheckHistory.map { ConnectionEvent.redactSensitiveTokens($0) },
             events: events,
             recentLogs: sanitizedLogs
         )

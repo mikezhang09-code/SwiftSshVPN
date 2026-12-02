@@ -638,12 +638,15 @@ struct MainView: View {
                         Button("Copy Results") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(
-                                WebsiteCheckResult.copyText(vpn.websiteCheckResults, path: vpn.websiteCheckPath),
+                                WebsiteCheckRun.copyText(vpn.websiteCheckHistory) {
+                                    $0.formatted(date: .omitted, time: .standard)
+                                },
                                 forType: .string
                             )
                         }
                         .font(.caption)
-                        .disabled(vpn.websiteCheckResults.isEmpty || vpn.isTestingWebsites)
+                        .disabled(vpn.websiteCheckHistory.isEmpty)
+                        .help("Copies every kept run (up to \(VPNManager.websiteCheckHistoryLimit), newest first), so VPN and direct or exit-node runs can be compared")
                         Button(vpn.isTestingWebsites ? "Testing…" : "Test Websites") {
                             vpn.runWebsiteConnectivityTests(customDomain: customWebsiteHost)
                         }

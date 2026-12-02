@@ -764,7 +764,7 @@ Implement D1–D4, run the integration matrix, compare performance against the S
   - Each benchmark runs 3 rounds and reports the median download and upload with the range, and the best latency.
   - Through the VPN it also reports "tunnel open": the best time to open a stream through SOCKS → SSH → VPS → Cloudflare. This was prompted by the 40–100 ms extra latency seen against a Tailscale exit node on the same VPS.
   - It also reports "VPS RTT": the best plain TCP connect time to the VPS's SSH port, over the bypass host route. Tunnel open minus VPS RTT is what the tunnel itself adds. The first version compared tunnel open with request latency instead, but both cost one round trip through SSH, so they always matched.
-  - Website check results can be copied (Copy Results), and support bundles now include the benchmark history.
+  - Website test runs are kept (the last 10, like benchmarks), so Copy Results copies VPN and direct or exit-node runs together. Support bundles include the benchmark and website test histories.
 - **Mac verification (2026-12-02), e2-ubuntu, Recommended profile:**
   - Two runs: latency 137 ms with tunnel open 135 ms (down 47.4 Mbps, range 34.6–47.7; up 6.4 Mbps, range 2.8–8.6), and latency 247 ms with tunnel open 298 ms on a congested moment.
     - Latency matches tunnel open, so a warm request costs no more than one SSH round trip. Nagle-style delay inside the data path is ruled out.
