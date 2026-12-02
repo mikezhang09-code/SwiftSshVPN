@@ -718,6 +718,10 @@ Implement B1 and B3 (B2 was done in 0.5): pool-generation tokens, stale-probe su
   - MagicDNS restoration looks up the CLI itself, so an obligation inherited from a crashed run can be completed.
   - A user-chosen exit node still wins over the journal, and a failed or hung CLI keeps the journal, bounded at about 4 s per call.
   - Not possible: telling a user's explicit "exit node off" apart from the app's pause, because Tailscale records both the same way.
+  - Found in Mac testing (2026-12-02): the exit node never came back after disconnect. This bug is also on `main`.
+    - Cause: `debug prefs` reports the stable node ID (`ExitNodeID`), but `tailscale set --exit-node=` accepts only an IP or a MagicDNS name, so restoring by ID always failed.
+    - Fix: `tailscale_ipv4_for_node` resolves the ID to the node's Tailscale IPv4 from `status --json`. That IP is journaled as `SAVED_EXIT_NODE_IP` (journal version 3). Restore resolves the ID again and falls back to the saved IP, so journals from older builds that hold only an ID are recovered too.
+    - The fake CLI in the tests now rejects stable IDs, as the real one does.
 - **P3:**
   - **Check:** reports congestion control, qdisc, the available algorithms, TCP buffer maximums and the kernel.
   - **Apply:** loads `tcp_bbr`, refuses with a clear reason if the kernel has no BBR, persists fq + bbr, 32 MB buffer maximums and the module load, then confirms that bbr + fq are actually active.

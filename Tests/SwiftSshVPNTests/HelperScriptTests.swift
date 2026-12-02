@@ -12,18 +12,49 @@ final class HelperScriptTests: XCTestCase {
         .deletingLastPathComponent()
         .appendingPathComponent("Sources/SwiftSshVPN/Resources/vpn-helper.sh")
 
+    /// Behaves like the real CLI where it matters: `debug prefs` reports the stable node ID,
+    /// `status --json` lists peers (ID before TailscaleIPs) and the active ExitNodeStatus, and
+    /// `set --exit-node=` accepts only an IP (an unknown name or a stable ID fails, as in
+    /// `exitNodeIPOfArg`). Peers: node-x 100.64.0.10, node-y 100.64.0.11, node-z 100.64.0.12,
+    /// nkHQsH8FRg11CNTRL 100.88.1.2; list them in `ts/peers` to override.
     private static let fakeTailscale = #"""
     #!/bin/bash
     state="$FAKE_TS_STATE"
+    peers() {
+      if [ -f "$state/peers" ]; then cat "$state/peers"; else
+        printf '%s\n' "node-x 100.64.0.10" "node-y 100.64.0.11" "node-z 100.64.0.12" "nkHQsH8FRg11CNTRL 100.88.1.2"
+      fi
+    }
+    exit_id="$(cat "$state/exit" 2>/dev/null)"
     case "$1" in
-      status) echo '{ "BackendState": "Running" }' ;;
-      debug) printf '{\n  "ExitNodeID": "%s",\n  "CorpDNS": %s\n}\n' "$(cat "$state/exit" 2>/dev/null)" "$(cat "$state/dns" 2>/dev/null || echo true)" ;;
+      status)
+        printf '{\n  "BackendState": "Running",\n  "Self": {\n    "ID": "nSelf",\n    "UserID": 1,\n    "TailscaleIPs": [\n      "100.64.0.1"\n    ]\n  },\n'
+        if [ -n "$exit_id" ]; then
+          ip="$(peers | awk -v id="$exit_id" '$1 == id { print $2 }')"
+          printf '  "ExitNodeStatus": {\n    "ID": "%s",\n    "Online": true,\n    "TailscaleIPs": [\n      "%s/32",\n      "fd7a:115c:a1e0::9/128"\n    ]\n  },\n' "$exit_id" "$ip"
+        fi
+        printf '  "Peer": {\n'
+        peers | while read -r id ip; do
+          printf '    "nodekey:%s": {\n      "ID": "%s",\n      "UserID": 1,\n      "TailscaleIPs": [\n        "fd7a:115c:a1e0::%s",\n        "%s"\n      ],\n      "PrimaryRoutes": [\n        "10.9.9.0/24"\n      ]\n    },\n' "$id" "$id" "${#id}" "$ip"
+        done
+        printf '    "end": {}\n  }\n}\n' ;;
+      debug) printf '{\n  "ExitNodeID": "%s",\n  "ExitNodeIP": "",\n  "CorpDNS": %s\n}\n' "$exit_id" "$(cat "$state/dns" 2>/dev/null || echo true)" ;;
       set)
         [ -f "$state/hang" ] && sleep 10
         shift
         for a in "$@"; do
           case "$a" in
-            --exit-node=*) printf '%s' "${a#--exit-node=}" > "$state/exit" ;;
+            --exit-node=)
+              : > "$state/exit" ;;
+            --exit-node=*)
+              v="${a#--exit-node=}"
+              printf '%s' "$v" > "$state/lastset"
+              id="$(peers | awk -v ip="$v" '$2 == ip { print $1 }')"
+              if [ -z "$id" ]; then
+                echo "invalid value \"$v\" for --exit-node; must be IP or peer hostname" >&2
+                exit 1
+              fi
+              printf '%s' "$id" > "$state/exit" ;;
             --accept-dns=*) printf '%s' "${a#--accept-dns=}" > "$state/dns" ;;
           esac
         done ;;
@@ -70,8 +101,8 @@ final class HelperScriptTests: XCTestCase {
         FAKE_TS="\(workDir.path)/fake-tailscale"
         CONTROL_DIR="\(workDir.path)/session-test"
         TAILSCALE_STATE_FILE="\(workDir.path)/tailscale_state"
-        TAILSCALE_JOURNAL_VERSION=2
-        TAILSCALE_DNS_MANAGED=0; TAILSCALE_EXIT_NODE_MANAGED=0; TAILSCALE_SAVED_EXIT_NODE=""
+        TAILSCALE_JOURNAL_VERSION=3
+        TAILSCALE_DNS_MANAGED=0; TAILSCALE_EXIT_NODE_MANAGED=0; TAILSCALE_SAVED_EXIT_NODE=""; TAILSCALE_SAVED_EXIT_NODE_IP=""
         TAILSCALE_UID=""; TAILSCALE_BIN=""
         . "\(workDir.path)/lib.sh"
         find_tailscale_bin() { TAILSCALE_BIN="$FAKE_TS"; return 0; }
@@ -103,6 +134,10 @@ final class HelperScriptTests: XCTestCase {
 
     private func writeJournal(_ text: String) throws {
         try text.write(to: workDir.appendingPathComponent("tailscale_state"), atomically: true, encoding: .utf8)
+    }
+
+    private var lastSetExitNode: String {
+        (try? String(contentsOf: workDir.appendingPathComponent("ts/lastset"), encoding: .utf8)) ?? ""
     }
 
     private var journal: String? {
@@ -137,7 +172,7 @@ final class HelperScriptTests: XCTestCase {
         let text = try XCTUnwrap(journal)
         XCTAssertTrue(text.contains("SAVED_EXIT_NODE=node-x"), text)
         XCTAssertTrue(text.contains("SAVED_DNS_MANAGED=1"), text)
-        XCTAssertTrue(text.contains("VERSION=2"), text)
+        XCTAssertTrue(text.contains("VERSION=3"), text)
         XCTAssertTrue(text.contains("OWNER=session-test"), text)
         XCTAssertEqual(fakeState().dns, "false")
     }
@@ -150,6 +185,55 @@ final class HelperScriptTests: XCTestCase {
         _ = try run("load_tailscale_journal; restore_tailscale_exit_node")
         XCTAssertEqual(fakeState().exit, "node-z")
         XCTAssertNil(journal)
+    }
+
+    func testRestoreUsesTailscaleIpBecauseCliRejectsStableIds() throws {
+        // Real-Mac bug: the app paused nkHQsH8FRg11CNTRL (from `debug prefs`) and then ran
+        // `set --exit-node=nkHQsH8FRg11CNTRL`, which the CLI rejects, so the node never came back.
+        try setFake(exit: "nkHQsH8FRg11CNTRL", dns: true)
+        let pause = try run("load_tailscale_journal; pause_tailscale_exit_node_if_active")
+        XCTAssertEqual(fakeState().exit, "")
+        let text = try XCTUnwrap(journal, pause.output)
+        XCTAssertTrue(text.contains("SAVED_EXIT_NODE=nkHQsH8FRg11CNTRL"), text)
+        XCTAssertTrue(text.contains("SAVED_EXIT_NODE_IP=100.88.1.2"), text)
+        let restore = try run("load_tailscale_journal; restore_tailscale_exit_node")
+        XCTAssertEqual(fakeState().exit, "nkHQsH8FRg11CNTRL", restore.output)
+        XCTAssertEqual(lastSetExitNode, "100.88.1.2")
+        XCTAssertNil(journal, restore.output)
+    }
+
+    func testIdOnlyJournalFromOlderBuildIsResolvedThroughStatus() throws {
+        // Journals written before the fix hold only the ID; it is looked up in `status --json`.
+        try writeJournal("VERSION=2\nSAVED_DNS_MANAGED=0\nSAVED_EXIT_NODE=nkHQsH8FRg11CNTRL\n")
+        try setFake(exit: "", dns: true)
+        let r = try run("load_tailscale_journal; restore_tailscale_exit_node")
+        XCTAssertEqual(fakeState().exit, "nkHQsH8FRg11CNTRL", r.output)
+        XCTAssertNil(journal)
+    }
+
+    func testSavedIpIsUsedWhenTheNodeIsMissingFromStatus() throws {
+        try writeJournal("SAVED_EXIT_NODE=node-q\nSAVED_EXIT_NODE_IP=100.64.0.99\n")
+        try setFake(exit: "", dns: true)
+        try "node-x 100.64.0.10\nnode-q 100.64.0.99\n".write(to: workDir.appendingPathComponent("ts/peers"), atomically: true, encoding: .utf8)
+        // Peer present: the lookup and the saved address agree.
+        var r = try run("load_tailscale_journal; restore_tailscale_exit_node")
+        XCTAssertEqual(fakeState().exit, "node-q", r.output)
+
+        // Unknown ID and no saved address: nothing is sent, and the obligation is kept.
+        try writeJournal("SAVED_EXIT_NODE=node-gone\n")
+        try setFake(exit: "", dns: true)
+        r = try run("load_tailscale_journal; restore_tailscale_exit_node")
+        XCTAssertEqual(fakeState().exit, "")
+        XCTAssertTrue(r.output.contains("cannot find a Tailscale IP"), r.output)
+        XCTAssertTrue(journal?.contains("SAVED_EXIT_NODE=node-gone") == true)
+    }
+
+    func testNodeLookupIgnoresOtherPeersAndNonTailscaleAddresses() throws {
+        let r = try run("""
+        s="$("$FAKE_TS" status --json)"
+        printf '[%s][%s][%s][%s]' "$(tailscale_ipv4_for_node "$s" node-y)" "$(tailscale_ipv4_for_node "$s" node)" "$(tailscale_ipv4_for_node "$s" 100.64.0.7)" "$(tailscale_ipv4_for_node "$s" "")"
+        """)
+        XCTAssertEqual(r.output, "[100.64.0.11][][100.64.0.7][]")
     }
 
     func testHungCliKeepsJournalAndStaysBounded() throws {

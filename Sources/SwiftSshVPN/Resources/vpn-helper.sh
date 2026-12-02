@@ -49,6 +49,7 @@ TAILSCALE_UID="$(/bin/ps -o uid= -p "$APP_PID" 2>/dev/null | /usr/bin/tr -d ' ' 
 TAILSCALE_DNS_MANAGED=0
 TAILSCALE_EXIT_NODE_MANAGED=0
 TAILSCALE_SAVED_EXIT_NODE=""
+TAILSCALE_SAVED_EXIT_NODE_IP=""
 TAILSCALE_STATE_FILE="${TAILSCALE_STATE_FILE:-/var/run/swiftsshvpn/tailscale_state}"
 ACTIVE_BYPASS4_FILE="$CONTROL_DIR/active_bypass4"
 ACTIVE_BYPASS6_FILE="$CONTROL_DIR/active_bypass6"
@@ -184,14 +185,35 @@ extract_tailscale_exit_node() {
     printf '%s' "$val"
 }
 
+# `tailscale set --exit-node=` accepts only an IP or a MagicDNS name, never the stable node ID
+# that `debug prefs` reports (ExitNodeID). This finds the node's Tailscale IPv4 in
+# `status --json`, in its Peer entry or in ExitNodeStatus (both list "ID" before "TailscaleIPs").
+tailscale_ipv4_for_node() {
+    local status_json="$1" node="$2"
+    case "$node" in
+        "") return 0 ;;
+        *[!0-9.]*) ;;
+        *) printf '%s' "$node"; return 0 ;;
+    esac
+    printf '%s\n' "$status_json" | /usr/bin/awk -v want="\"$node\"" '
+        /"ID"[[:space:]]*:/ { found = (index($0, want) > 0); inips = 0; next }
+        found && /"TailscaleIPs"/ { inips = 1 }
+        found && inips && match($0, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/) { print substr($0, RSTART, RLENGTH); exit }
+        found && inips && /\]/ { found = 0; inips = 0 }
+    '
+}
+
 # The Tailscale journal records what this app changed so it can be undone even after a crash:
 #   VERSION            journal format
 #   OWNER              control directory of the run that made the change
 #   SAVED_DNS_MANAGED  1 while MagicDNS is turned off by the app (it set --accept-dns=false)
-#   SAVED_EXIT_NODE    exit node the app paused (it set --exit-node= to empty)
+#   SAVED_EXIT_NODE    exit node the app paused (it set --exit-node= to empty), as Tailscale
+#                      reports it (normally the stable node ID)
+#   SAVED_EXIT_NODE_IP that node's Tailscale IPv4, used to restore it if the ID cannot be
+#                      resolved again at disconnect
 # It is loaded into memory at start (load_tailscale_journal), so every later write keeps
 # obligations left by an earlier, crashed run instead of overwriting them.
-TAILSCALE_JOURNAL_VERSION=2
+TAILSCALE_JOURNAL_VERSION=3
 
 write_tailscale_state() {
     local dir tmp
@@ -203,6 +225,7 @@ write_tailscale_state() {
         printf 'OWNER=%s\n' "$(/usr/bin/basename "${CONTROL_DIR:-unknown}")"
         printf 'SAVED_DNS_MANAGED=%s\n' "$TAILSCALE_DNS_MANAGED"
         printf 'SAVED_EXIT_NODE=%s\n' "$TAILSCALE_SAVED_EXIT_NODE"
+        printf 'SAVED_EXIT_NODE_IP=%s\n' "$TAILSCALE_SAVED_EXIT_NODE_IP"
     } > "$tmp" 2>/dev/null || return 0
     /bin/chmod 600 "$tmp" >/dev/null 2>&1 || true
     /bin/mv -f "$tmp" "$TAILSCALE_STATE_FILE" >/dev/null 2>&1 || true
@@ -211,6 +234,11 @@ write_tailscale_state() {
 read_tailscale_saved_exit_node() {
     [ -f "$TAILSCALE_STATE_FILE" ] || return 0
     /usr/bin/sed -nE 's/^SAVED_EXIT_NODE=(.*)$/\1/p' "$TAILSCALE_STATE_FILE" 2>/dev/null | /usr/bin/head -n 1
+}
+
+read_tailscale_saved_exit_node_ip() {
+    [ -f "$TAILSCALE_STATE_FILE" ] || return 0
+    /usr/bin/sed -nE 's/^SAVED_EXIT_NODE_IP=(.*)$/\1/p' "$TAILSCALE_STATE_FILE" 2>/dev/null | /usr/bin/head -n 1
 }
 
 read_tailscale_saved_dns_managed() {
@@ -232,6 +260,7 @@ load_tailscale_journal() {
     if [ -n "$saved_exit" ]; then
         TAILSCALE_EXIT_NODE_MANAGED=1
         TAILSCALE_SAVED_EXIT_NODE="$saved_exit"
+        TAILSCALE_SAVED_EXIT_NODE_IP="$(read_tailscale_saved_exit_node_ip)"
     fi
     if [ "$TAILSCALE_DNS_MANAGED" -eq 1 ] || [ "$TAILSCALE_EXIT_NODE_MANAGED" -eq 1 ]; then
         echo "[helper] Loaded unfinished Tailscale journal from ${owner:-an earlier run} (magicdns_off=$TAILSCALE_DNS_MANAGED exit_node=${TAILSCALE_SAVED_EXIT_NODE:-none})"
@@ -323,7 +352,10 @@ pause_tailscale_exit_node_if_active() {
         [ -z "$prior_exit" ] && prior_exit="$TAILSCALE_SAVED_EXIT_NODE"
         if [ -n "$prior_exit" ]; then
             TAILSCALE_EXIT_NODE_MANAGED=1
-            TAILSCALE_SAVED_EXIT_NODE="$prior_exit"
+            if [ "$TAILSCALE_SAVED_EXIT_NODE" != "$prior_exit" ]; then
+                TAILSCALE_SAVED_EXIT_NODE="$prior_exit"
+                TAILSCALE_SAVED_EXIT_NODE_IP="$(read_tailscale_saved_exit_node_ip)"
+            fi
             echo "[helper] Inherited unfinished Tailscale Exit Node journal ($prior_exit); will restore on disconnect"
         fi
         return 0
@@ -333,25 +365,28 @@ pause_tailscale_exit_node_if_active() {
     fi
     TAILSCALE_EXIT_NODE_MANAGED=1
     TAILSCALE_SAVED_EXIT_NODE="$saved_exit"
+    TAILSCALE_SAVED_EXIT_NODE_IP="$(tailscale_ipv4_for_node "$status_json" "$saved_exit")"
     write_tailscale_state
     if run_tailscale set --exit-node= >/dev/null; then
         sleep 0.25
-        echo "[helper] Temporarily paused Tailscale Exit Node ($saved_exit) to prevent utun routing conflict; will restore on disconnect"
+        echo "[helper] Temporarily paused Tailscale Exit Node ($saved_exit, ip=${TAILSCALE_SAVED_EXIT_NODE_IP:-unknown}) to prevent utun routing conflict; will restore on disconnect"
     else
         TAILSCALE_EXIT_NODE_MANAGED=0
         TAILSCALE_SAVED_EXIT_NODE=""
+        TAILSCALE_SAVED_EXIT_NODE_IP=""
         clear_tailscale_state_if_idle
         echo "[helper] Warning: detected active Tailscale Exit Node ($saved_exit) but failed to pause (--exit-node=)"
     fi
 }
 
 restore_tailscale_exit_node() {
-    local saved_exit="$TAILSCALE_SAVED_EXIT_NODE" prefs_json live_exit
+    local saved_exit="$TAILSCALE_SAVED_EXIT_NODE" prefs_json live_exit status_json target
     if [ "$TAILSCALE_EXIT_NODE_MANAGED" -ne 1 ] || [ -z "$saved_exit" ]; then
         saved_exit="$(read_tailscale_saved_exit_node)"
         [ -n "$saved_exit" ] || return 0
         TAILSCALE_EXIT_NODE_MANAGED=1
         TAILSCALE_SAVED_EXIT_NODE="$saved_exit"
+        TAILSCALE_SAVED_EXIT_NODE_IP="$(read_tailscale_saved_exit_node_ip)"
     fi
     if ! find_tailscale_bin; then
         echo "[helper] Warning: Tailscale CLI missing during exit node restoration ($saved_exit); keeping journal"
@@ -362,17 +397,27 @@ restore_tailscale_exit_node() {
     if [ -n "$live_exit" ]; then
         TAILSCALE_EXIT_NODE_MANAGED=0
         TAILSCALE_SAVED_EXIT_NODE=""
+        TAILSCALE_SAVED_EXIT_NODE_IP=""
         clear_tailscale_state_if_idle
         echo "[helper] Tailscale Exit Node changed by user during session ($live_exit); preserving user choice"
         return 0
     fi
-    if run_tailscale set --exit-node="$saved_exit" >/dev/null; then
+    # Resolve the node again in case its address changed; fall back to the address saved at pause.
+    status_json="$(run_tailscale status --json || true)"
+    target="$(tailscale_ipv4_for_node "$status_json" "$saved_exit")"
+    [ -n "$target" ] || target="$TAILSCALE_SAVED_EXIT_NODE_IP"
+    if [ -z "$target" ]; then
+        echo "[helper] Warning: cannot find a Tailscale IP for exit node $saved_exit; keeping journal"
+        return 0
+    fi
+    if run_tailscale set --exit-node="$target" >/dev/null; then
         TAILSCALE_EXIT_NODE_MANAGED=0
         TAILSCALE_SAVED_EXIT_NODE=""
+        TAILSCALE_SAVED_EXIT_NODE_IP=""
         clear_tailscale_state_if_idle
-        echo "[helper] Restored Tailscale Exit Node (--exit-node=$saved_exit)"
+        echo "[helper] Restored Tailscale Exit Node $saved_exit (--exit-node=$target)"
     else
-        echo "[helper] Warning: failed to restore Tailscale Exit Node (--exit-node=$saved_exit); keeping journal"
+        echo "[helper] Warning: failed to restore Tailscale Exit Node $saved_exit (--exit-node=$target); keeping journal"
     fi
 }
 
