@@ -707,7 +707,7 @@ Implement B1 and B3 (B2 was done in 0.5): pool-generation tokens, stale-probe su
 
 ### Sprint 3: Routing and preference ownership
 
-**Status (2026-12-01):** C1, the minimal C2 fix, C3 and P3 implemented on `fix/sprint3-routing-tailscale`.
+**Status (2026-12-02):** C1, the minimal C2 fix, C3 and P3 implemented and verified on a Mac (PR #9).
 
 - **C1:** `::/1` and `8000::/1` are tracked separately (`ROUTES6_LOW_ADDED` and `ROUTES6_HIGH_ADDED`). `ipv6_readiness` fails verification when the physical network has IPv6 and either route is missing, or when a sample IPv6 lookup does not resolve to utun. Without IPv6 on the physical network it reports "n/a" instead of substituting utun as a pass. Both route states appear in the verification log line.
   - Deviation from the plan: readiness depends on whether the physical network has IPv6, not on `IPV6_TCP_ENABLED`. IPv6 is routed into utun even when hev does not carry IPv6 TCP, so those connections fail fast inside the tunnel instead of leaking out.
@@ -722,6 +722,11 @@ Implement B1 and B3 (B2 was done in 0.5): pool-generation tokens, stale-probe su
     - Cause: `debug prefs` reports the stable node ID (`ExitNodeID`), but `tailscale set --exit-node=` accepts only an IP or a MagicDNS name, so restoring by ID always failed.
     - Fix: `tailscale_ipv4_for_node` resolves the ID to the node's Tailscale IPv4 from `status --json`. That IP is journaled as `SAVED_EXIT_NODE_IP` (journal version 3). Restore resolves the ID again and falls back to the saved IP, so journals from older builds that hold only an ID are recovered too.
     - The fake CLI in the tests now rejects stable IDs, as the real one does.
+- **Mac verification (2026-12-02):**
+  - C1: route verification logged `v6 ok (::/1 + 8000::/1 -> utun12)` on an IPv6 network.
+  - C3: the leftover ID-only journal from the failed run was loaded at the next connect ("Loaded unfinished Tailscale journal … exit_node=nkHQsH8FRg11CNTRL"). The pause logged the resolved IP (`ip=100.118.221.71`), and the exit node came back after disconnect.
+  - P3: Check and Apply ran against the VPS.
+  - The before/after benchmarks were taken with the VPN off, over the Tailscale exit node. A WireGuard exit node only forwards packets and does not terminate TCP, so they do not measure the VPS BBR change. BBR comparisons need the VPN connected.
 - **P3:**
   - **Check:** reports congestion control, qdisc, the available algorithms, TCP buffer maximums and the kernel.
   - **Apply:** loads `tcp_bbr`, refuses with a clear reason if the kernel has no BBR, persists fq + bbr, 32 MB buffer maximums and the module load, then confirms that bbr + fq are actually active.
