@@ -61,10 +61,21 @@ physical_default() {
 
 ssh_worker_pids() { pgrep -f 'ssh .*-D 127\.0\.0\.1:' 2>/dev/null | tr '\n' ' ' | sed 's/ $//'; }
 
-# The VPS address, from the running OpenSSH workers ("user@host"), resolved to an IP.
+# The VPS address: the remote end of an SSH worker's TCP connection, or else OpenSSH's last
+# argument ("user@host") resolved to an IP.
 detect_vps() {
-    local host ip
-    host="$(ps -axo command= 2>/dev/null | awk '/ssh .*-D 127\.0\.0\.1:/ && !/awk/' | grep -oE '[^ ]+@[^ ]+' | head -1 | sed 's/.*@//')"
+    local pids host ip
+    pids="$(ssh_worker_pids | tr ' ' ',')"
+    [ -n "$pids" ] || return 1
+    ip="$(lsof -nP -a -p "$pids" -iTCP -sTCP:ESTABLISHED -F n 2>/dev/null | awk '
+        /^n.*->/ { peer = substr($0, index($0, "->") + 2)
+                   if (peer ~ /^(127\.|\[::1\])/) next
+                   sub(/:[0-9]+$/, "", peer); gsub(/[][]/, "", peer); print peer; exit }')"
+    if [ -n "$ip" ]; then
+        echo "$ip"
+        return 0
+    fi
+    host="$(ps -o command= -p "${pids%%,*}" 2>/dev/null | awk '{print $NF}' | sed 's/.*@//')"
     [ -n "$host" ] || return 1
     if echo "$host" | grep -qE '^[0-9.]+$|:'; then
         echo "$host"
@@ -210,6 +221,13 @@ cmd_leak() {
         "not host $VPS and not arp and not net fe80::/10 and not ip6 multicast and not net 224.0.0.0/4 and not host 255.255.255.255 and not (udp port 67 or udp port 68)" \
         >/dev/null 2>&1 &
     local tcpdump_pid=$!
+    # Which process owns each connection, to name the source of any leak.
+    (
+        while sudo -n kill -0 "$tcpdump_pid" 2>/dev/null; do
+            sudo -n lsof -nP -i -F pcn 2>/dev/null | awk '/^c/ {c = substr($0, 2)} /^n.*->/ {print c "\t" substr($0, 2)}'
+            sleep 3
+        done
+    ) > "$dir/sockets.txt" 2>/dev/null &
     sleep 2
 
     # Traffic that must all go through the tunnel: HTTPS, system DNS, IPv6 and ICMP.
@@ -257,10 +275,28 @@ cmd_leak() {
             n = split(a, parts, ".")
             return n == 5 ? parts[5] : "-"
         }
-        function lan(a) {
+        function lan(a,   p) {
+            if (a ~ /:/) { p = pfx64(a); return (p in onlink) }
             return a ~ /^(10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.)/
         }
-        BEGIN { n = split(locals, l, " "); for (i = 1; i <= n; i++) mine[l[i]] = 1 }
+        function grp(x) { x = tolower(x); sub(/^0+/, "", x); return x == "" ? "0" : x }
+        # The /64 network of an IPv6 address, so on-link neighbors (such as the router) count as LAN.
+        function pfx64(a,   d, hn, tn, h, t, g, i, k) {
+            d = index(a, "::")
+            if (d) {
+                hn = (d > 1) ? split(substr(a, 1, d - 1), h, ":") : 0
+                tn = (d + 2 <= length(a)) ? split(substr(a, d + 2), t, ":") : 0
+            } else { hn = split(a, h, ":"); tn = 0 }
+            k = 0
+            for (i = 1; i <= hn; i++) g[++k] = h[i]
+            for (i = 1; i <= 8 - hn - tn; i++) g[++k] = "0"
+            for (i = 1; i <= tn; i++) g[++k] = t[i]
+            return grp(g[1]) ":" grp(g[2]) ":" grp(g[3]) ":" grp(g[4])
+        }
+        BEGIN {
+            n = split(locals, l, " ")
+            for (i = 1; i <= n; i++) { mine[l[i]] = 1; if (l[i] ~ /:/ && l[i] !~ /^fe80/) onlink[pfx64(l[i])] = 1 }
+        }
         ($2 == "IP" || $2 == "IP6") && $4 == ">" {
             src = addr($3); dst = addr($5)
             if (!(src in mine)) next
@@ -280,11 +316,23 @@ cmd_leak() {
     lanpk="$(awk '$1 == "LAN" {s += $3} END {print s + 0}' "$dir/classified.txt")"
     info "captured $(sudo /usr/sbin/tcpdump -n -r "$pcap" 2>/dev/null | wc -l | tr -d ' ') non-SSH packets on $PHYS"
 
+    # Name the processes that had a connection to each leaked destination.
+    awk -F'\t' 'FILENAME == ARGV[1] { if (!($2 in owner)) owner[$2] = $1; next }
+        /^LEAK / {
+            split($0, f, " "); dst = f[2]; sub(/:[^:]*$/, "", dst)
+            who = ""
+            for (c in owner) if (index(c, "->" dst ":") || index(c, "->[" dst "]:")) { if (index(who, owner[c]) == 0) who = who (who ? ", " : "") owner[c] }
+            printf "        %s  %s packets  (%s)\n", f[2], f[3], who ? who : "process unknown"
+        }' "$dir/sockets.txt" "$dir/classified.txt" | sort -k2 -nr > "$dir/leaks.txt"
+
     if [ "$leaks" -eq 0 ]; then
         pass "no packets to the internet outside the SSH connection"
+    elif ! grep -qv -iE 'tailscale|IPNExtension' "$dir/leaks.txt"; then
+        warn "$leaks packet(s) left $PHYS from Tailscale's own connections (it binds to the physical interface); quit Tailscale for a clean result:"
+        head -15 "$dir/leaks.txt"
     else
         fail "$leaks packet(s) left $PHYS for the internet outside the tunnel; top destinations:"
-        awk '$1 == "LEAK" {print "        " $2 "  " $3 " packets"}' "$dir/classified.txt" | sort -k2 -nr | head -15
+        head -15 "$dir/leaks.txt"
     fi
     if [ "$landns" -eq 0 ]; then
         pass "no DNS queries to the LAN (router)"
@@ -312,6 +360,25 @@ wait_recovered() {
         [ $((now - start)) -ge "$max" ] && return 1
         sleep 2
     done
+}
+
+# still_up SECS: the tunnel still carries traffic SECS seconds later (the app did not give up).
+still_up() {
+    sleep "$1"
+    if [ -n "$(our_utun)" ] && trace 6 >/dev/null; then
+        pass "tunnel still up $1 s later"
+    else
+        fail "tunnel gone $1 s later; the app gave up after the repair (check its log)"
+    fi
+}
+
+# The helper run directory whose status is running:<utun>, if any.
+active_session() {
+    local d
+    for d in /var/run/swiftsshvpn/session-*; do
+        case "$(cat "$d/status" 2>/dev/null)" in running:*) echo "$d"; return 0;; esac
+    done
+    return 1
 }
 
 cmd_fault() {
@@ -345,11 +412,34 @@ cmd_fault() {
             info "killing hev-socks5-tunnel; the helper should repair the tunnel"
             local rules_before
             rules_before="$(pf_rule_count)"
+            local old_run t0 now stopped="" newrun="" back=""
+            old_run="$(active_session)"
+            t0="$(now_ms)"
             sudo pkill -9 -f "$HEV_PATTERN"
-            if secs="$(wait_recovered 120)"; then
-                pass "traffic recovered $secs s after hev was killed"
+            # Time each stage: the helper notices and cleans up, the app starts a new run, traffic flows.
+            while :; do
+                now="$(now_ms)"
+                if [ -z "$stopped" ] && [ "$(cat "$old_run/status" 2>/dev/null)" = "stopped" ]; then stopped=$((now - t0)); fi
+                if [ -z "$newrun" ]; then
+                    case "$(active_session)" in "" | "$old_run") ;; *) newrun=$((now - t0));; esac
+                fi
+                if [ -n "$newrun" ] && [ "$(route_if 8.8.8.8)" = "$(our_utun)" ] && trace 4 >/dev/null; then
+                    back=$(($(now_ms) - t0))
+                    break
+                fi
+                [ $((now - t0)) -ge 120000 ] && break
+                sleep 0.5
+            done
+            info "helper finished its cleanup after ${stopped:-?} ms; the app's new tunnel was up after ${newrun:-?} ms"
+            if [ -n "$back" ]; then
+                pass "traffic recovered $((back / 1000)) s after hev was killed"
+                still_up 10
             else
                 fail "no recovery within 120 s"
+            fi
+            if [ -n "$old_run" ]; then
+                info "end of the killed run's helper log:"
+                tail -12 "$old_run/helper.log" 2>/dev/null | sed 's/^/        /'
             fi
             [ "${rules_before:-0}" -gt 0 ] && info "kill switch rules before $rules_before, after $(pf_rule_count); run 'leak 90' during this fault to prove nothing escaped"
             ;;
@@ -357,16 +447,19 @@ cmd_fault() {
             local rules_before
             rules_before="$(pf_rule_count)"
             info "restarting the privileged helper daemon while the VPN is up"
+            local log=/var/log/swiftsshvpn-helper.log log_size
+            log_size="$(sudo stat -f %z "$log" 2>/dev/null || echo 0)"
             sudo launchctl kickstart -k "system/$HELPER_LABEL"
             sleep 3
             if secs="$(wait_recovered 60)"; then
                 pass "traffic flows $secs s after the helper restart"
+                still_up 10
             else
                 fail "traffic did not come back within 60 s of the helper restart"
             fi
             check "kill switch rules unchanged by the restart" "${rules_before:-0}" "$(pf_rule_count)"
-            info "helper log after the restart:"
-            sudo tail -8 /var/log/swiftsshvpn-helper.log | sed 's/^/        /'
+            info "helper daemon log since the restart:"
+            sudo tail -c +$((log_size + 1)) "$log" 2>/dev/null | tail -15 | sed 's/^/        /'
             ;;
         *)
             echo "usage: $0 fault <freeze-ssh|kill-hev|restart-helper>"
@@ -382,13 +475,16 @@ cmd_soak() {
     need_sudo
     need_vpn
     local csv="$HOME/Desktop/swiftsshvpn-soak-$(date +%Y%m%d-%H%M%S).csv"
-    echo "time,app_rss_mb,hev_rss_mb,ssh_workers,ssh_pids,app_fds,tunnel_up,pf_rules,trace_ms,egress" > "$csv"
+    echo "time,app_rss_mb,hev_rss_mb,ssh_workers,ssh_pids,app_fds,tunnel_up,pf_rules,trace_ms,egress,network" > "$csv"
     info "sampling every $interval s for $minutes min into $csv"
     info "use the Mac normally; also try sleep/wake and a Wi-Fi change during the run"
+    info "press Ctrl-C to stop early; the summary is still printed"
 
-    local i=0 end app hev rss_app rss_hev pids workers fds up rules t ms ip
+    local i=0 end app hev rss_app rss_hev pids workers fds up rules t ms ip net
+    SOAK_STOP=0
+    trap 'SOAK_STOP=1' INT
     end=$(($(date +%s) + minutes * 60))
-    while [ "$(date +%s)" -lt "$end" ]; do
+    while [ "$SOAK_STOP" -eq 0 ] && [ "$(date +%s)" -lt "$end" ]; do
         i=$((i + 1))
         app="$(pgrep -x SwiftSshVPN | head -1)"
         hev="$(pgrep -f "$HEV_PATTERN" | head -1)"
@@ -402,11 +498,13 @@ cmd_soak() {
         rules="$(pf_rule_count)"
         ms=""; ip=""
         if t="$(trace 8)"; then set -- $t; ms="$1"; ip="$2"; fi
-        echo "$(date +%H:%M:%S),${rss_app:-},${rss_hev:-},$workers,$(echo "$pids" | tr ' ' '/'),${fds:-},$up,${rules:-0},$ms,$ip" >> "$csv"
-        printf '%s  app %s MB  hev %s MB  workers %s  fds %s  tunnel %s  trace %s\n' \
-            "$(date +%H:%M:%S)" "${rss_app:--}" "${rss_hev:--}" "$workers" "${fds:--}" "$up" "${ms:-FAIL}"
-        sleep "$interval"
+        net="$(physical_default | awk '{print $2 "/" $1}')"
+        echo "$(date +%H:%M:%S),${rss_app:-},${rss_hev:-},$workers,$(echo "$pids" | tr ' ' '/'),${fds:-},$up,${rules:-0},$ms,$ip,$net" >> "$csv"
+        printf '%s  app %s MB  hev %s MB  workers %s  fds %s  tunnel %s  trace %s  %s\n' \
+            "$(date +%H:%M:%S)" "${rss_app:--}" "${rss_hev:--}" "$workers" "${fds:--}" "$up" "${ms:-FAIL}" "${net:-no network}"
+        [ "$SOAK_STOP" -eq 0 ] && sleep "$interval"
     done
+    trap - INT
 
     echo
     awk -F, 'NR == 1 {next}
@@ -419,9 +517,13 @@ cmd_soak() {
           if ($3 + 0 > hmax) hmax = $3 + 0
           if ($6 + 0 > fmax) fmax = $6 + 0
           if ($5 != prev && n > 1) changes++
-          prev = $5 }
+          prev = $5
+          if ($9 == "" && $7 == 1) { run++; if (run == 1) outages++; if (run > longest) longest = run } else run = 0
+          if ($11 != pnet && n > 1) netchanges++
+          pnet = $11 }
         END {
-          printf "INFO  %d samples, %d without traffic, %d with the tunnel down\n", n, fails, down
+          printf "INFO  %d samples, %d without traffic, %d with the tunnel down (VPN disconnected)\n", n, fails, down
+          printf "INFO  %d outage(s) with the tunnel up but no traffic, longest %d sample(s); %d network change(s)\n", outages, longest, netchanges
           printf "INFO  app memory %s -> %s MB (max %.1f); hev %s -> %s MB (max %.1f)\n", a0, a1, amax, h0, h1, hmax
           printf "INFO  app open files %s -> %s (max %d); SSH worker set changed %d times\n", f0, f1, fmax, changes
         }' "$csv"
@@ -486,6 +588,6 @@ case "$CMD" in
         ;;
 esac
 REPORT="$HOME/Desktop/swiftsshvpn-$CMD-$(date +%Y%m%d-%H%M%S).txt"
-exec > >(tee "$REPORT") 2>&1
+exec > >(trap '' INT; tee "$REPORT") 2>&1
 echo "SwiftSshVPN validation: $CMD $* · $(date) · macOS $(sw_vers -productVersion 2>/dev/null)"
 "cmd_$CMD" "$@"

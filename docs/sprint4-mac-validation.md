@@ -10,7 +10,7 @@ Most checks are automated by `Scripts/mac-validate.sh`:
 
 ## Setup
 
-1. Build and open the app from `main` (`./build-app.sh`, then open `build/SwiftSshVPN.app`). Quit any older copy first. If the app asks for an admin password on Connect, that is the helper re-authorizing the new build.
+1. Build and open the app from the branch under test (`./build-app.sh`, then open `build/SwiftSshVPN.app`). For the second round, that is `test/sprint4-mac-validation`, which carries the fixes. Quit any older copy first. If the app asks for an admin password on Connect, that is the helper being updated or re-authorizing the new build.
 2. Get the script:
    ```
    git fetch origin && git checkout test/sprint4-mac-validation
@@ -23,14 +23,14 @@ Most checks are automated by `Scripts/mac-validate.sh`:
 | Command | Run when | What it checks |
 |---|---|---|
 | `routes` | VPN connected | The VPS SSH route bypasses the tunnel. IPv4, IPv6 and DNS go through the tunnel. The LAN gateway stays on the physical interface. Tailscale addresses stay on Tailscale's interface. With the Kill Switch on, its PF rules allow the live tunnel. Exactly one hev process, SSH workers running, and traffic flowing. |
-| `leak [secs] [recovery]` | VPN connected | Captures the physical interface with `tcpdump` while generating HTTPS, DNS, IPv6 and ICMP traffic. Every outbound packet to the internet that is not SSH to the VPS is a leak, and DNS sent to the router is flagged. With `recovery`, it freezes the SSH workers for the middle third of the capture, so the capture also covers a repair. |
+| `leak [secs] [recovery]` | VPN connected | Captures the physical interface with `tcpdump` while generating HTTPS, DNS, IPv6 and ICMP traffic. Every outbound packet to the internet that is not SSH to the VPS is a leak, listed with the process that owned the connection when it can be found. DNS sent to the router is flagged. Traffic to on-link IPv6 neighbors counts as LAN. If every leaked packet belongs to Tailscale, the result is a warning rather than a failure. With `recovery`, it freezes the SSH workers for the middle third of the capture, so the capture also covers a repair. |
 | `fault freeze-ssh` | VPN connected | Freezes every SSH worker, so the tunnel looks blackholed. Expects bounded detection, new workers and traffic back. |
-| `fault kill-hev` | VPN connected | Kills `hev-socks5-tunnel`. Expects the helper to repair the tunnel. |
-| `fault restart-helper` | VPN connected | Restarts the privileged helper daemon. Expects traffic to keep flowing and the kill-switch rules to stay unchanged. |
-| `soak [minutes]` | VPN connected | Every 60 s: app and hev memory, the app's open files, the SSH worker set, tunnel state, and reachability with latency. Writes a CSV, then summarizes it. |
+| `fault kill-hev` | VPN connected | Kills `hev-socks5-tunnel`. Expects the helper to repair the tunnel, and that the tunnel is still up 10 s later. Times each stage: the helper's cleanup, the app's new tunnel, traffic back. Prints the end of the killed run's helper log. |
+| `fault restart-helper` | VPN connected | Restarts the privileged helper daemon. Expects traffic to keep flowing, the tunnel to still be up 10 s later, and the kill-switch rules to stay unchanged. Prints only the daemon log written since the restart. |
+| `soak [minutes]` | VPN connected | Every 60 s: app and hev memory, the app's open files, the SSH worker set, tunnel state, reachability with latency, and the physical network. Writes a CSV, then summarizes it: outages, longest outage, network changes. Ctrl-C stops early and still prints the summary. |
 | `cleanup` | After Disconnect | No utun, tunnel routes, VPS host route, kill-switch rules, hev or SSH workers left behind. Lists DNS per network service and the Tailscale exit node state, and checks that the internet works without the VPN. |
 
-If the script cannot find the VPS address, set it explicitly, for example `VPS_IP=138.2.31.190 Scripts/mac-validate.sh routes`.
+The script reads the VPS address from the SSH workers' own TCP connections. If it cannot, set the address explicitly, for example `VPS_IP=138.2.31.190 Scripts/mac-validate.sh routes`.
 
 ## Session 1: Recommended profile (about 20 minutes)
 
@@ -139,7 +139,38 @@ Record outcomes here, with the commit tested.
 
 | Date | Commit | Session | Result | Notes |
 |---|---|---|---|---|
-| | | 1 Recommended | | |
-| | | 2 Strict PF | | |
-| | | 3 Soak | | |
-| | | Tailscale user change | | |
+| 2026-12-02 | `b2552d7` | 1 Recommended | Partly passed | `freeze-ssh` recovered in 27 s with new workers. `kill-hev` recovered in 22 s. `cleanup` passed. `restart-helper` failed: the VPN disconnected (bug 2). `routes` and `leak` failures were the script's mistake (see script fixes). With that removed, 16 packets to two HTTPS hosts were left unattributed while Tailscale was running. Re-run with Tailscale quit. |
+| 2026-12-02 | `b2552d7` | 2 Strict PF | Passed after review | "17 rules", allowing the live tunnel. In `leak 120 recovery`, every flagged packet was SSH to the real VPS (the script's mistake) or ICMPv6 to the on-link router. Nothing else escaped during the forced recovery. `restart-helper` passed, rules unchanged. `cleanup` passed. |
+| 2026-12-02 | `b2552d7` | 3 Soak | Failed, stopped at ~85 min | Memory and open files were flat: app 206–230 MB, hev 17–45 MB, open files back to 160–260 after each outage. Two outages never recovered on their own, after a hotspot rejoin and after a switch to home Wi-Fi (bug 1). The summary was lost because Ctrl-C also stopped the report writer (fixed). |
+| | | Tailscale user change | Not run | |
+
+### First round findings (2026-12-02)
+
+**Bug 1: stale bypass routes after a network rejoin.**
+- At 13:45 the hotspot rejoined, and at 14:20 the Mac moved to home Wi-Fi. After both, every SSH reconnect failed at once with `Can't assign requested address`.
+  - The first outage lasted 3 minutes, until a manual reconnect.
+  - The second lasted 19 minutes, through a sleep, then failed over to a backup VPS that refused the connection.
+- The helper had rebuilt its routes at 14:20:25 for the new network. When macOS later re-applied an address with the same value, the VPS host route kept the old address object, and the helper saw no change to react to.
+- Fix: when a reconnect or fresh worker fails this way, the app asks the helper (`refresh_routes`) to delete and re-add its bypass routes and DNS bindings. It asks at most every 10 s.
+
+**Bug 2: only one helper repair per connection.**
+- `kill-hev` used the only repair, so the helper restart 8 s later disconnected the VPN.
+- Repairs now share a budget of 3 per 10 minutes.
+
+**Script fixes.**
+- The VPS address came from the first `@` argument on the SSH command line, which was not the destination. As a result, `routes` reported "VPS SSH traffic bypasses the tunnel" as failed, and `leak` counted the real SSH packets as leaks. The address now comes from the SSH workers' TCP connections.
+- ICMPv6 to the router's global address (the same /64 as the Mac) counted as a leak; on-link neighbors now count as LAN.
+- `restart-helper` printed old helper-log lines from earlier builds, so the "rejected … peer code identity" lines were not from this test.
+- The soak now survives Ctrl-C.
+
+**Still open.**
+- `kill-hev` took 22 s from the kill to the repair starting, while a helper restart is repaired in 1–3 s. The new stage timings in `fault kill-hev` will show whether the helper's cleanup or the app's detection takes the time.
+
+### Second round: what to run
+
+Build from `test/sprint4-mac-validation`. The app asks for an admin password once to update the helper (protocol 10). Then:
+
+1. **Session 1** in full, with Tailscale quit. `fault kill-hev` and `fault restart-helper` should now both pass, including "tunnel still up 10 s later".
+2. **Session 2**: `routes` and `leak 120 recovery`. Both should now pass outright.
+3. **Session 3** with at least one hotspot ⇄ Wi-Fi switch. After each switch, the app log should show "Asked the helper to rebuild bypass routes" and then "route rebuild requested by the app", and traffic should come back within about 30 s without a manual reconnect.
+4. The **Tailscale user-change check**.

@@ -504,6 +504,32 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertFalse(VPNManager.isLocalNetworkFault("OpenSSH exited with status 255"))
     }
 
+    func testRouteRefreshRequestsAreSpacedOut() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertTrue(VPNManager.routeRefreshDue(lastRequestAt: nil, now: t0))
+        XCTAssertFalse(VPNManager.routeRefreshDue(lastRequestAt: t0, now: t0.addingTimeInterval(3)))
+        XCTAssertTrue(VPNManager.routeRefreshDue(
+            lastRequestAt: t0,
+            now: t0.addingTimeInterval(VPNManager.routeRefreshMinInterval)
+        ))
+    }
+
+    func testHelperRepairBudgetAllowsBackToBackFaultsButStopsALoop() {
+        // Mac validation: a hev kill and a helper restart 8 s apart must both be repaired.
+        var budget = VPNManager.makeHelperRepairBudget()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertTrue(budget.canEscalate(now: t0))
+        budget.recordEscalation(now: t0)
+        XCTAssertTrue(budget.canEscalate(now: t0.addingTimeInterval(8)))
+        budget.recordEscalation(now: t0.addingTimeInterval(8))
+        XCTAssertTrue(budget.canEscalate(now: t0.addingTimeInterval(20)))
+        budget.recordEscalation(now: t0.addingTimeInterval(20))
+        // A fourth failure inside ten minutes is a crash loop: disconnect instead.
+        XCTAssertFalse(budget.canEscalate(now: t0.addingTimeInterval(60)))
+        // Later in a long session, repairs are available again.
+        XCTAssertTrue(budget.canEscalate(now: t0.addingTimeInterval(700)))
+    }
+
     func testPoolProbeCurrencyRequiresSameAttemptEpochAndMaintainableState() {
         let attempt = UUID()
         XCTAssertTrue(VPNManager.isPoolProbeCurrent(capturedAttemptId: attempt, capturedEpoch: 4, currentAttemptId: attempt, currentEpoch: 4, canMaintain: true))

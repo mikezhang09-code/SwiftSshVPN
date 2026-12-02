@@ -351,8 +351,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private var consecutiveAllQuarantinedTicks = 0
     private var isProbingPoolLiveness = false
     private var poolEscalationBudget = PoolEscalationBudget()
-    /// Number of component-local HEV/helper repairs attempted during the current connection attempt.
-    private var helperRepairsAttempted = 0
+    /// Component-local HEV/helper repairs allowed per time window, so a long session survives
+    /// more than one helper or hev failure while a crash loop still ends in a disconnect.
+    private var helperRepairBudget = VPNManager.makeHelperRepairBudget()
+    /// When the app last asked the helper to rebuild its bypass routes.
+    private var lastRouteRefreshRequestAt: Date?
     private var isRepairingHelper = false
     private var throughputTimer: Timer?
     private var lastSampledTx: UInt64 = 0
@@ -777,7 +780,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         consecutiveAllQuarantinedTicks = 0
         isProbingPoolLiveness = false
         poolEscalationBudget.reset()
-        helperRepairsAttempted = 0
+        helperRepairBudget.reset()
+        lastRouteRefreshRequestAt = nil
         isRepairingHelper = false
         isRefreshingPool = false
         if case .error(let message) = nextState {
@@ -1305,6 +1309,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     self.appendLog("[ssh] fresh workers failed (\(error.localizedDescription)); keeping existing workers")
                     if ownsEpisode { self.endRecoveryEpisode("kept_existing_workers") }
                     self.ensurePoolCapacity(config: config, attemptId: attemptId)
+                    if Self.isLocalNetworkFault(error.localizedDescription) {
+                        await self.requestHelperRouteRefreshIfDue(reason: "fresh SSH workers could not get a source address")
+                    }
                 }
                 return
             }
@@ -1691,6 +1698,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                             retryNumber: retryIdx
                         )
                         self.appendLog("[ssh] Local network not ready (no usable source address); retrying without counting toward failover")
+                        await self.requestHelperRouteRefreshIfDue(reason: "SSH reconnect could not get a source address")
                         continue
                     }
                     serverAttributableFailures += 1
@@ -1709,13 +1717,37 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
     }
 
-    /// Rebuilds the CSSH session behind the live transport, using the same backoff ladder and
-    /// failover policy as the OpenSSH pool.
-    ///
-    /// Unlike the pool, the local listeners are rebound rather than kept up: `TunnelTransport`
-    /// holds a specific `SocketSession`, so a replacement session requires new proxy servers on
-    /// the same ports. A helper-managed utun stays running throughout and reconnects to the SOCKS
-    /// listener once it is back.
+    nonisolated static func makeHelperRepairBudget() -> PoolEscalationBudget {
+        PoolEscalationBudget(cooldownSeconds: 0, windowSeconds: 600, maxEscalationsInWindow: 3)
+    }
+
+    /// Minimum spacing between route rebuild requests to the helper.
+    nonisolated static let routeRefreshMinInterval: TimeInterval = 10
+
+    nonisolated static func routeRefreshDue(lastRequestAt: Date?, now: Date) -> Bool {
+        guard let lastRequestAt else { return true }
+        return now.timeIntervalSince(lastRequestAt) >= routeRefreshMinInterval
+    }
+
+    /// SSH failing with EADDRNOTAVAIL while the network is up usually means the VPS bypass
+    /// route still points at an address object macOS replaced when the interface rejoined,
+    /// even though the address looks the same. Deleting and re-adding the routes fixes it,
+    /// which the helper does on request. Throttled, because a network that really has no
+    /// address yet fails the same way.
+    private func requestHelperRouteRefreshIfDue(reason: String) async {
+        guard let helper = tunnelHelper else { return }
+        let now = Date()
+        guard Self.routeRefreshDue(lastRequestAt: lastRouteRefreshRequestAt, now: now) else { return }
+        lastRouteRefreshRequestAt = now
+        if let error = await helper.requestRouteRefresh() {
+            appendLog("[helper] Route rebuild request failed: \(error)")
+            recordEvent(category: .helper, eventName: "route_refresh_failed", reasonCode: "helper_error", detail: error)
+        } else {
+            appendLog("[helper] Asked the helper to rebuild bypass routes (\(reason))")
+            recordEvent(category: .helper, eventName: "route_refresh_requested", reasonCode: "address_not_available", detail: reason)
+        }
+    }
+
     /// True for connection errors caused by this Mac's own network state rather than the
     /// server: the source address went away (EADDRNOTAVAIL), typically while Wi-Fi or a
     /// hotspot rejoins and before routes are rebuilt.
@@ -1749,6 +1781,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         return .networkFailure
     }
 
+    /// Rebuilds the CSSH session behind the live transport, using the same backoff ladder and
+    /// failover policy as the OpenSSH pool.
+    ///
+    /// Unlike the pool, the local listeners are rebound rather than kept up: `TunnelTransport`
+    /// holds a specific `SocketSession`, so a replacement session requires new proxy servers on
+    /// the same ports. A helper-managed utun stays running throughout and reconnects to the SOCKS
+    /// listener once it is back.
     private func startLibsshReconnectLoop(config: SshTargetConfig, attemptId: UUID) {
         guard !isReconnecting else { return }
         isReconnecting = true
@@ -1856,6 +1895,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
                     if Self.isLocalNetworkFault(reason) {
                         self.appendLog("[CSSH] Local network not ready (no usable source address); retrying without counting toward failover")
+                        await self.requestHelperRouteRefreshIfDue(reason: "CSSH reconnect could not get a source address")
                         continue
                     }
                     serverAttributableFailures += 1
@@ -2285,8 +2325,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     return
                 }
                 let hasHealthyTransport = (self.openSshPool?.count ?? 0) > 0 || self.isLibsshTransportActive
-                if hasHealthyTransport, self.helperRepairsAttempted < 1, !self.isRepairingHelper {
-                    self.helperRepairsAttempted += 1
+                if hasHealthyTransport, !self.isRepairingHelper, self.helperRepairBudget.canEscalate() {
+                    self.helperRepairBudget.recordEscalation()
                     self.appendLog("[helper] Tunnel helper stopped unexpectedly (\(status)); attempting component-local utun recovery...")
                     await self.restartTunnelHelperOnly(profile: profile, remoteIP: remoteIP, attemptId: attemptId)
                     return

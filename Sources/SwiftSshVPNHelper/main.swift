@@ -880,6 +880,16 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
             }
         }
 
+    case "refresh_routes":
+        // Asks the running vpn-helper.sh to rebuild its bypass routes and DNS bindings on the
+        // current network. Only the run the client names may be refreshed.
+        guard let session = state.currentSession(requestedRunId: req.runId),
+              HelperRunOwnership.routeRefreshAllowed(requestedRunId: req.runId, activeRunId: session.runId) else {
+            return HelperControlResponse(ok: false, error: "No active run \(req.runId ?? "(none)") to refresh", runId: req.runId, status: "stopped")
+        }
+        FileManager.default.createFile(atPath: "\(session.runDir)/refresh_routes", contents: Data())
+        return HelperControlResponse(ok: true, runId: session.runId, status: "refresh_requested")
+
     default:
         return HelperControlResponse(ok: false, error: "Unsupported helper command")
     }

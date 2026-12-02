@@ -740,7 +740,7 @@ Implement C1 and C3, plus the minimal C2 fix. Test IPv6 route matrices, Tailscal
 
 Implement D1–D4, run the integration matrix, compare performance against the Sprint 0 baseline, perform packet-leakage checks, and conduct an extended soak.
 
-**Status (2026-12-02):** D1–D4 implemented on `feat/sprint4-observability` (PR #10) and partly verified on a Mac (below). The integration matrix, packet checks and soak are still to run on a Mac. The procedure is in [sprint4-mac-validation.md](sprint4-mac-validation.md), automated by `Scripts/mac-validate.sh`.
+**Status (2026-12-02):** D1–D4 merged (PR #10) and partly verified on a Mac (below). The first round of the integration matrix, packet checks and soak ran on a Mac and found two bugs, fixed on PR #11. A second round is needed to confirm the fixes and finish the soak. The procedure is in [sprint4-mac-validation.md](sprint4-mac-validation.md), automated by `Scripts/mac-validate.sh`.
 
 - **D1:**
   - `TunnelHelperClient` exposes `diagnosticsRunId` (kept after stop, so late events still name the run) and `systemKillSwitchStatus`. Both are lock-protected reads.
@@ -772,6 +772,10 @@ Implement D1–D4, run the integration matrix, compare performance against the S
   - The support bundle `runtime` section was present: helper run ID, pool epoch 3, two worker generations, `systemKillSwitch: not_requested`.
   - Tailscale peers stayed reachable with the Recommended profile.
   - **Found:** the System Kill Switch (Strict PF) blocks all Tailscale traffic: tailnet packets on Tailscale's utun, and its encrypted transport on the physical interface. Planned as a separate change: an allowance for Tailscale's traffic, timestamps in the helper log, and re-authorizing a rebuilt app at launch when the helper still has an active run.
+- **Mac validation, first round (2026-12-02, build from `b2552d7`):** sessions 1–3 of [sprint4-mac-validation.md](sprint4-mac-validation.md) ran. Details and per-session results are in that document. Two app bugs were found and fixed on PR #11:
+  - **Stale bypass routes after a network rejoin.** After an iPhone hotspot rejoin, and after a switch to home Wi-Fi, every SSH reconnect failed with `Can't assign requested address` (EADDRNOTAVAIL). The first case lasted 3 minutes, until a manual reconnect. The second lasted 19 minutes and never recovered. The helper only rebuilds routes when the interface, gateway or address value changes. When macOS replaces the address with the same value, the VPS host route keeps pointing at the old address object. Fix: a `refresh_routes` helper command (protocol 10). The app sends it, at most every 10 s, when a reconnect or fresh worker fails with EADDRNOTAVAIL. `vpn-helper.sh` then deletes and re-adds its bypass routes and DNS bindings even if nothing looks changed.
+  - **Only one helper repair per connection.** `kill-hev` used the only repair, so a helper restart 8 s later disconnected the VPN. Helper repairs now share a budget of 3 per 10 minutes, so a long session survives several faults but a crash loop still ends in a disconnect.
+  - The script's own false failures are fixed as well. It took the VPS address from the wrong `@` argument, so every SSH packet counted as a leak. It counted ICMPv6 to the on-link router as a leak. It printed stale helper-log lines.
 
 ## Review evidence and limitations
 

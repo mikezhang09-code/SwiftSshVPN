@@ -16,6 +16,9 @@ STATUS_FILE="$CONTROL_DIR/status"
 LOG_FILE="$CONTROL_DIR/helper.log"
 CONFIG_FILE="$CONTROL_DIR/hev.yml"
 STOP_FILE="$CONTROL_DIR/stop"
+# The app touches this (helper `refresh_routes` command) when SSH gets EADDRNOTAVAIL: the bypass
+# routes then point at an address object macOS has replaced, even if the address looks unchanged.
+REFRESH_FILE="$CONTROL_DIR/refresh_routes"
 
 exec >"$LOG_FILE" 2>&1
 
@@ -977,6 +980,7 @@ echo "[helper] VPN active on $UTUN_IF"
 
 # Watchdog: exit cleanly on stop/app exit/hev exit, and refresh bypass/DNS on network switches
 NET_CHECK_TICKS=0
+FORCE_NET_REFRESH=0
 while true; do
     if [ -f "$STOP_FILE" ]; then
         echo "[helper] stop requested"
@@ -991,15 +995,26 @@ while true; do
         break
     fi
 
+    if [ -f "$REFRESH_FILE" ]; then
+        rm -f "$REFRESH_FILE"
+        FORCE_NET_REFRESH=1
+        NET_CHECK_TICKS=8
+    fi
+
     NET_CHECK_TICKS=$((NET_CHECK_TICKS + 1))
     if [ "$NET_CHECK_TICKS" -ge 8 ]; then
         NET_CHECK_TICKS=0
         resolve_physical_network
         # An empty CUR_ADDR means the interface has no address yet (mid-rejoin); wait for it
-        # rather than treating it as a change.
+        # rather than treating it as a change. A requested refresh also waits for an address.
         if [ -n "$CUR_IFACE" ] && [ -n "$CUR_GATEWAY" ] && [ -n "$CUR_ADDR" ] && \
-           { [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ] || [ "$CUR_ADDR" != "$IFACE_ADDR" ]; }; then
-            echo "[helper] network changed ($IFACE/$GATEWAY addr=${IFACE_ADDR:-none} -> $CUR_IFACE/$CUR_GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
+           { [ "$FORCE_NET_REFRESH" -eq 1 ] || [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ] || [ "$CUR_ADDR" != "$IFACE_ADDR" ]; }; then
+            if [ "$FORCE_NET_REFRESH" -eq 1 ] && [ "$CUR_IFACE" = "$IFACE" ] && [ "$CUR_GATEWAY" = "$GATEWAY" ] && [ "$CUR_ADDR" = "$IFACE_ADDR" ]; then
+                echo "[helper] route rebuild requested by the app ($IFACE/$GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
+            else
+                echo "[helper] network changed ($IFACE/$GATEWAY addr=${IFACE_ADDR:-none} -> $CUR_IFACE/$CUR_GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
+            fi
+            FORCE_NET_REFRESH=0
             # Switch the VPS host route first so SSH packets never loop into utun while bulk routes refresh
             switch_vps_bypass_route "$CUR_IFACE" "$CUR_GATEWAY" "$CUR_GATEWAY6"
             remove_physical_bindings "keep_vps"

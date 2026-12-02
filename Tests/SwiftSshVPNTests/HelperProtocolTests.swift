@@ -28,6 +28,15 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertFalse(HelperRunOwnership.stopShouldProceed(requestedRunId: "", activeRunId: "run-B"))
     }
 
+    func testRouteRefreshMustNameTheActiveRun() {
+        XCTAssertTrue(HelperRunOwnership.routeRefreshAllowed(requestedRunId: "run-B", activeRunId: "run-B"))
+        XCTAssertFalse(HelperRunOwnership.routeRefreshAllowed(requestedRunId: "run-A", activeRunId: "run-B"))
+        XCTAssertFalse(HelperRunOwnership.routeRefreshAllowed(requestedRunId: "run-A", activeRunId: nil))
+        // Unlike poll, an unscoped refresh is refused so a stale client cannot disturb run B.
+        XCTAssertFalse(HelperRunOwnership.routeRefreshAllowed(requestedRunId: nil, activeRunId: "run-B"))
+        XCTAssertFalse(HelperRunOwnership.routeRefreshAllowed(requestedRunId: "", activeRunId: "run-B"))
+    }
+
     func testKillSwitchChangeRequiresOwningRun() {
         // Blocking: only the active run.
         XCTAssertTrue(HelperRunOwnership.killSwitchChangeAllowed(block: true, requestedRunId: "B", activeRunId: "B", pfOwnerRunId: "B"))
