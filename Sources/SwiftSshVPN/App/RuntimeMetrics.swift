@@ -295,6 +295,59 @@ enum OpenSshErrorClassifier {
     }
 }
 
+/// TCP tuning reported by the VPS (`VPNManager.vpsTcpStateCommand`). Only the SSH connection
+/// between the Mac and the VPS sees loss, so its congestion control sets throughput on long or
+/// lossy paths.
+struct VpsTcpTuningState: Equatable, Sendable {
+    var congestionControl: String?
+    var qdisc: String?
+    var available: [String] = []
+    var rmemMax: Int?
+    var wmemMax: Int?
+    var kernel: String?
+    var error: String?
+
+    var isTuned: Bool { congestionControl == "bbr" && qdisc == "fq" }
+    var bbrAvailable: Bool { available.contains("bbr") }
+    var hasData: Bool { congestionControl != nil || error != nil }
+
+    static func parse(_ output: String) -> VpsTcpTuningState {
+        var state = VpsTcpTuningState()
+        func nonEmpty(_ s: Substring) -> String? {
+            let t = s.trimmingCharacters(in: .whitespaces)
+            return t.isEmpty ? nil : t
+        }
+        func maxField(_ s: Substring) -> Int? {
+            s.split(whereSeparator: { $0 == " " || $0 == "\t" }).last.flatMap { Int($0) }
+        }
+        for line in output.split(whereSeparator: \.isNewline) {
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = line[..<eq]
+            let value = line[line.index(after: eq)...]
+            switch key {
+            case "cc": state.congestionControl = nonEmpty(value)
+            case "qdisc": state.qdisc = nonEmpty(value)
+            case "avail": state.available = value.split(separator: " ").map(String.init)
+            case "rmem": state.rmemMax = maxField(value)
+            case "wmem": state.wmemMax = maxField(value)
+            case "kernel": state.kernel = nonEmpty(value)
+            case "error": state.error = nonEmpty(value)
+            default: break
+            }
+        }
+        return state
+    }
+
+    var summary: String {
+        func mb(_ v: Int?) -> String { v.map { "\($0 / 1_048_576) MB" } ?? "?" }
+        var parts = ["\(congestionControl ?? "?") + \(qdisc ?? "?")"]
+        if !available.isEmpty { parts.append("available: \(available.joined(separator: " "))") }
+        parts.append("TCP buffer max \(mb(rmemMax)) rx / \(mb(wmemMax)) tx")
+        if let kernel { parts.append("kernel \(kernel)") }
+        return parts.joined(separator: " · ")
+    }
+}
+
 /// One run of the Diagnostics throughput benchmark. Runs over the SOCKS tunnel when the VPN
 /// is up and over the system network otherwise, so the two can be compared directly.
 struct ThroughputBenchmarkResult: Identifiable, Equatable, Sendable {
