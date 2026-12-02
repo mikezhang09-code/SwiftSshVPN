@@ -740,7 +740,7 @@ Implement C1 and C3, plus the minimal C2 fix. Test IPv6 route matrices, Tailscal
 
 Implement D1–D4, run the integration matrix, compare performance against the Sprint 0 baseline, perform packet-leakage checks, and conduct an extended soak.
 
-**Status (2026-12-02):** D1–D4 implemented on `feat/sprint4-observability` (PR #10) and partly verified on a Mac (below). The integration matrix, packet checks and soak are still to run on a Mac.
+**Status (2026-12-02):** D1–D4 implemented on `feat/sprint4-observability` (PR #10) and partly verified on a Mac (below). The integration matrix, packet checks and soak are still to run on a Mac. The procedure is in [sprint4-mac-validation.md](sprint4-mac-validation.md), automated by `Scripts/mac-validate.sh`.
 
 - **D1:**
   - `TunnelHelperClient` exposes `diagnosticsRunId` (kept after stop, so late events still name the run) and `systemKillSwitchStatus`. Both are lock-protected reads.
