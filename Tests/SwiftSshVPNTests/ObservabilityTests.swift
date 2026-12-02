@@ -265,19 +265,22 @@ private final class LocalHttpTestServer: @unchecked Sendable {
     var requests: [String] { lock.withLock { log } }
 
     init() throws {
-        listener = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        guard listener >= 0 else { throw POSIXError(.EIO) }
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
         var one: Int32 = 1
-        _ = Darwin.setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
         var addr = Self.loopback(port: 0)
         let bound = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard bound == 0, Darwin.listen(listener, 16) == 0 else { throw POSIXError(.EADDRINUSE) }
-        port = Self.localPort(of: listener)
-        let fd = listener
+        guard bound == 0, Darwin.listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            throw POSIXError(.EADDRINUSE)
+        }
+        listener = fd
+        port = Self.localPort(of: fd)
         Thread.detachNewThread { [weak self] in
             while true {
                 let client = Darwin.accept(fd, nil, nil)
