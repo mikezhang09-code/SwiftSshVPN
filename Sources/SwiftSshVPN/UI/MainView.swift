@@ -36,6 +36,8 @@ struct MainView: View {
     @State private var detailTab: DetailTab = .logs
     @State private var logsCopied = false
     @State private var customWebsiteHost = ""
+    /// Lives here, not in `PortForwardsView`, because that tab is only mounted while selected.
+    @State private var portForwardDraft = PortForwardDraft()
 
     var body: some View {
         NavigationSplitView {
@@ -134,7 +136,7 @@ struct MainView: View {
                     } else if detailTab == .diagnostics {
                         diagnosticsPanel
                     } else if detailTab == .forwards {
-                        PortForwardsView(store: store, vpn: vpn)
+                        PortForwardsView(store: store, vpn: vpn, draft: $portForwardDraft)
                     }
 
                     SocksBrowserView(
@@ -492,7 +494,7 @@ struct MainView: View {
                 .font(.caption)
                 .disabled(vpn.isRunningBenchmark)
             }
-            Text("Runs \(vpn.diagnosticsRouteDescription). Measures egress IP, latency, a 10 MB download and a 2 MB upload against speed.cloudflare.com. Disconnect the VPN to measure another route.")
+            Text("Runs \(vpn.diagnosticsRouteDescription). Measures egress IP, then \(VPNManager.benchmarkRounds) rounds of latency, a 10 MB download and a 2 MB upload against speed.cloudflare.com (median shown, range in brackets). Through the VPN it also times opening a tunnel stream. Disconnect the VPN to measure another route.")
                 .font(.caption2)
                 .foregroundColor(.secondary)
             ForEach(vpn.benchmarkHistory) { item in
@@ -525,7 +527,8 @@ struct MainView: View {
     private func benchmarkMetrics(_ item: ThroughputBenchmarkResult) -> String {
         if let error = item.error { return error }
         func mbps(_ v: Double?) -> String { v.map { String(format: "%.1f", $0) } ?? "–" }
-        let latency = item.latencyMs.map { "\($0)ms" } ?? "–"
+        var latency = item.latencyMs.map { "\($0)ms" } ?? "–"
+        if let open = item.tunnelOpenMs { latency += " (open \(open)ms)" }
         let egress = item.egressIP.map { ip in item.colo.map { "\(ip) \($0)" } ?? ip } ?? "–"
         return "↓\(mbps(item.downloadMbps)) ↑\(mbps(item.uploadMbps)) Mbps · \(latency) · \(egress)"
     }
@@ -973,13 +976,31 @@ struct HostKeyVerifySheet: View {
     }
 }
 
+/// The "Add Forward" fields of the Port Forwards tab. Kept by `MainView` so values typed but
+/// not yet added survive switching tabs.
+struct PortForwardDraft: Equatable {
+    var localPort = 18080
+    var remoteHost = "api.ipify.org"
+    var remotePort = 80
+
+    var trimmedHost: String {
+        remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var isValid: Bool {
+        !trimmedHost.isEmpty && (1...65535).contains(localPort) && (1...65535).contains(remotePort)
+    }
+
+    func makeRule() -> PortForwardRule? {
+        guard isValid else { return nil }
+        return PortForwardRule(localPort: localPort, remoteHost: trimmedHost, remotePort: remotePort, enabled: true)
+    }
+}
+
 struct PortForwardsView: View {
     @ObservedObject var store: ProfileStore
     @ObservedObject var vpn: VPNManager
-
-    @State private var localPort = 18080
-    @State private var remoteHost = "api.ipify.org"
-    @State private var remotePort = 80
+    @Binding var draft: PortForwardDraft
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -987,33 +1008,27 @@ struct PortForwardsView: View {
                 HStack(spacing: 8) {
                     Text("Local -L:")
                         .font(.caption.bold())
-                    TextField("Local Port", value: $localPort, format: .number)
+                    TextField("Local Port", value: $draft.localPort, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 80)
                     Text("→")
-                    TextField("Remote Host", text: $remoteHost)
+                    TextField("Remote Host", text: $draft.remoteHost)
                         .textFieldStyle(.roundedBorder)
                     Text(":")
-                    TextField("Remote Port", value: $remotePort, format: .number)
+                    TextField("Remote Port", value: $draft.remotePort, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 75)
                     Button("Add Forward") {
+                        guard let rule = draft.makeRule() else { return }
                         var updated = profile
-                        updated.portForwards.append(
-                            PortForwardRule(
-                                localPort: localPort,
-                                remoteHost: remoteHost.trimmingCharacters(in: .whitespacesAndNewlines),
-                                remotePort: remotePort,
-                                enabled: true
-                            )
-                        )
+                        updated.portForwards.append(rule)
                         store.upsert(updated)
                         if vpn.state.isConnected {
                             vpn.syncPortForwards(updated.portForwards)
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || localPort <= 0 || remotePort <= 0)
+                    .disabled(!draft.isValid)
                 }
 
                 if profile.portForwards.isEmpty {

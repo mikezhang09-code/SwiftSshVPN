@@ -740,6 +740,30 @@ Implement C1 and C3, plus the minimal C2 fix. Test IPv6 route matrices, Tailscal
 
 Implement D1–D4, run the integration matrix, compare performance against the Sprint 0 baseline, perform packet-leakage checks, and conduct an extended soak.
 
+**Status (2026-12-02):** D1–D4 implemented on `feat/sprint4-observability`. The integration matrix, packet checks and soak are still to run on a Mac.
+
+- **D1:**
+  - `TunnelHelperClient` exposes `diagnosticsRunId` (kept after stop, so late events still name the run) and `systemKillSwitchStatus`. Both are lock-protected reads.
+  - Every `ConnectionEvent` now carries `helperRunId` and a new `recoveryEpisodeId`.
+  - An episode opens at the reconnect loops, pool refresh, pool escalation and helper repair. Later stages of the same repair reuse it, for example a refresh that escalates to a reconnect. It closes with an outcome: `recovered`, `refreshed`, `kept_existing_workers`, `abandoned`, `failed` or `stopped`.
+  - `disconnects` was never incremented before. It now counts once per outage: when the state leaves `connected` for `reconnecting` or `error`. User disconnects are not counted, and repeated callbacks cannot count twice.
+  - Stale worker exits, prompts, helper stops and pool probes are recorded as `stale_callback_ignored` / `pool_probe_stale` events, with the identity they carried.
+  - Support bundles gain a `runtime` section with these fields, and no credentials: attempt, helper run, PF status, pool epoch, worker generations, open episode, escalation budget.
+- **D2:** already in place since Sprint 2 (retired workers drain by their own leases). A test now confirms that an unrelated flow on a fresh worker does not delay the drain, and that an idle retired port is forgotten immediately.
+- **D3:**
+  - Website checks report the failed stage: DNS, connect, TLS, timeout, tunnel (SOCKS) or HTTP.
+  - Successful checks report per-stage timings from `URLSessionTaskMetrics`.
+  - A HEAD rejected with 405/501 is retried once as a bounded GET (`Range: bytes=0-0`, body never read).
+  - Redirects are reported with their target and not followed.
+  - A loopback HTTP server in the tests covers status, HEAD fallback, redirect, timeout and refused connections.
+- **D4:**
+  - The Port Forward "Add" fields (`PortForwardDraft`) are owned by `MainView`, so values typed but not yet added survive tab switches.
+  - The browser tab stays mounted, as before.
+  - Equal metric snapshots compare equal, so the sampler skips publishing them.
+- **Benchmark (from Sprint 3 testing):**
+  - Each benchmark runs 3 rounds and reports the median download and upload with the range, and the best latency.
+  - Through the VPN it also reports "tunnel open": the best time to open a stream through SOCKS → SSH → VPS → Cloudflare. A request latency well above the tunnel open time points to delay inside the tunnel's data path rather than distance. This was prompted by the 40–100 ms extra latency seen against a Tailscale exit node on the same VPS.
+
 ## Review evidence and limitations
 
 Reviewed history through `c8f67a6`, including:

@@ -39,7 +39,21 @@ final class TunnelHelperClient: @unchecked Sendable {
     private var monitorTask: Task<Void, Never>?
     private var stopping = false
     private var activeRunId: String?
+    /// The run this client started most recently. Kept after stop so late events and support
+    /// bundles can still name the run they belonged to.
+    private var lastRunId: String?
+    private var pfStatus: SystemKillSwitchStatus = .notRequested
     private(set) var tailscaleExitNodePausedOnStart = false
+
+    /// The helper run this client owns, or the one it owned last. Safe to read from any thread.
+    var diagnosticsRunId: String? {
+        lock.withLock { activeRunId ?? lastRunId }
+    }
+
+    /// What this client last asked of the system (PF) kill switch and how the helper answered.
+    var systemKillSwitchStatus: SystemKillSwitchStatus {
+        lock.withLock { pfStatus }
+    }
 
     var onLog: ((String) -> Void)?
     var onUnexpectedStop: ((String) -> Void)?
@@ -261,6 +275,8 @@ final class TunnelHelperClient: @unchecked Sendable {
         lock.withLock {
             stopping = false
             activeRunId = runId
+            lastRunId = runId
+            pfStatus = enableSystemKillSwitch ? .requestedAtStart : .notRequested
         }
         if !Self.daemonStatus().isReady {
             onLog?("[helper] Installing/updating privileged LaunchDaemon helper (one-time admin prompt)...")
@@ -312,6 +328,9 @@ final class TunnelHelperClient: @unchecked Sendable {
             if let text = poll.status?.trimmingCharacters(in: .whitespacesAndNewlines) {
                 if text.hasPrefix("running:") {
                     let iface = String(text.dropFirst("running:".count))
+                    if enableSystemKillSwitch {
+                        lock.withLock { pfStatus = .armed }
+                    }
                     startMonitor(runId: runId, initialOffset: logOffset)
                     return iface
                 }
@@ -349,12 +368,21 @@ final class TunnelHelperClient: @unchecked Sendable {
             bypassCidrs: bypassCidrs,
             block: block
         )
+        let failure: String?
         do {
             let resp = try await Self.sendSocketRequestAsync(req)
-            return resp.ok ? nil : (resp.error ?? "Helper rejected kill switch update")
+            failure = resp.ok ? nil : (resp.error ?? "Helper rejected kill switch update")
         } catch {
-            return error.localizedDescription
+            failure = error.localizedDescription
         }
+        lock.withLock {
+            if let failure {
+                pfStatus = .unconfirmed(failure)
+            } else {
+                pfStatus = block ? .blocking : .armed
+            }
+        }
+        return failure
     }
 
     /// Non-blocking helper stop for synchronous callers (e.g. `disconnectSync` on the main actor):
@@ -373,6 +401,9 @@ final class TunnelHelperClient: @unchecked Sendable {
         // Without a run ID this client owns nothing; an unscoped stop could tear down a
         // successor run started by another client.
         guard let request = Self.stopRequest(runId: runId) else { return }
+        lock.withLock {
+            if pfStatus != .notRequested { pfStatus = .released }
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             _ = try? Self.sendSocketRequest(request)
         }
@@ -429,6 +460,11 @@ final class TunnelHelperClient: @unchecked Sendable {
         monitor?.cancel()
         guard let request = Self.stopRequest(runId: runId, preserveKillSwitch: preserveKillSwitch) else {
             return .noActiveOwner
+        }
+        lock.withLock {
+            if pfStatus != .notRequested {
+                pfStatus = preserveKillSwitch ? .preservedForSuccessor : .released
+            }
         }
         do {
             let resp = try await Self.sendSocketRequestAsync(request)
@@ -694,5 +730,36 @@ final class TunnelHelperClient: @unchecked Sendable {
     private static func appleScriptEscape(_ s: String) -> String {
         s.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+}
+
+/// The client's view of the system (PF) kill switch, for diagnostics. The helper is the
+/// authority; this records what was requested and what it answered.
+enum SystemKillSwitchStatus: Equatable, Sendable, CustomStringConvertible {
+    /// The profile does not use the system kill switch.
+    case notRequested
+    /// Requested in `start`, which has not finished yet.
+    case requestedAtStart
+    /// The helper started with PF protection loaded; traffic flows through the tunnel.
+    case armed
+    /// The helper confirmed it is blocking non-tunnel traffic (recovery in progress).
+    case blocking
+    /// The last request failed; protection is not confirmed.
+    case unconfirmed(String)
+    /// Stopped with protection kept for a replacement run.
+    case preservedForSuccessor
+    /// Stopped and protection released.
+    case released
+
+    var description: String {
+        switch self {
+        case .notRequested: return "not_requested"
+        case .requestedAtStart: return "requested_at_start"
+        case .armed: return "armed"
+        case .blocking: return "blocking"
+        case .unconfirmed(let reason): return "unconfirmed: \(reason)"
+        case .preservedForSuccessor: return "preserved_for_successor"
+        case .released: return "released"
+        }
     }
 }

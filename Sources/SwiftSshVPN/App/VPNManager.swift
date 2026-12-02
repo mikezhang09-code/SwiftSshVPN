@@ -280,7 +280,9 @@ struct ThroughputSample: Identifiable {
 
 @MainActor
 final class VPNManager: ObservableObject, VpnSessionDelegate {
-    @Published var state: VPNState = .disconnected
+    @Published var state: VPNState = .disconnected {
+        didSet { noteStateTransition(from: oldValue) }
+    }
     @Published var activeConnections: Int = 0
     @Published var bytesSent: UInt64 = 0
     @Published var bytesReceived: UInt64 = 0
@@ -325,6 +327,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private let systemProxyManager = SystemProxyManager()
     private var portForwarders: [UUID: LocalPortForwarder] = [:]
     private var tunnelHelper: TunnelHelperClient?
+    /// The coordinated repair in progress (reconnect loop, pool refresh, helper repair), so all
+    /// of its events can be grouped. Later stages of the same repair reuse it.
+    private(set) var recoveryEpisodeId: UUID?
+    private var recoveryEpisodeStartedAt: Date?
+    private var recoveryEpisodeKind = ""
     private var activeProfile: VPNProfile?
     private var activeRemoteIP: String?
     private var activeUtunName: String?
@@ -757,6 +764,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             reasonCode: nextState == .disconnected ? "manual_disconnect" : "disconnect",
             detail: nextState.statusText
         )
+        if case .error = nextState {
+            endRecoveryEpisode("failed")
+        } else {
+            endRecoveryEpisode("stopped")
+        }
 
         connectionAttemptId = UUID()
         isReconnecting = false
@@ -873,7 +885,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         return await withCheckedContinuation { cont in
             Task { @MainActor in
                 guard self.connectionAttemptId == capturedAttempt else {
-                    self.metricsCollector.incrementStaleCallbacksIgnored()
+                    self.recordStaleCallback("host_key_prompt", detail: "attempt=\(Self.shortId(capturedAttempt)) host=\(hostname)")
                     cont.resume(returning: false)
                     return
                 }
@@ -901,7 +913,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         return await withCheckedContinuation { cont in
             Task { @MainActor in
                 guard self.connectionAttemptId == capturedAttempt else {
-                    self.metricsCollector.incrementStaleCallbacksIgnored()
+                    self.recordStaleCallback("secret_prompt", detail: "attempt=\(Self.shortId(capturedAttempt))")
                     cont.resume(returning: nil)
                     return
                 }
@@ -1122,7 +1134,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                   port: proc.socksPort,
                   code: code
               ) != nil else {
-            metricsCollector.incrementStaleCallbacksIgnored()
+            recordStaleCallback(
+                "worker_exit",
+                detail: "worker=\(Self.shortId(proc.workerId)) port=:\(proc.socksPort) code=\(code) attempt=\(Self.shortId(attemptId)) epoch=\(expectedEpoch.map(String.init) ?? "any") current_attempt=\(Self.shortId(connectionAttemptId)) current_epoch=\(poolEpoch)",
+                workerId: proc.workerId,
+                workerPort: proc.socksPort
+            )
             return
         }
         let wasInstalledInPool = openSshProcesses.contains { $0 === proc }
@@ -1260,6 +1277,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         guard connectionAttemptId == attemptId, state.isConnected, !isReconnecting, !isRefreshingPool,
               openSshPool != nil else { return }
         isRefreshingPool = true
+        let ownsEpisode = beginRecoveryEpisode("pool_refresh", reason: reason)
         supervisor.markRefreshing()
         appendLog("[ssh] \(reason); starting fresh workers before retiring existing ones")
         recordInterruptionLog(event: "pool_refresh", reason: reason)
@@ -1283,12 +1301,17 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 } else {
                     self.supervisor.markConnected()
                     self.appendLog("[ssh] fresh workers failed (\(error.localizedDescription)); keeping existing workers")
+                    if ownsEpisode { self.endRecoveryEpisode("kept_existing_workers") }
                     self.ensurePoolCapacity(config: config, attemptId: attemptId)
                 }
                 return
             }
             guard self.connectionAttemptId == attemptId, self.state.isConnected, !self.isReconnecting else {
                 fresh.forEach { $0.stop() }
+                // A reconnect loop that took over continues the same episode.
+                if ownsEpisode, self.connectionAttemptId == attemptId, !self.isReconnecting {
+                    self.endRecoveryEpisode("abandoned")
+                }
                 return
             }
             self.isRefreshingPool = false
@@ -1298,6 +1321,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 fresh.forEach { $0.stop() }
                 self.supervisor.markConnected()
                 self.appendLog("[ssh] refreshed workers died before activation; keeping existing workers")
+                if ownsEpisode { self.endRecoveryEpisode("kept_existing_workers") }
                 self.ensurePoolCapacity(config: config, attemptId: attemptId)
                 return
             }
@@ -1321,6 +1345,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 }
             }
             self.recordEvent(category: .pool, eventName: "pool_refresh_swapped", reasonCode: reason, detail: "fresh=\(installed.accepted.count) retired=\(uniqueRetired.count)")
+            if ownsEpisode { self.endRecoveryEpisode("refreshed") }
             self.appendLog("[ssh] network refresh complete (\(installed.accepted.count) fresh workers, \(uniqueRetired.count) retired; existing streams may reconnect)")
             self.ensurePoolCapacity(config: config, attemptId: attemptId)
         }
@@ -1350,6 +1375,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         reason: String
     ) {
         guard canMaintainPool(attemptId: attemptId), activeProfile?.autoReconnect == true else { return }
+        beginRecoveryEpisode("pool_escalation", reason: reason)
         consecutiveAllQuarantinedTicks = 0
         let zombies = openSshProcesses
         openSshProcesses = []
@@ -1477,6 +1503,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     }
 
     private func recordStalePoolProbe() {
+        metricsCollector.incrementStaleCallbacksIgnored()
         recordEvent(category: .pool, eventName: "pool_probe_stale", reasonCode: "pool_replaced_during_probe")
     }
 
@@ -1588,6 +1615,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private func startReconnectLoop(config: ActiveOpenSshConfig, attemptId: UUID) {
         guard !isReconnecting else { return }
         isReconnecting = true
+        beginRecoveryEpisode("openssh_reconnect", reason: "all OpenSSH workers exited")
         supervisor.markReconnecting()
         if activeProfile?.killSwitch == true {
             setProxyKillSwitchBlocking(true)
@@ -1646,6 +1674,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     let remoteIP = self.activeRemoteIP ?? config.hostname
                     self.state = .connected(utunName: self.activeUtunName, remoteIP: remoteIP, socksPort: socksPort)
                     self.recordEvent(category: .pool, eventName: "reconnect_succeeded", reasonCode: "recovered", retryNumber: retryIdx)
+                    self.endRecoveryEpisode("recovered")
                     self.appendLog("[ssh] Auto-reconnected OpenSSH pool (\(installed.accepted.count) workers)")
                     self.ensurePoolCapacity(config: config, attemptId: attemptId)
                     return
@@ -1721,6 +1750,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private func startLibsshReconnectLoop(config: SshTargetConfig, attemptId: UUID) {
         guard !isReconnecting else { return }
         isReconnecting = true
+        beginRecoveryEpisode("cssh_reconnect", reason: "CSSH session lost")
         supervisor.markReconnecting()
         if activeProfile?.killSwitch == true {
             setProxyKillSwitchBlocking(true)
@@ -1908,6 +1938,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 socksPort: socksPort
             )
             recordEvent(category: .cssh, eventName: "cssh_swapped", reasonCode: "in_place_swap")
+            endRecoveryEpisode("recovered")
             appendLog("[CSSH] Reconnected SSH session (swapped live transport without dropping local listeners)")
             return
         }
@@ -1943,6 +1974,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 remoteIP: remoteIP,
                 socksPort: Int(started.socksPort)
             )
+            recordEvent(category: .cssh, eventName: "cssh_rebound", reasonCode: "listeners_rebound")
+            endRecoveryEpisode("recovered")
             appendLog("[CSSH] Reconnected SSH session and rebound local proxies")
         } catch {
             appendLog("[CSSH] Reconnected but could not rebind local proxies: \(error.localizedDescription)")
@@ -2239,10 +2272,16 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
         helper.onUnexpectedStop = { [weak self, weak helper] status in
             Task { @MainActor in
-                guard let self,
-                      self.connectionAttemptId == attemptId,
+                guard let self else { return }
+                guard self.connectionAttemptId == attemptId,
                       self.tunnelHelper === helper,
-                      (self.state.isConnected || self.isReconnecting) else { return }
+                      (self.state.isConnected || self.isReconnecting) else {
+                    self.recordStaleCallback(
+                        "helper_stop",
+                        detail: "run=\(helper?.diagnosticsRunId.map(Self.shortRunId) ?? "none") attempt=\(Self.shortId(attemptId)) status=\(status)"
+                    )
+                    return
+                }
                 let hasHealthyTransport = (self.openSshPool?.count ?? 0) > 0 || self.isLibsshTransportActive
                 if hasHealthyTransport, self.helperRepairsAttempted < 1, !self.isRepairingHelper {
                     self.helperRepairsAttempted += 1
@@ -2278,6 +2317,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         guard connectionAttemptId == attemptId, !isRepairingHelper else { return }
         isRepairingHelper = true
         defer { isRepairingHelper = false }
+        let ownsEpisode = beginRecoveryEpisode("helper_repair", reason: "tunnel helper stopped unexpectedly")
 
         let oldHelper = tunnelHelper
         let port = UInt16(clamping: max(1024, min(65535, profile.socksPort)))
@@ -2320,6 +2360,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 state = .connected(utunName: utunName, remoteIP: remoteIP, socksPort: Int(port))
             }
             appendLog("[helper] Component-local utun recovery succeeded on \(utunName)")
+            recordEvent(category: .helper, eventName: "helper_repaired", reasonCode: "utun_restarted", detail: utunName)
+            if ownsEpisode { endRecoveryEpisode("recovered") }
         } catch {
             guard connectionAttemptId == attemptId else { return }
             appendLog("[helper] Component-local utun recovery failed: \(error.localizedDescription)")
@@ -2658,6 +2700,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     static let benchmarkDownloadBytes = 10_000_000
     static let benchmarkUploadBytes = 2_000_000
     static let benchmarkHistoryLimit = 10
+    /// Single transfers vary several-fold on lossy long-haul paths, so each benchmark takes
+    /// the median of this many rounds.
+    static let benchmarkRounds = 3
 
     /// Measures egress IP, latency, download and upload against Cloudflare's speed endpoints,
     /// over the VPN tunnel when it is up and over the system network otherwise. Using the same
@@ -2676,25 +2721,39 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             defer { session.invalidateAndCancel() }
 
             let trace = await Self.fetchCloudflareTrace(session: session)
-            self.benchmarkProgress = "Measuring latency…"
-            let latency = await Self.measureLatencyMs(session: session)
-            self.benchmarkProgress = "Measuring download (\(Self.benchmarkDownloadBytes / 1_000_000) MB)…"
-            let down = await Self.measureDownloadMbps(session: session, bytes: Self.benchmarkDownloadBytes)
-            self.benchmarkProgress = "Measuring upload (\(Self.benchmarkUploadBytes / 1_000_000) MB)…"
-            let up = await Self.measureUploadMbps(session: session, bytes: Self.benchmarkUploadBytes)
+            var tunnelOpen: Int?
+            if let socksPort {
+                self.benchmarkProgress = "Measuring tunnel open time…"
+                tunnelOpen = await Self.measureTunnelOpenMs(socksPort: socksPort)
+            }
+            var latencies: [Int] = []
+            var downs: [Double] = []
+            var ups: [Double] = []
+            let rounds = Self.benchmarkRounds
+            for round in 1...rounds {
+                self.benchmarkProgress = "Round \(round)/\(rounds): latency…"
+                if let latency = await Self.measureLatencyMs(session: session) { latencies.append(latency) }
+                self.benchmarkProgress = "Round \(round)/\(rounds): download (\(Self.benchmarkDownloadBytes / 1_000_000) MB)…"
+                if let down = await Self.measureDownloadMbps(session: session, bytes: Self.benchmarkDownloadBytes) { downs.append(down) }
+                self.benchmarkProgress = "Round \(round)/\(rounds): upload (\(Self.benchmarkUploadBytes / 1_000_000) MB)…"
+                if let up = await Self.measureUploadMbps(session: session, bytes: Self.benchmarkUploadBytes) { ups.append(up) }
+            }
 
-            let allFailed = trace == nil && latency == nil && down == nil && up == nil
-            let result = ThroughputBenchmarkResult(
+            let allFailed = trace == nil && latencies.isEmpty && downs.isEmpty && ups.isEmpty
+            var result = ThroughputBenchmarkResult(
                 id: UUID(),
                 finishedAt: Date(),
                 path: path,
                 egressIP: trace?.ip,
                 colo: trace?.colo,
-                latencyMs: latency,
-                downloadMbps: down,
-                uploadMbps: up,
+                latencyMs: latencies.min(),
+                downloadMbps: ThroughputBenchmarkResult.median(downs),
+                uploadMbps: ThroughputBenchmarkResult.median(ups),
                 error: allFailed ? "speed.cloudflare.com unreachable on this route" : nil
             )
+            result.downloadSamplesMbps = downs
+            result.uploadSamplesMbps = ups
+            result.tunnelOpenMs = tunnelOpen
             self.benchmarkHistory.insert(result, at: 0)
             if self.benchmarkHistory.count > Self.benchmarkHistoryLimit {
                 self.benchmarkHistory.removeLast(self.benchmarkHistory.count - Self.benchmarkHistoryLimit)
@@ -2702,7 +2761,51 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             self.isRunningBenchmark = false
             self.benchmarkProgress = ""
             self.appendLog("[Bench] \(result.summary)")
+            if let overhead = result.dataPathOverheadMs {
+                self.appendLog("[Bench] Request latency is \(overhead) ms above the tunnel open time; a large gap points to delay inside the tunnel data path rather than distance to the VPS")
+            }
         }
+    }
+
+    /// Best of `attempts` times to open a stream to `host:port` through the local SOCKS server:
+    /// the time from sending the SOCKS CONNECT to its success reply.
+    nonisolated static func measureTunnelOpenMs(
+        socksPort: UInt16,
+        host: String = "speed.cloudflare.com",
+        port: Int = 443,
+        attempts: Int = 3
+    ) async -> Int? {
+        var best: Int?
+        for _ in 0..<attempts {
+            let elapsed: Int? = await withCheckedContinuation { cont in
+                let queue = DispatchQueue(label: "swiftsshvpn.bench.tunnel-open")
+                queue.async {
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    // Kept alive by the completion closure until the dial finishes.
+                    var dialing: PosixStream?
+                    dialing = Socks5Dialer.dialPosix(
+                        to: host,
+                        port: port,
+                        viaSocksPort: socksPort,
+                        queue: queue,
+                        timeoutSeconds: 10
+                    ) { result in
+                        _ = dialing
+                        dialing = nil
+                        switch result {
+                        case .success(let opened):
+                            let ms = Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+                            opened.0.close()
+                            cont.resume(returning: ms)
+                        case .failure:
+                            cont.resume(returning: nil)
+                        }
+                    }
+                }
+            }
+            if let elapsed { best = min(best ?? elapsed, elapsed) }
+        }
+        return best
     }
 
     nonisolated static func parseCloudflareTrace(_ text: String) -> (ip: String?, colo: String?) {
@@ -2796,7 +2899,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
     /// An ephemeral session for diagnostics: through the SOCKS tunnel when `socksPort` is set,
     /// otherwise using the system's normal routing and proxy settings.
-    nonisolated private static func diagnosticsSession(
+    nonisolated static func diagnosticsSession(
         socksPort: UInt16?,
         requestTimeout: TimeInterval,
         resourceTimeout: TimeInterval,
@@ -2901,57 +3004,141 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 status: .failed,
                 httpStatusCode: nil,
                 latencyMs: nil,
-                detail: "Invalid URL"
+                detail: "Invalid URL",
+                failedStage: .http
             )
         }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10.0)
+        return await probeWebsite(url: url, host: target.host, label: target.label, session: session)
+    }
+
+    /// Checks that `url` answers, without downloading it. Sends HEAD; if the site rejects HEAD
+    /// (405/501) it retries once with a GET and stops reading after the headers. Redirects are
+    /// not followed: the result reports where they point. Failures name the stage that failed.
+    nonisolated static func probeWebsite(
+        url: URL,
+        host: String,
+        label: String,
+        session: URLSession,
+        timeout: TimeInterval = 10.0
+    ) async -> WebsiteCheckResult {
+        let start = Date()
+        func elapsedMs() -> Int { max(1, Int(Date().timeIntervalSince(start) * 1000)) }
+        func failure(_ error: Error, note: String = "") -> WebsiteCheckResult {
+            let stage = classifyWebsiteFailure(error)
+            return WebsiteCheckResult(
+                host: host,
+                label: label,
+                status: .failed,
+                httpStatusCode: nil,
+                latencyMs: elapsedMs(),
+                detail: "\(stage.label): \(formatWebsiteDiagnosticError(error))\(note)",
+                failedStage: stage
+            )
+        }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         request.httpMethod = "HEAD"
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
 
-        let start = Date()
+        var recorder = WebsiteProbeTaskRecorder()
+        var http: HTTPURLResponse?
+        var method = "HEAD"
         do {
-            let (_, response) = try await session.data(for: request)
-            let elapsedMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
-            if let http = response as? HTTPURLResponse {
-                if isWebsiteHttpStatusReachable(http.statusCode) {
-                    return WebsiteCheckResult(
-                        host: target.host,
-                        label: target.label,
-                        status: .reachable,
-                        httpStatusCode: http.statusCode,
-                        latencyMs: elapsedMs,
-                        detail: "HTTP \(http.statusCode) · \(elapsedMs)ms"
-                    )
-                } else {
-                    return WebsiteCheckResult(
-                        host: target.host,
-                        label: target.label,
-                        status: .failed,
-                        httpStatusCode: http.statusCode,
-                        latencyMs: elapsedMs,
-                        detail: "HTTP \(http.statusCode) · \(elapsedMs)ms"
-                    )
-                }
-            }
-            return WebsiteCheckResult(
-                host: target.host,
-                label: target.label,
-                status: .reachable,
-                httpStatusCode: nil,
-                latencyMs: elapsedMs,
-                detail: "OK · \(elapsedMs)ms"
-            )
+            let (_, response) = try await session.data(for: request, delegate: recorder)
+            http = response as? HTTPURLResponse
         } catch {
-            let elapsedMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
+            return failure(error)
+        }
+
+        if let status = http?.statusCode, isHeadRejected(status) {
+            // Bounded GET: one byte requested, and the body is never read.
+            var get = request
+            get.httpMethod = "GET"
+            get.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+            recorder = WebsiteProbeTaskRecorder()
+            method = "GET"
+            do {
+                let (bytes, response) = try await session.bytes(for: get, delegate: recorder)
+                bytes.task.cancel()
+                http = response as? HTTPURLResponse
+            } catch {
+                return failure(error, note: " (GET after HEAD was rejected with HTTP \(status))")
+            }
+        }
+
+        let elapsed = elapsedMs()
+        let stages = recorder.stageSummary
+        guard let http else {
             return WebsiteCheckResult(
-                host: target.host,
-                label: target.label,
-                status: .failed,
-                httpStatusCode: nil,
-                latencyMs: elapsedMs,
-                detail: Self.formatWebsiteDiagnosticError(error)
+                host: host, label: label, status: .reachable, httpStatusCode: nil,
+                latencyMs: elapsed, detail: "OK · \(elapsed)ms\(stages.map { " · \($0)" } ?? "")"
             )
         }
+        let code = http.statusCode
+        var detail = "HTTP \(code)"
+        if method == "GET" { detail += " (GET; HEAD not allowed)" }
+        if (300...399).contains(code) {
+            detail += " → \(redirectTarget(http.value(forHTTPHeaderField: "Location"), from: url))"
+        }
+        detail += " · \(elapsed)ms"
+        if let stages { detail += " · \(stages)" }
+        let reachable = isWebsiteHttpStatusReachable(code)
+        return WebsiteCheckResult(
+            host: host,
+            label: label,
+            status: reachable ? .reachable : .failed,
+            httpStatusCode: code,
+            latencyMs: elapsed,
+            detail: detail,
+            failedStage: reachable ? nil : .http
+        )
+    }
+
+    /// Sites that refuse HEAD answer 405 (Method Not Allowed) or 501 (Not Implemented).
+    nonisolated static func isHeadRejected(_ statusCode: Int) -> Bool {
+        statusCode == 405 || statusCode == 501
+    }
+
+    /// The host (and path, when not just "/") a redirect points to, resolved against `base`.
+    nonisolated static func redirectTarget(_ location: String?, from base: URL) -> String {
+        guard let location, !location.isEmpty else { return "no Location header" }
+        guard let resolved = URL(string: location, relativeTo: base)?.absoluteURL,
+              let host = resolved.host else { return location }
+        let path = resolved.path
+        return path.isEmpty || path == "/" ? host : host + path
+    }
+
+    /// Which stage of a website check an error points to. Through the SOCKS tunnel the remote
+    /// end does DNS and connects, so tunnel-level failures are reported as `.tunnel`.
+    nonisolated static func classifyWebsiteFailure(_ error: Error) -> WebsiteCheckResult.Stage {
+        let nsError = error as NSError
+        if nsError.domain == (kCFErrorDomainCFNetwork as String) {
+            // 100-199: SOCKS errors (310 is CFNetwork's generic SOCKS/TLS proxy handshake failure).
+            if (100...199).contains(nsError.code) || nsError.code == 310 { return .tunnel }
+        }
+        guard nsError.domain == NSURLErrorDomain else { return .http }
+        switch nsError.code {
+        case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+            return .dns
+        case NSURLErrorTimedOut:
+            return .timeout
+        case NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet:
+            return .connect
+        case NSURLErrorSecureConnectionFailed, NSURLErrorServerCertificateHasBadDate,
+             NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasUnknownRoot,
+             NSURLErrorServerCertificateNotYetValid, NSURLErrorClientCertificateRejected,
+             NSURLErrorClientCertificateRequired:
+            return .tls
+        default:
+            return .http
+        }
+    }
+
+    /// "DNS 4 · connect 88 · TLS 92 · first byte 85 ms" from the stage durations that apply.
+    nonisolated static func websiteStageSummary(dnsMs: Int?, connectMs: Int?, tlsMs: Int?, firstByteMs: Int?) -> String? {
+        let parts = [("DNS", dnsMs), ("connect", connectMs), ("TLS", tlsMs), ("first byte", firstByteMs)]
+            .compactMap { name, ms in ms.map { "\(name) \($0)" } }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ") + " ms"
     }
 
     nonisolated static func updatedThroughputSamples(
@@ -3504,7 +3691,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             poolEpoch: poolEpoch,
             workerId: workerId,
             workerPort: workerPort,
-            helperRunId: nil,
+            helperRunId: tunnelHelper?.diagnosticsRunId,
+            recoveryEpisodeId: recoveryEpisodeId,
             transport: transportLabel,
             profileId: activeProfile?.id,
             vpnState: state.statusText,
@@ -3515,6 +3703,90 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         )
         eventBuffer.append(event)
         diagnosticEvents = eventBuffer.snapshot()
+    }
+
+    /// True when the tunnel stopped working without the user asking: it left `connected` for
+    /// `reconnecting` or `error`. Later steps of the same outage start from a non-connected
+    /// state, so each outage counts once however many callbacks report it. A user disconnect
+    /// (to `disconnected`) is not counted.
+    nonisolated static func isUnplannedDisconnect(from old: VPNState, to new: VPNState) -> Bool {
+        guard old.isConnected else { return false }
+        switch new {
+        case .reconnecting, .error: return true
+        case .connected, .connecting, .disconnected: return false
+        }
+    }
+
+    private func noteStateTransition(from old: VPNState) {
+        guard Self.isUnplannedDisconnect(from: old, to: state) else { return }
+        metricsCollector.incrementDisconnects()
+        let kind: String
+        if case .error = state { kind = "error" } else { kind = "reconnecting" }
+        recordEvent(category: .control, eventName: "tunnel_down", reasonCode: kind, detail: state.statusText)
+    }
+
+    /// Opens a recovery episode, or joins the open one when this step continues the same repair
+    /// (a pool refresh that escalates to a full reconnect). Returns true when this call opened it.
+    @discardableResult
+    private func beginRecoveryEpisode(_ kind: String, reason: String) -> Bool {
+        guard recoveryEpisodeId == nil else { return false }
+        recoveryEpisodeId = UUID()
+        recoveryEpisodeStartedAt = Date()
+        recoveryEpisodeKind = kind
+        recordEvent(category: .control, eventName: "recovery_started", reasonCode: kind, detail: reason)
+        return true
+    }
+
+    private func endRecoveryEpisode(_ outcome: String) {
+        guard recoveryEpisodeId != nil else { return }
+        let elapsedMs = Int(Date().timeIntervalSince(recoveryEpisodeStartedAt ?? Date()) * 1000)
+        recordEvent(category: .control, eventName: "recovery_ended", reasonCode: outcome, detail: "\(recoveryEpisodeKind) after \(elapsedMs) ms")
+        recoveryEpisodeId = nil
+        recoveryEpisodeStartedAt = nil
+        recoveryEpisodeKind = ""
+    }
+
+    /// Counts and records a callback that arrived for a connection attempt, pool or helper run
+    /// that has since been replaced, with the identity it carried.
+    private func recordStaleCallback(_ kind: String, detail: String, workerId: UUID? = nil, workerPort: UInt16? = nil) {
+        metricsCollector.incrementStaleCallbacksIgnored()
+        recordEvent(
+            category: .control,
+            eventName: "stale_callback_ignored",
+            reasonCode: kind,
+            detail: detail,
+            workerId: workerId,
+            workerPort: workerPort
+        )
+    }
+
+    nonisolated static func shortId(_ id: UUID) -> String {
+        String(id.uuidString.prefix(8)).lowercased()
+    }
+
+    nonisolated static func shortRunId(_ id: String) -> String {
+        String(id.prefix(8)).lowercased()
+    }
+
+    /// Identifiers and recovery state for support bundles. Holds no credentials.
+    func supportRuntimeState() -> SupportBundleRuntimeState {
+        SupportBundleRuntimeState(
+            attemptId: connectionAttemptId.uuidString,
+            helperRunId: tunnelHelper?.diagnosticsRunId,
+            systemKillSwitch: tunnelHelper?.systemKillSwitchStatus.description
+                ?? (activeProfile?.systemKillSwitch == true ? "no_helper" : "not_requested"),
+            poolEpoch: poolEpoch,
+            workerGenerations: (openSshPool?.registrationGenerations() ?? [:])
+                .map { SupportBundleRuntimeState.WorkerGeneration(port: $0.key, generation: $0.value) }
+                .sorted { $0.port < $1.port },
+            recoveryEpisodeId: recoveryEpisodeId?.uuidString,
+            recoveryEpisodeKind: recoveryEpisodeId == nil ? nil : recoveryEpisodeKind,
+            escalationsInWindow: poolEscalationBudget.escalationTimestamps.count,
+            maxEscalationsInWindow: poolEscalationBudget.maxEscalationsInWindow,
+            escalationWindowSeconds: Int(poolEscalationBudget.windowSeconds),
+            isReconnecting: isReconnecting,
+            isRefreshingPool: isRefreshingPool
+        )
     }
 
     func exportSupportBundleData() throws -> Data {
@@ -3532,7 +3804,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             snapshot: snapshot,
             events: eventBuffer.snapshot(),
             logs: logs,
-            websiteChecks: websiteCheckResults
+            websiteChecks: websiteCheckResults,
+            runtime: supportRuntimeState()
         )
     }
 
@@ -3542,5 +3815,41 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         if logs.count > 300 {
             logs.removeFirst(logs.count - 300)
         }
+    }
+}
+
+/// Per-task delegate for website checks: blocks redirects (task delegates take precedence
+/// over the session's) and keeps the task's timing metrics.
+final class WebsiteProbeTaskRecorder: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var metrics: URLSessionTaskMetrics?
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        lock.withLock { self.metrics = metrics }
+    }
+
+    /// Stage durations of the last transaction, when the system reported them.
+    var stageSummary: String? {
+        guard let tx = lock.withLock({ metrics })?.transactionMetrics.last else { return nil }
+        func ms(_ a: Date?, _ b: Date?) -> Int? {
+            guard let a, let b, b >= a else { return nil }
+            return Int(b.timeIntervalSince(a) * 1000)
+        }
+        return VPNManager.websiteStageSummary(
+            dnsMs: ms(tx.domainLookupStartDate, tx.domainLookupEndDate),
+            connectMs: ms(tx.connectStartDate, tx.secureConnectionStartDate ?? tx.connectEndDate),
+            tlsMs: ms(tx.secureConnectionStartDate, tx.secureConnectionEndDate),
+            firstByteMs: ms(tx.requestStartDate, tx.responseStartDate)
+        )
     }
 }
