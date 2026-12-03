@@ -151,7 +151,7 @@ Record outcomes here, with the commit tested.
 | 2026-12-03 | `7fcf39e` | 1 Recommended | Partly passed | `kill-hev`: the helper noticed in 398 ms and finished its cleanup in 471 ms ("utun11 is already gone"), and traffic was back in 2 s; **the 20 s cleanup is fixed**. `restart-helper`: traffic in 8 s, run rebuilt, not adopted (still open). `cleanup` passed. `leak 60` failed: 23 packets, from Chrome to Google and GitHub and from Tailscale (still running). Three of the five destinations were connections opened before the capture. Chrome's 7 packets to Google over IPv6 had no SYN marker, so they were either a new TCP connection or UDP (QUIC), which the script always counted as new. The script now prints each flow's protocol. |
 | 2026-12-03 | `7fcf39e` | Tailscale exit-node change | Passed | The exit node chosen while the VPN was connected was kept after Disconnect. |
 | 2026-12-03 | `7fcf39e` | 3 Soak | Failed (180 min) | 171 samples, 4 outages. Three lasted one sample each, during hotspot ↔ home Wi-Fi switches. Two longer ones (10:35–10:44, and 10:49–10:56 after a 4-minute recovery) were **UDP DNS only**: `udp53:fail tcp53:ok ip:ok socks:ok`. hev's open files reached 3,096, so the 10,240 limit took effect, and the cause was hev's fixed table of UDP sessions, not its file limit (bug 3, found; see below). Memory flat: app 114–213 MB, hev 8–60 MB. |
-| 2026-12-03 | `7fcf39e` | Overnight | Not yet run | |
+| 2026-12-03 | `7fcf39e` | Overnight | Moved to round 5 | Run on the round 5 build instead, which has the same failover code. |
 
 ### First round findings (2026-12-02)
 
@@ -370,7 +370,7 @@ If the internet does not work after Disconnect at any point, follow "If the netw
 
 ### Fifth round: what to run
 
-About 15 minutes plus a 3-hour soak. If the round 4 overnight check has not been run yet, run it first on the build you have (round 4, step 4), and send its files to `test_results/round4/`.
+About 15 minutes plus a 3-hour soak, then the overnight check. The round 4 overnight check moved here: this build has the same dark-wake failover fix (`8f9041a`), and the UDP change does not touch failover.
 
 #### 0. Prepare (5 min)
 
@@ -406,6 +406,7 @@ Expected: PASS, or only flows marked "opened before the capture". Any other leak
    Scripts/mac-validate.sh soak 180
    ```
 2. Use the Mac normally. As in round 4, switch between home Wi-Fi and the hotspot a few times, and sleep the Mac for 20 minutes or more once.
+3. When the soak ends, **do not disconnect**. Go straight to step 3.
 
 Expected:
 
@@ -413,9 +414,21 @@ Expected:
 - No run of failed samples reading `udp53:fail tcp53:ok`.
 - hev's TCP sockets (`hev udp N tcp N`) stay in the hundreds and fall back within a minute after a switch.
 
-#### 3. What to send back
+#### 3. Overnight check
+
+1. Leave the VPN connected and let the Mac sleep overnight.
+2. The next morning, before anything else, note the server the app shows. It should still be the Tokyo VPS (e2-ubuntu, 138.2.31.190).
+3. Click **Disconnect**, then run:
+   ```
+   Scripts/mac-validate.sh cleanup
+   ```
+
+Expected: the night's dark wakes show reconnects in `disconnects.log`, but no "Auto-failing over to backup VPS" and no switch away from Tokyo.
+
+#### 4. What to send back
 
 Put everything in `test_results/round5/`:
 
-- From the Desktop: `swiftsshvpn-leak-*.txt`, `swiftsshvpn-soak-*.txt`, `swiftsshvpn-soak-*.csv`, and `swiftsshvpn-soak-*-outages.txt` if one was written.
-- `disconnects.log` and `disconnects.log.1` from `logs/` in the repository folder.
+- From the Desktop: `swiftsshvpn-leak-*.txt`, `swiftsshvpn-soak-*.txt`, `swiftsshvpn-soak-*.csv`, `swiftsshvpn-soak-*-outages.txt` if one was written, and `swiftsshvpn-cleanup-*.txt`.
+- `disconnects.log` and `disconnects.log.1` from `logs/` in the repository folder, copied after the overnight check.
+- The server the app showed in the morning.
