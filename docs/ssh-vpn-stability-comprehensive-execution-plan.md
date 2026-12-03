@@ -783,6 +783,11 @@ Implement D1–D4, run the integration matrix, compare performance against the S
   - **Fixed on PR #11, from the app log:** after a hev crash, the helper's cleanup took 20 s. Its `route delete … -interface utunN` calls fell back to a host-name lookup, because the utun had already gone with hev. The cleanup now skips them when the interface is gone. The SOCKS server's log budget (30 trace and 40 error lines per connection) is now per minute, so failures late in a session reach the log.
   - **Open:** a helper daemon restart does not adopt the live run; the app rebuilds it within 1–12 s. launchd probably ends the daemon's process group, run included.
   - **Explained:** in the Recommended profile, connections opened before Connect stay on Wi-Fi until they close. Only the Strict PF profile blocks them. The leak check now tells those apart from new connections.
+- **Mac validation, third round (2026-12-02/03, build from `3564234`, one commit behind):**
+  - The Strict PF leak check passed again while the helper was restarted. After a 22-minute sleep, the app stayed on the same VPS.
+  - **Narrowed:** the long outages are DNS only. New TCP connections through the tunnel worked while name lookups failed, for 24 and 17 minutes. The lead: hev runs with launchd's limit of 256 open files, and holds two per DNS session for its 10-minute timeout. The helper now raises hev's limit to 10,240. The soak records hev's open files and splits the DNS check into UDP, TCP and resolver-config layers, so round 4 can confirm or rule out the lead.
+  - **Fixed on PR #11:** overnight, two dark-wake reconnects failed over to backup servers. ssh exited with status 255 and no message, which the app dropped, while the network was down or had just come back. The app now reads ssh's output to the end, and an attempt never counts toward failover when the path has no uplink or changed within 15 s of it.
+  - **Fixed on PR #11:** the leak check's attribution step crashed on macOS awk, so its verdict could not be trusted. Every awk program in the script now parses with the one true awk.
 
 ## Review evidence and limitations
 

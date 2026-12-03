@@ -901,6 +901,12 @@ HEV_TASK_STACK_SIZE="${HEV_TASK_STACK_SIZE:-606208}"
 HEV_TCP_BUFFER_SIZE="${HEV_TCP_BUFFER_SIZE:-524288}"
 HEV_CONNECT_TIMEOUT="${HEV_CONNECT_TIMEOUT:-15000}"
 HEV_RW_TIMEOUT="${HEV_RW_TIMEOUT:-600000}"
+# launchd starts daemons, and so this script and hev, with a soft limit of 256 open files.
+# hev holds one descriptor per TCP flow and two per UDP session (DNS included), and a UDP
+# session lives for the whole read-write timeout, so a burst of DNS retries after a network
+# change can use them all. hev's own default (65535) is above what macOS accepts (OPEN_MAX,
+# 10240), so its own attempt to raise the limit fails; the limit is raised for it here.
+HEV_NOFILE="${HEV_NOFILE:-10240}"
 
 cat > "$CONFIG_FILE" << EOF
 tunnel:
@@ -922,11 +928,16 @@ misc:
   tcp-buffer-size: $HEV_TCP_BUFFER_SIZE
   connect-timeout: $HEV_CONNECT_TIMEOUT
   read-write-timeout: $HEV_RW_TIMEOUT
+  limit-nofile: $HEV_NOFILE
   log-file: $CONTROL_DIR/hev.log
   log-level: warn
 EOF
 
-"$HEV_BIN" "$CONFIG_FILE" &
+(
+    ulimit -n "$HEV_NOFILE" 2>/dev/null \
+        || echo "[helper] could not raise hev's open-file limit to $HEV_NOFILE; it stays at $(ulimit -n)"
+    exec "$HEV_BIN" "$CONFIG_FILE"
+) &
 HEV_PID=$!
 
 # Wait for hev-socks5-tunnel to create and configure the utun interface with 198.18.0.1

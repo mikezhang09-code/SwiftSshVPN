@@ -27,7 +27,7 @@ Most checks are automated by `Scripts/mac-validate.sh`:
 | `fault freeze-ssh` | VPN connected | Freezes every SSH worker, so the tunnel looks blackholed. Expects bounded detection, new workers and traffic back. |
 | `fault kill-hev` | VPN connected | Kills `hev-socks5-tunnel`. Expects the helper to repair the tunnel, and that the tunnel is still up 10 s later. Follows the killed run's helper log live, with each line in ms since the kill, and times each stage: the helper noticing, its cleanup, the app's new tunnel, traffic back. |
 | `fault restart-helper` | VPN connected | Restarts the privileged helper daemon. Expects traffic to keep flowing, the tunnel to still be up 10 s later, the kill-switch rules to stay unchanged, and the new daemon to adopt the live run (a warning if the app had to rebuild it). Follows the daemon log live during the restart. |
-| `soak [minutes]` | VPN connected | Every 60 s: app and hev memory, the app's open files, the SSH worker set, tunnel state, reachability with latency, and the physical network. When traffic fails with the tunnel up, tests each layer on its own (DNS through the tunnel, HTTPS to an IP through the tunnel, HTTPS straight through the app's SOCKS port) into the `diag` column. Writes a CSV, then summarizes it: outages, longest outage, network changes, failed layers. Ctrl-C stops early and still prints the summary. |
+| `soak [minutes]` | VPN connected | Every 60 s: app and hev memory, open files of the app and of hev, the SSH worker set, tunnel state, reachability with latency, and the physical network. When traffic fails with the tunnel up, it tests each layer on its own and records the results in the `diag` column: a lookup the way apps do it, a lookup over UDP and over TCP straight to 1.1.1.1, HTTPS to an IP through the tunnel, and HTTPS straight through the app's SOCKS port. It also records the nameserver in use. At the start of each outage, it saves hev's sockets and the end of hev's log to `…-outages.txt`. Writes a CSV, then summarizes it: outages, longest outage, network changes, failed layers. Ctrl-C stops early and still prints the summary. |
 | `cleanup` | After Disconnect | No utun, tunnel routes, VPS host route, kill-switch rules, hev or SSH workers left behind. Lists DNS per network service and the Tailscale exit node state, and checks that the internet works without the VPN. |
 
 The script reads the VPS address from the SSH workers' own TCP connections. If it cannot, set the address explicitly, for example `VPS_IP=138.2.31.190 Scripts/mac-validate.sh routes`.
@@ -145,6 +145,9 @@ Record outcomes here, with the commit tested.
 | 2026-12-02 | `347649d` | 1 Recommended | Partly passed | `routes` 13/13. `freeze-ssh` recovered in 30 s with new workers. `kill-hev` recovered in 23 s and stayed up (bug 2 fixed). `restart-helper` passed, but the app rebuilt the run instead of the daemon adopting it. `cleanup` passed. `leak 60` failed: 47 packets from Chrome, Electron apps, `node`, Cloudflare WARP and Tailscale left Wi-Fi. The capture began 30 s after Connect, so these are probably connections opened before Connect (round 3 checks this). |
 | 2026-12-02 | `347649d` | 2 Strict PF | Passed | `routes` 14/14. `leak 120 recovery` was clean, including the forced repair: **the key Kill Switch test passed**. `restart-helper` passed, rules unchanged (the run was again rebuilt, not adopted). `cleanup` passed. |
 | 2026-12-02 | `347649d` | 3 Soak | Failed (173 min) | Memory and open files level off: app 188–221 MB, hev back to 19 MB, open files back to 180–300. The bug 1 fix works: after a network switch, reconnects that failed with `Can't assign requested address` recovered in 15 s and 7 s, against 3–19 min in round 1. Two long outages remain (bug 3), plus a needless failover after a wake (bug 4). |
+| 2026-12-02 | `3564234` | 1 Recommended | Inconclusive | Built from `3564234`, not the latest commit, so the cleanup and log fixes were not in it. `leak 60`: the script's attribution step crashed on macOS awk, so its warning that 120 packets were all Tailscale's was never checked (script bug, fixed). Tailscale was still running. `kill-hev` recovered in 22 s; the helper's cleanup still took 20 s, as expected without the fix. `restart-helper`: traffic in 8 s, run rebuilt, not adopted. `cleanup` passed. |
+| 2026-12-02 | `3564234` | 2 Strict PF | Passed | `leak 90` while `restart-helper` ran: no packet left Wi-Fi outside the SSH connection, and no DNS to the router. `restart-helper`: traffic in 0 s, 17 rules unchanged, run rebuilt, not adopted. `cleanup` passed. |
+| 2026-12-02 | `3564234` | 3 Soak | Failed (180 min) | 148 samples, two outages: 24 min after a hotspot → home Wi-Fi → hotspot switch, and 17 min after a 22-minute sleep. Both were DNS only: every failed sample with the tunnel up read `dns:fail ip:ok socks:ok` (bug 3, narrowed). After the sleep the app reconnected to the same VPS (bug 4 fix held). Memory flat: app 140–236 MB, hev 18–74 MB. Left connected overnight after the soak, it failed over twice to backup servers during dark wakes (bug 5). |
 | | | Tailscale user change | Not run | |
 
 ### First round findings (2026-12-02)
@@ -226,3 +229,42 @@ Pull the branch, quit the app, rebuild and open it. The app asks for the admin p
 
    After a long sleep, the app should reconnect to the same VPS, not a backup. During an outage, also export a support bundle.
 5. The **Tailscale user-change check**.
+
+### Third round findings (2026-12-03)
+
+**The Mac ran the previous build.** The helper's "Killed: 9" message points at line 1042 of `vpn-helper.sh`, which is the main loop's end only in `3564234`, and the SOCKS server stopped logging after 30 trace lines, as in that build. So the 20 s cleanup fix and the per-minute log limit in `273d860` were not tested. Round 4 starts by checking the build.
+
+**Bug 3 narrowed to DNS.**
+- In both outages, new TCP connections through the tunnel worked (`ip:ok`, `socks:ok`), but name lookups failed (`dns:fail`). Apps fail because they cannot resolve names.
+- As in round 2, the app held 1,100–1,230 open files during each outage, against 170–540 otherwise, and hev's memory rose to 46–74 MB. Neither outage's end matched anything the app did: the first ended about a minute after a routine pool refresh, the second with nothing in the app's log.
+- A lead, not yet proven: hev runs with launchd's default limit of 256 open files. Its own attempt to raise the limit asks for more than macOS allows, so it fails. hev uses two descriptors for every UDP session, DNS included, and keeps each session for its 10-minute read-write timeout. After a network change, DNS retries could fill its descriptors, so new lookups fail. This lead does not explain why new TCP connections still worked.
+- Fix: the helper now starts hev with a limit of 10,240 open files, and says so in its log if it cannot raise it.
+- To prove or rule out the lead:
+  - The soak records hev's open files (`fds app/hev`).
+  - `diag` separates the lookup layers: `udp53` (hev's UDP relay and the app's DNS forwarder), `tcp53` (TCP, skipping the forwarder), and `ns` (the nameserver macOS uses).
+  - At the start of each outage, the soak saves hev's sockets by kind and the end of hev's own log to `…-outages.txt`.
+
+**Bug 5: failover during dark wakes.**
+- Overnight, with the Mac asleep, the app moved from the Tokyo VPS to GCP-east at 03:07, then to GCP-central at 06:49.
+- Each time, the failing attempts happened while the network was down (`up:` with no interface) or within 12 s of it coming back. ssh exited with status 255 and no message, so the attempts counted as server failures.
+- Two causes, both fixed:
+  - ssh's last error line could be dropped. The app stopped reading ssh's error output as soon as the process exited, sometimes before reading its last line. The reader now runs until the end of the output, and the app waits up to 0.5 s for that line instead of 0.1 s.
+  - A failed attempt now never counts toward failover if the path has no physical uplink, or if the path changed during the attempt or in the 15 s before it.
+- Otherwise the session stayed up all night through repeated dark wakes, reconnecting each time.
+
+**Script fixes.**
+- `leak`: the step that names each leaking process used `x == "old" ? … : …` unparenthesized inside `printf`. macOS awk rejects that, and the step crashed. With no attribution, the verdict fell through to "only other VPN clients leaked". The expression is fixed, and every awk program in the script now parses with the one true awk (the awk macOS ships). If attribution ever produces nothing again, the check fails and lists the raw destinations instead.
+- `soak`: hev's open files, the extra `diag` layers, and the outage details file, as above.
+
+### Fourth round: what to run
+
+Pull the branch, quit the app, rebuild and open it. **Check the build first:** the app must ask for the admin password on Connect (the helper changed). If it does not, the old build is still running.
+
+1. **Session 1**, Recommended profile, with Tailscale and Cloudflare WARP quit:
+   - Run `leak 60` a minute after Connect. Expect PASS, or at most the "opened before the capture" warning.
+   - Run `fault kill-hev`. The killed run's log should include "utunN is already gone", and the cleanup should finish in about 1 s, not 20 s.
+   - Run `fault restart-helper`.
+2. **Session 3**: `soak 180`, with a home Wi-Fi → hotspot switch and a sleep of 20 minutes or more. Send back the CSV, the report, and the `…-outages.txt` file if one was written.
+3. **Overnight**: leave the VPN connected while the Mac sleeps. The next morning, the app should still be on the Tokyo VPS, and the log should show no "Auto-failing over".
+4. Copy both `disconnects.log` files, as before.
+5. The **Tailscale user-change check** (still not run).

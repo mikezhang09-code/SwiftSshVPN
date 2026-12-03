@@ -539,6 +539,43 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertNil(VPNManager.localNetworkFault("ssh: connect to host 1.2.3.4 port 22: No route to host"))
     }
 
+    func testFailuresWhileTheNetworkIsDownOrSettlingDoNotCountTowardFailover() {
+        // Seen overnight in the third Mac round: during dark wakes ssh exited with status 255
+        // and no message while the path had no uplink or had changed seconds earlier, and the
+        // session failed over twice to slower backup servers.
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let wifi = NetworkPathSnapshot(isUp: true, interfaces: ["en0"])
+
+        XCTAssertEqual(
+            VPNManager.localNetworkState(
+                path: NetworkPathSnapshot(isUp: true, interfaces: []),
+                lastPathChangeAt: nil,
+                attemptStartedAt: start
+            ),
+            .noUplink,
+            "\"up:\" with no physical interface is no network at all"
+        )
+        XCTAssertEqual(
+            VPNManager.localNetworkState(path: NetworkPathSnapshot(isUp: false, interfaces: ["en0"]), lastPathChangeAt: nil, attemptStartedAt: start),
+            .noUplink
+        )
+        XCTAssertEqual(
+            VPNManager.localNetworkState(path: wifi, lastPathChangeAt: start.addingTimeInterval(-12), attemptStartedAt: start),
+            .networkChanging,
+            "the path came up 12 s before the attempt"
+        )
+        XCTAssertEqual(
+            VPNManager.localNetworkState(path: wifi, lastPathChangeAt: start.addingTimeInterval(1), attemptStartedAt: start),
+            .networkChanging,
+            "the path changed during the attempt"
+        )
+        XCTAssertNil(
+            VPNManager.localNetworkState(path: wifi, lastPathChangeAt: start.addingTimeInterval(-60), attemptStartedAt: start),
+            "a settled network leaves the failure to the server"
+        )
+        XCTAssertNil(VPNManager.localNetworkState(path: nil, lastPathChangeAt: nil, attemptStartedAt: start))
+    }
+
     func testRouteRefreshRequestsAreSpacedOut() {
         let t0 = Date(timeIntervalSince1970: 1_000_000)
         XCTAssertTrue(VPNManager.routeRefreshDue(lastRequestAt: nil, now: t0))

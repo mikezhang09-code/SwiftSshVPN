@@ -365,6 +365,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private var sleepObserver: NSObjectProtocol?
     private var sleptAt: Date?
     private var lastPathSnapshot: NetworkPathSnapshot?
+    /// When the path monitor last reported a change, for judging whether a failed reconnect
+    /// attempt overlapped the network settling.
+    private var lastPathChangeAt: Date?
     private var pathDebouncer = NetworkPathDebouncer()
     private var debouncedRefreshTask: Task<Void, Never>?
     private var attemptStartedAt = Date()
@@ -1643,8 +1646,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         reconnectTask = Task { @MainActor in
             var retryIdx = 0
             // Attempts that failed because of this Mac's own network (no usable source address
-            // while an interface rejoins) say nothing about the server, so they do not count
-            // toward failing over to a backup VPS.
+            // while an interface rejoins, no uplink, or a path that changed during the attempt)
+            // say nothing about the server, so they do not count toward failing over to a
+            // backup VPS.
             var serverAttributableFailures = 0
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
                 let waitSec = Self.reconnectDelaySeconds(attempt: retryIdx, maxDelaySeconds: maxDelay)
@@ -1661,6 +1665,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 guard !Task.isCancelled, self.connectionAttemptId == attemptId, self.isReconnecting else { return }
 
                 self.state = .reconnecting("Connecting SSH workers (attempt #\(retryIdx))...")
+                let attemptStartedAt = Date()
                 do {
                     let procs = try await self.launchOpenSshPool(config: config, attemptId: attemptId)
                     guard !Task.isCancelled, self.connectionAttemptId == attemptId else {
@@ -1689,7 +1694,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     return
                 } catch {
                     self.appendLog("[ssh] Reconnect attempt #\(retryIdx) failed: \(error.localizedDescription)")
-                    if let fault = Self.localNetworkFault(error.localizedDescription) {
+                    if let fault = self.localFault(forFailure: error.localizedDescription, attemptStartedAt: attemptStartedAt) {
                         self.recordEvent(
                             category: .pool,
                             eventName: "reconnect_local_network_fault",
@@ -1768,6 +1773,39 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         localNetworkFault(message) != nil
     }
 
+    /// How long after a path change a failed attempt is still put down to the network settling.
+    nonisolated static let pathSettleSeconds: TimeInterval = 15
+
+    /// Classifies a failed reconnect attempt from the Mac's network state, for failures whose
+    /// message says nothing useful (ssh can exit with status 255 and no message in a dark wake).
+    ///
+    /// - Parameter path: the latest path snapshot, nil when none has been seen yet.
+    /// - Parameter lastPathChangeAt: when the path last changed, nil when it has not.
+    nonisolated static func localNetworkState(
+        path: NetworkPathSnapshot?,
+        lastPathChangeAt: Date?,
+        attemptStartedAt: Date
+    ) -> LocalNetworkFault? {
+        if let path, !path.isUp || path.interfaces.isEmpty {
+            return .noUplink
+        }
+        if let lastPathChangeAt,
+           lastPathChangeAt >= attemptStartedAt.addingTimeInterval(-pathSettleSeconds) {
+            return .networkChanging
+        }
+        return nil
+    }
+
+    /// The reason a failed reconnect attempt does not count toward failover, or nil when it does.
+    private func localFault(forFailure message: String, attemptStartedAt: Date) -> LocalNetworkFault? {
+        Self.localNetworkFault(message)
+            ?? Self.localNetworkState(
+                path: lastPathSnapshot,
+                lastPathChangeAt: lastPathChangeAt,
+                attemptStartedAt: attemptStartedAt
+            )
+    }
+
     nonisolated static func classifyLibsshFailure(reason: String) -> LibsshFailureClass {
         let lower = reason.lowercased()
         if lower.contains("host key")
@@ -1843,6 +1881,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 guard !Task.isCancelled, self.connectionAttemptId == attemptId, self.isReconnecting else { return }
 
                 self.state = .reconnecting("Reconnecting SSH session (attempt #\(attempt))...")
+                let attemptStartedAt = Date()
                 let outcome = await self.attemptLibsshConnect(config: config, attemptId: attemptId)
                 guard self.connectionAttemptId == attemptId, self.isReconnecting else {
                     if case .connected(let session, _) = outcome {
@@ -1904,7 +1943,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         consecutiveAuthFailures = 0
                     }
 
-                    if let fault = Self.localNetworkFault(reason) {
+                    if let fault = self.localFault(forFailure: reason, attemptStartedAt: attemptStartedAt) {
                         self.appendLog("[CSSH] Local network not ready (\(fault.logDescription)); retrying without counting toward failover")
                         if fault == .addressNotAvailable {
                             await self.requestHelperRouteRefreshIfDue(reason: "CSSH reconnect could not get a source address")
@@ -2469,6 +2508,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         pathMonitor?.cancel()
         let monitor = NWPathMonitor()
         lastPathSnapshot = nil
+        lastPathChangeAt = nil
         monitor.pathUpdateHandler = { [weak self] path in
             let isUp = path.status == .satisfied
             let uplinks = NetworkPathSnapshot.uplinkInterfaces(from: path.availableInterfaces.map(\.name))
@@ -2508,6 +2548,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     routeFingerprint: resolvedRoute
                 )
                 self.lastPathSnapshot = merged
+                self.lastPathChangeAt = Date()
                 self.appendLog("[Network] Path changed (\(merged.summary))")
                 self.recordEvent(category: .sshPath, eventName: "path_changed", reasonCode: merged.summary, networkFingerprint: merged.summary)
 
@@ -3997,11 +4038,19 @@ enum LocalNetworkFault: String, Sendable {
     /// ENETUNREACH or ENETDOWN: no route or no interface at all, typically in the seconds
     /// after a wake before the network is back.
     case networkUnreachable = "network_unreachable"
+    /// The path monitor saw no physical uplink when the attempt failed, whatever ssh said.
+    /// During a dark wake ssh can exit with status 255 and no message at all.
+    case noUplink = "no_uplink"
+    /// The network changed during the attempt or just before it, so its failure says more
+    /// about the network settling than about the server.
+    case networkChanging = "network_changing"
 
     var logDescription: String {
         switch self {
         case .addressNotAvailable: return "no usable source address"
         case .networkUnreachable: return "network unreachable"
+        case .noUplink: return "no network connection"
+        case .networkChanging: return "the network changed during the attempt"
         }
     }
 }
