@@ -258,13 +258,86 @@ Pull the branch, quit the app, rebuild and open it. The app asks for the admin p
 
 ### Fourth round: what to run
 
-Pull the branch, quit the app, rebuild and open it. **Check the build first:** the app must ask for the admin password on Connect (the helper changed). If it does not, the old build is still running.
+About 30 minutes plus a 3-hour soak; the overnight check can follow the soak directly. Run every command in Terminal from the repository folder on the Mac.
 
-1. **Session 1**, Recommended profile, with Tailscale and Cloudflare WARP quit:
-   - Run `leak 60` a minute after Connect. Expect PASS, or at most the "opened before the capture" warning.
-   - Run `fault kill-hev`. The killed run's log should include "utunN is already gone", and the cleanup should finish in about 1 s, not 20 s.
-   - Run `fault restart-helper`.
-2. **Session 3**: `soak 180`, with a home Wi-Fi → hotspot switch and a sleep of 20 minutes or more. Send back the CSV, the report, and the `…-outages.txt` file if one was written.
-3. **Overnight**: leave the VPN connected while the Mac sleeps. The next morning, the app should still be on the Tokyo VPS, and the log should show no "Auto-failing over".
-4. Copy both `disconnects.log` files, as before.
-5. The **Tailscale exit-node change check** (same Tailscale account; you switch the exit node while connected) (still not run).
+#### 0. Prepare (5 min)
+
+1. Quit SwiftSshVPN.
+2. Update and rebuild:
+   ```
+   git checkout test/sprint4-mac-validation
+   git pull
+   ./build-app.sh
+   open build/SwiftSshVPN.app
+   ```
+3. Quit **Tailscale** and **Cloudflare WARP**.
+4. Optional: move the old `swiftsshvpn-*` files off the Desktop, so this round's reports are easy to pick out.
+
+#### 1. Session 1: Recommended profile (about 15 min)
+
+1. Choose the **Recommended** profile and click **Connect**. **The app must ask for the admin password**, because the helper changed. If it does not, the old build is still running: go back to step 0.
+2. Wait 1 minute, then run:
+   ```
+   Scripts/mac-validate.sh leak 60
+   Scripts/mac-validate.sh fault kill-hev
+   Scripts/mac-validate.sh fault restart-helper
+   ```
+3. Click **Disconnect**, then run:
+   ```
+   Scripts/mac-validate.sh cleanup
+   ```
+
+Expected:
+
+- `leak 60`: PASS, or at most the "opened before the capture" warning, and no awk error.
+- `fault kill-hev`: the killed run's helper log includes "utunN is already gone". The cleanup finishes in about 1 s, not 20 s, and traffic is back within a few seconds.
+- `fault restart-helper`: traffic keeps flowing. A WARN that the run was rebuilt rather than adopted is still expected (an open issue).
+- `cleanup`: every line passes.
+
+#### 2. Tailscale exit-node change check (about 5 min)
+
+The same Tailscale account throughout; only the exit node changes. This needs two exit nodes in the tailnet; skip it with only one.
+
+1. Start Tailscale and choose exit node **A**.
+2. Click **Connect** in SwiftSshVPN.
+3. While connected, choose exit node **B** in Tailscale's menu.
+4. Click **Disconnect**.
+
+Expected: Tailscale still shows **B**. Note what it shows. From here on, use Tailscale as usual.
+
+#### 3. Soak (3 hours)
+
+1. With the **Recommended** profile, click **Connect**, then run:
+   ```
+   Scripts/mac-validate.sh soak 180
+   ```
+2. Leave that Terminal window open and use the Mac normally. During the run, also:
+   - switch from home Wi-Fi to the hotspot (and back, if you like)
+   - sleep the Mac for **20 minutes or more**, then wake it
+3. Optional: if the internet fails during the soak, export a support bundle (**Diagnostics → Export Support Bundle…**) while it is failing.
+4. When the soak ends, **do not disconnect**. Go straight to step 4.
+
+#### 4. Overnight check
+
+1. Leave the VPN connected and let the Mac sleep overnight.
+2. The next morning, before anything else, note the server the app shows. It should still be the Tokyo VPS (e2-ubuntu, 138.2.31.190). The log should show no "Auto-failing over".
+3. Click **Disconnect**, then run:
+   ```
+   Scripts/mac-validate.sh cleanup
+   ```
+
+#### 5. What to send back
+
+Put everything in `test_results/round4/` on the review machine, so the round 3 files with the same names are not overwritten:
+
+- From the Desktop:
+  - `swiftsshvpn-leak-*.txt`
+  - `swiftsshvpn-fault-*.txt` (two files)
+  - `swiftsshvpn-cleanup-*.txt`
+  - `swiftsshvpn-soak-*.txt` and `swiftsshvpn-soak-*.csv`
+  - `swiftsshvpn-soak-*-outages.txt`, if one was written. If none exists, the soak had no outages.
+- `disconnects.log` and `disconnects.log.1` from `logs/` in the repository folder, copied after the overnight check.
+- The support bundle, if one was exported.
+- What Tailscale showed in step 2.
+
+If the internet does not work after Disconnect at any point, follow "If the network gets stuck" above before rebooting.
