@@ -262,7 +262,7 @@ cmd_leak() {
     need_vpn
 
     if [ -n "$(tailscale_bin)" ] && pgrep -qf '[Tt]ailscale|io\.tailscale\.ipn'; then
-        warn "Tailscale is running; its own encrypted traffic leaves on $PHYS and will be listed below. Quit Tailscale for a clean result."
+        warn "Tailscale is running (its network extension keeps running after the menu-bar app quits; turn it off in System Settings → VPN). Its own encrypted traffic leaves on $PHYS; it is listed below but does not count as a leak."
     fi
 
     local dir pcap local_addrs
@@ -356,9 +356,16 @@ cmd_leak() {
             if (!(src in mine)) next
             key = dst ":" port($5)
             if (lan(dst)) { if (port($5) == "53") dns[key]++; else lanc[key]++ }
+            else if ($0 ~ /ICMP/ && $0 ~ /unreachable|time exceeded|packet too big|parameter problem/) {
+                # The kernel answering a stray packet from outside, such as "port unreachable" for a
+                # socket that has closed. It carries no data of ours, so it is not a leak.
+                icmperr[key]++
+            }
             else {
                 leak[key]++
-                proto[key] = ($0 ~ /Flags \[/) ? "TCP" : (($0 ~ /UDP|udp/) ? "UDP" : "other")
+                # tcpdump does not always say "UDP" (QUIC prints as "quic, protected"), so a packet
+                # with ports that is neither TCP nor ICMP counts as UDP.
+                proto[key] = ($0 ~ /Flags \[/) ? "TCP" : (($0 ~ /ICMP/) ? "ICMP" : ((port($5) != "-") ? "UDP" : "other"))
                 # A TCP flow is new if we sent its SYN during the capture; UDP and ICMP count as new.
                 if ($0 !~ /Flags \[/ || $0 ~ /Flags \[S\]/) fresh[key] = 1
             }
@@ -367,12 +374,14 @@ cmd_leak() {
             for (k in leak) { printf "LEAK %s %d %s %s\n", k, leak[k], ((k in fresh) ? "new" : "old"), proto[k] }
             for (k in dns)  { printf "LANDNS %s %d\n", k, dns[k] }
             for (k in lanc) { printf "LAN %s %d\n", k, lanc[k] }
+            for (k in icmperr) { printf "ICMPERR %s %d\n", k, icmperr[k] }
         }' > "$dir/classified.txt"
 
-    local leaks landns lanpk
+    local leaks landns lanpk icmperrs
     leaks="$(awk '$1 == "LEAK" {s += $3} END {print s + 0}' "$dir/classified.txt")"
     landns="$(awk '$1 == "LANDNS" {s += $3} END {print s + 0}' "$dir/classified.txt")"
     lanpk="$(awk '$1 == "LAN" {s += $3} END {print s + 0}' "$dir/classified.txt")"
+    icmperrs="$(awk '$1 == "ICMPERR" {s += $3} END {print s + 0}' "$dir/classified.txt")"
     info "captured $(sudo /usr/sbin/tcpdump -n -r "$pcap" 2>/dev/null | wc -l | tr -d ' ') non-SSH packets on $PHYS"
 
     # Name the processes that had a connection to each leaked destination.
@@ -395,7 +404,7 @@ cmd_leak() {
         fail "$leaks packet(s) left $PHYS for the internet outside the tunnel, and the script could not attribute them; destinations:"
         awk '$1 == "LEAK" {print "        " $2 "  " $3 " " $5 " packets  (" $4 ")"}' "$dir/classified.txt" | head -15
     elif [ -z "$others" ]; then
-        warn "$leaks packet(s) left $PHYS from another VPN client's own connections (Tailscale, Cloudflare WARP); quit them for a clean result:"
+        warn "$leaks packet(s) left $PHYS from another VPN client's own connections (Tailscale, Cloudflare WARP). These are not leaks; their background services keep running after the menu-bar apps quit:"
         head -15 "$dir/leaks.txt"
     elif ! echo "$others" | grep -qv 'opened before the capture'; then
         warn "$leaks packet(s) left $PHYS on connections that were already open before the capture began. macOS keeps a connection on the interface it started on, so connections opened before Connect stay outside the tunnel until they close; the Strict Kill Switch profile blocks them. Destinations:"
@@ -411,6 +420,7 @@ cmd_leak() {
         awk '$1 == "LANDNS" {print "        " $2 "  " $3 " packets"}' "$dir/classified.txt"
     fi
     info "$lanpk other LAN packet(s) (expected with LAN bypass on)"
+    [ "$icmperrs" -gt 0 ] && info "$icmperrs ICMP error reply(s) to the internet, such as \"port unreachable\" for a socket that had closed; they carry no data and are not leaks"
     [ "$recovery" = "recovery" ] && info "this capture included a forced recovery"
     info "raw capture kept at $pcap"
     summary
