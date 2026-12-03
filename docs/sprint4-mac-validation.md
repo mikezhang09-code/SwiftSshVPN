@@ -148,7 +148,10 @@ Record outcomes here, with the commit tested.
 | 2026-12-02 | `3564234` | 1 Recommended | Inconclusive | Built from `3564234`, not the latest commit, so the cleanup and log fixes were not in it. `leak 60`: the script's attribution step crashed on macOS awk, so its warning that 120 packets were all Tailscale's was never checked (script bug, fixed). Tailscale was still running. `kill-hev` recovered in 22 s; the helper's cleanup still took 20 s, as expected without the fix. `restart-helper`: traffic in 8 s, run rebuilt, not adopted. `cleanup` passed. |
 | 2026-12-02 | `3564234` | 2 Strict PF | Passed | `leak 90` while `restart-helper` ran: no packet left Wi-Fi outside the SSH connection, and no DNS to the router. `restart-helper`: traffic in 0 s, 17 rules unchanged, run rebuilt, not adopted. `cleanup` passed. |
 | 2026-12-02 | `3564234` | 3 Soak | Failed (180 min) | 148 samples, two outages: 24 min after a hotspot → home Wi-Fi → hotspot switch, and 17 min after a 22-minute sleep. Both were DNS only: every failed sample with the tunnel up read `dns:fail ip:ok socks:ok` (bug 3, narrowed). After the sleep the app reconnected to the same VPS (bug 4 fix held). Memory flat: app 140–236 MB, hev 18–74 MB. Left connected overnight after the soak, it failed over twice to backup servers during dark wakes (bug 5). |
-| | | Tailscale exit-node change | Not run | |
+| 2026-12-03 | `7fcf39e` | 1 Recommended | Partly passed | `kill-hev`: the helper noticed in 398 ms and finished its cleanup in 471 ms ("utun11 is already gone"), and traffic was back in 2 s; **the 20 s cleanup is fixed**. `restart-helper`: traffic in 8 s, run rebuilt, not adopted (still open). `cleanup` passed. `leak 60` failed: 23 packets, from Chrome to Google and GitHub and from Tailscale (still running). Three of the five destinations were connections opened before the capture. Chrome's 7 packets to Google over IPv6 had no SYN marker, so they were either a new TCP connection or UDP (QUIC), which the script always counted as new. The script now prints each flow's protocol. |
+| 2026-12-03 | `7fcf39e` | Tailscale exit-node change | Passed | The exit node chosen while the VPN was connected was kept after Disconnect. |
+| 2026-12-03 | `7fcf39e` | 3 Soak | Failed (180 min) | 171 samples, 4 outages. Three lasted one sample each, during hotspot ↔ home Wi-Fi switches. Two longer ones (10:35–10:44, and 10:49–10:56 after a 4-minute recovery) were **UDP DNS only**: `udp53:fail tcp53:ok ip:ok socks:ok`. hev's open files reached 3,096, so the 10,240 limit took effect, and the cause was hev's fixed table of UDP sessions, not its file limit (bug 3, found; see below). Memory flat: app 114–213 MB, hev 8–60 MB. |
+| 2026-12-03 | `7fcf39e` | Overnight | Not yet run | |
 
 ### First round findings (2026-12-02)
 
@@ -341,3 +344,78 @@ Put everything in `test_results/round4/` on the review machine, so the round 3 f
 - What Tailscale showed in step 2.
 
 If the internet does not work after Disconnect at any point, follow "If the network gets stuck" above before rebooting.
+
+### Fourth round findings (2026-12-03)
+
+**Confirmed fixed.** The helper's cleanup after a hev crash now takes 0.5 s instead of 20 s. The Tailscale exit node chosen during the VPN survives Disconnect.
+
+**Bug 3 found: hev runs out of UDP session slots.**
+- The vendored hev's lwIP has a fixed table of 1,024 UDP slots (`MEMP_NUM_UDP_PCB` in `third-part/lwip/src/ports/include/lwipopts.h`, with `MEMP_MEM_MALLOC` off). Its listener takes one; every UDP flow (one per DNS query source port) takes another.
+- hev keeps a UDP session, and its slot, until the session's SOCKS control connection closes or its 10-minute read-write timeout passes.
+- When the table is full, `udp_input` drops each new flow without a log line. TCP has its own table of 4,096, so TCP keeps working.
+- The soak matches this exactly:
+  - After the network flapped at 10:35–10:37, hev's open files held flat at 3,084–3,096 until 10:44. Each UDP session holds three descriptors (one TCP control connection and a UDP socket, which hev duplicates), so this is 1,023 sessions plus hev's own files.
+  - hev logged nothing from 10:37 to 10:47: the dropped flows never reached its SOCKS code.
+  - DNS worked again at 10:44–10:48 as the first sessions timed out, failed again from 10:49 while those freed slots filled, and recovered for good at 10:56, when hev's open files fell from 2,632 to 417.
+- Flows pile up fastest while DNS is failing. After the network switch at 10:26, retries with new source ports took hev from 1,127 to 3,081 open files in 80 s.
+- Full reconnects hid the problem: the kill switch closes every SOCKS connection, so all of hev's UDP sessions end with it. A pool refresh does not close them, and the long outages followed pool refreshes.
+- hev's file limit was not the cause. With the round 3 fix, hev went well past 256 open files.
+- The vendored hev binds its UDP listener to port 53 and answers other UDP with "port unreachable", so every hev UDP session is DNS.
+
+**Fix.** The app closes each UDP ASSOCIATE's control connection 30 s after opening it (120 s when the udpgw relay is on). This ends hev's session and frees its slot. A DNS exchange takes seconds. If a client sends again on the same flow, hev opens a new association. At most about 30 s of flows now hold slots, against 10 minutes before.
+
+**Script changes.**
+- `leak` prints each leaked flow's protocol. A UDP flow is marked "the capture cannot tell when it started", because there is no SYN to see.
+- `soak` records hev's UDP and TCP sockets separately (`hev udp N tcp N`, CSV columns `hev_udp` and `hev_tcp`). With the fix, hev's TCP sockets should stay in the hundreds.
+
+### Fifth round: what to run
+
+About 15 minutes plus a 3-hour soak. If the round 4 overnight check has not been run yet, run it first on the build you have (round 4, step 4), and send its files to `test_results/round4/`.
+
+#### 0. Prepare (5 min)
+
+1. Quit SwiftSshVPN.
+2. Update and rebuild:
+   ```
+   git checkout test/sprint4-mac-validation
+   git pull
+   ./build-app.sh
+   open build/SwiftSshVPN.app
+   ```
+3. Check the build: this command must print `1`.
+   ```
+   grep -c "The app ends each UDP session" build/SwiftSshVPN.app/Contents/Resources/vpn-helper.sh
+   ```
+4. Quit **Tailscale** and **Cloudflare WARP** for step 1.
+
+#### 1. Leak check with fresh connections (about 5 min)
+
+1. Choose the **Recommended** profile and click **Connect**. The app asks for the admin password, because the helper changed.
+2. Quit Chrome completely (**⌘Q**) and open it again, so that its connections start inside the tunnel. Browse a few Google pages.
+3. Wait 1 minute, then run:
+   ```
+   Scripts/mac-validate.sh leak 60
+   ```
+
+Expected: PASS, or only flows marked "opened before the capture". Any other leaked flow now shows TCP or UDP. A Chrome flow opened after the restart means Chrome is bypassing the tunnel's routes.
+
+#### 2. Soak (3 hours)
+
+1. Start Tailscale again if you use it. Stay connected with **Recommended** and run:
+   ```
+   Scripts/mac-validate.sh soak 180
+   ```
+2. Use the Mac normally. As in round 4, switch between home Wi-Fi and the hotspot a few times, and sleep the Mac for 20 minutes or more once.
+
+Expected:
+
+- Outages only during the network switches and the wake, each a sample or two long.
+- No run of failed samples reading `udp53:fail tcp53:ok`.
+- hev's TCP sockets (`hev udp N tcp N`) stay in the hundreds and fall back within a minute after a switch.
+
+#### 3. What to send back
+
+Put everything in `test_results/round5/`:
+
+- From the Desktop: `swiftsshvpn-leak-*.txt`, `swiftsshvpn-soak-*.txt`, `swiftsshvpn-soak-*.csv`, and `swiftsshvpn-soak-*-outages.txt` if one was written.
+- `disconnects.log` and `disconnects.log.1` from `logs/` in the repository folder.

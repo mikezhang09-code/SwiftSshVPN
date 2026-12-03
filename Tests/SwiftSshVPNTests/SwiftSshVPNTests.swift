@@ -860,6 +860,71 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertEqual(replyData.dropFirst(10), Data("ntp-reply".utf8))
     }
 
+    /// Round 4 on the Mac: hev kept every DNS flow's association, and one of lwIP's 1,024 UDP
+    /// slots, for its 10-minute timeout; once they ran out, all UDP DNS failed for up to 10
+    /// minutes while TCP worked. The server now closes each association after a short lifetime.
+    func testUdpAssociationControlConnectionClosesAfterItsLifetime() throws {
+        XCTAssertEqual(Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp: false), 30)
+        XCTAssertEqual(Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp: true), 120)
+
+        let probeFd = try Socks5Dialer.createLoopbackListener(port: 0)
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(probeFd, $0, &boundLen)
+            }
+        }
+        let socksPort = UInt16(bigEndian: bound.sin_port)
+        Darwin.close(probeFd)
+
+        let server = Socks5Server(
+            port: socksPort,
+            transport: .openSsh(pool: OpenSshPortPool(ports: [1]), log: { _ in }),
+            udpAssociationLifetime: 0.4
+        )
+        try server.start()
+        defer { server.stop() }
+
+        let ctrlFd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(ctrlFd, 0)
+        defer { Darwin.close(ctrlFd) }
+        var socksAddr = sockaddr_in()
+        socksAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        socksAddr.sin_family = sa_family_t(AF_INET)
+        socksAddr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        socksAddr.sin_port = socksPort.bigEndian
+        let connRes = withUnsafePointer(to: &socksAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(ctrlFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(connRes, 0)
+        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        Darwin.setsockopt(ctrlFd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let greeting: [UInt8] = [0x05, 0x01, 0x00]
+        XCTAssertEqual(Darwin.send(ctrlFd, greeting, greeting.count, 0), greeting.count)
+        var gResp = [UInt8](repeating: 0, count: 2)
+        XCTAssertEqual(Darwin.recv(ctrlFd, &gResp, 2, 0), 2)
+        XCTAssertEqual(gResp, [0x05, 0x00])
+
+        // hev's request names no address (0.0.0.0:0).
+        let assocReq: [UInt8] = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+        XCTAssertEqual(Darwin.send(ctrlFd, assocReq, assocReq.count, 0), assocReq.count)
+        var assocResp = [UInt8](repeating: 0, count: 10)
+        XCTAssertEqual(Darwin.recv(ctrlFd, &assocResp, 10, MSG_WAITALL), 10)
+        XCTAssertEqual(assocResp[1], 0x00)
+        let associatedAt = Date()
+
+        var buf = [UInt8](repeating: 0, count: 16)
+        let n = Darwin.recv(ctrlFd, &buf, buf.count, 0)
+        XCTAssertEqual(n, 0, "the server should end the association by closing its control connection")
+        let open = Date().timeIntervalSince(associatedAt)
+        XCTAssertGreaterThanOrEqual(open, 0.25, "closed before its lifetime")
+        XCTAssertLessThan(open, 2.5)
+    }
+
     func testHttpProxyServerImmediateRebindOnSamePortSucceeds() throws {
         let probeFd = try Socks5Dialer.createLoopbackListener(port: 0)
         var bound = sockaddr_in()

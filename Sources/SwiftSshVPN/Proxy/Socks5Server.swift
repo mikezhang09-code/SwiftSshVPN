@@ -105,6 +105,7 @@ final class Socks5Server: @unchecked Sendable {
     private var udpReadSource: DispatchSourceRead?
     private let enableUdpRelay: Bool
     private let udpgwPort: UInt16
+    private let udpAssociationLifetime: TimeInterval
     private let blockIPv6Dns: Bool
     private let metricsCollector: RuntimeMetricsCollector?
     private var udpgwClient: UdpgwRelayClient?
@@ -170,6 +171,7 @@ final class Socks5Server: @unchecked Sendable {
         dnsServers: [String] = ["1.1.1.1", "8.8.8.8"],
         enableUdpRelay: Bool = false,
         udpgwPort: UInt16 = 7300,
+        udpAssociationLifetime: TimeInterval? = nil,
         blockIPv6Dns: Bool = false,
         metricsCollector: RuntimeMetricsCollector? = nil,
         onStatsUpdate: ((Int, UInt64, UInt64) -> Void)? = nil
@@ -182,6 +184,8 @@ final class Socks5Server: @unchecked Sendable {
         self.resolverHealth = DnsResolverHealthTracker(servers: resolvedServers)
         self.enableUdpRelay = enableUdpRelay
         self.udpgwPort = udpgwPort
+        self.udpAssociationLifetime = udpAssociationLifetime
+            ?? Self.defaultUdpAssociationLifetime(relaysNonDnsUdp: enableUdpRelay)
         self.blockIPv6Dns = blockIPv6Dns
         self.metricsCollector = metricsCollector
         self.onStatsUpdate = onStatsUpdate
@@ -248,6 +252,20 @@ final class Socks5Server: @unchecked Sendable {
     }
 
     // MARK: - UDP Relay (Persistent DNS-over-TCP with TTL Cache)
+
+    /// How long one UDP ASSOCIATE stays open before the server closes its control connection.
+    ///
+    /// hev-socks5-tunnel opens one association per UDP flow (each DNS query from a new source
+    /// port) and keeps it, with one of lwIP's 1,024 UDP slots, until the control connection
+    /// closes or its 10-minute read-write timeout passes. When the slots run out, lwIP drops
+    /// every new UDP flow without a trace, so DNS fails while TCP keeps working. Closing the
+    /// control connection ends hev's session and frees the slot. hev only forwards UDP to port
+    /// 53, and a DNS exchange takes seconds, so 30 s cuts nothing in use; a later datagram on
+    /// the same flow simply opens a new association. With the udpgw relay on, SOCKS clients
+    /// may carry longer UDP flows, so they get longer.
+    static func defaultUdpAssociationLifetime(relaysNonDnsUdp: Bool) -> TimeInterval {
+        relaysNonDnsUdp ? 120 : 30
+    }
 
     private func startUdpRelay() throws {
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
@@ -605,6 +623,7 @@ final class Socks5Server: @unchecked Sendable {
                 transport: transport,
                 localPort: port,
                 udpRelayPort: udpPort,
+                udpAssociationLifetime: udpAssociationLifetime,
                 queue: workerQueue,
                 ipv6Capability: ipv6Capability,
                 isKillSwitchBlocking: { [weak self] in self?.isKillSwitchBlocking() ?? true },
@@ -1502,6 +1521,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private let transport: TunnelTransport
     private let localPort: UInt16
     private let udpRelayPort: UInt16
+    private let udpAssociationLifetime: TimeInterval
     private let queue: DispatchQueue
     private let ipv6Capability: IPv6CapabilityTracker
     private let isKillSwitchBlocking: () -> Bool
@@ -1536,6 +1556,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
         transport: TunnelTransport,
         localPort: UInt16,
         udpRelayPort: UInt16,
+        udpAssociationLifetime: TimeInterval,
         queue: DispatchQueue,
         ipv6Capability: IPv6CapabilityTracker,
         isKillSwitchBlocking: @escaping () -> Bool,
@@ -1550,6 +1571,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
         self.transport = transport
         self.localPort = localPort
         self.udpRelayPort = udpRelayPort
+        self.udpAssociationLifetime = udpAssociationLifetime
         self.queue = queue
         self.ipv6Capability = ipv6Capability
         self.isKillSwitchBlocking = isKillSwitchBlocking
@@ -1667,6 +1689,13 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                 let reply: [UInt8] = [5, 0, 0, 1, 127, 0, 0, 1, UInt8(udpRelayPort >> 8), UInt8(udpRelayPort & 255)]
                 if !clientStream.writeBytes(reply) {
                     closeOnQueue()
+                    return
+                }
+                // Closing the control connection ends the client's association; see
+                // `Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp:)`.
+                queue.asyncAfter(deadline: .now() + udpAssociationLifetime) { [weak self] in
+                    guard let self, self.phase == .udpControl else { return }
+                    self.closeOnQueue()
                 }
             } else {
                 replyAndClose(code: 7)

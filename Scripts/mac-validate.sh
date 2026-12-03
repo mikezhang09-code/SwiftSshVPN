@@ -116,12 +116,14 @@ diagnose_layers() {
     echo "dns:$dns udp53:$udp tcp53:$tcp ip:$ipr socks:$socks ns:${ns:-none}"
 }
 
-# Open files held by hev (root-owned, so through sudo); empty when unknown.
+# Open files held by hev (root-owned, so through sudo) as "total udp tcp"; empty when unknown.
+# A hev UDP session holds one TCP control connection to the app and up to two UDP sockets.
 hev_fd_count() {
     local pid
     pid="$(pgrep -f "$HEV_PATTERN" | head -1)"
     [ -n "$pid" ] || return 0
-    sudo -n /usr/sbin/lsof -nP -p "$pid" 2>/dev/null | awk 'NR > 1' | wc -l | tr -d ' '
+    sudo -n /usr/sbin/lsof -nP -p "$pid" 2>/dev/null | awk 'NR > 1 { n++; if ($8 == "UDP") u++; if ($8 == "TCP") t++ }
+        END { if (n > 0) print n, u + 0, t + 0 }'
 }
 
 # Appends what an outage looks like from hev's side to FILE: its sockets by kind, and the end
@@ -356,12 +358,13 @@ cmd_leak() {
             if (lan(dst)) { if (port($5) == "53") dns[key]++; else lanc[key]++ }
             else {
                 leak[key]++
+                proto[key] = ($0 ~ /Flags \[/) ? "TCP" : (($0 ~ /UDP|udp/) ? "UDP" : "other")
                 # A TCP flow is new if we sent its SYN during the capture; UDP and ICMP count as new.
                 if ($0 !~ /Flags \[/ || $0 ~ /Flags \[S\]/) fresh[key] = 1
             }
         }
         END {
-            for (k in leak) { printf "LEAK %s %d %s\n", k, leak[k], ((k in fresh) ? "new" : "old") }
+            for (k in leak) { printf "LEAK %s %d %s %s\n", k, leak[k], ((k in fresh) ? "new" : "old"), proto[k] }
             for (k in dns)  { printf "LANDNS %s %d\n", k, dns[k] }
             for (k in lanc) { printf "LAN %s %d\n", k, lanc[k] }
         }' > "$dir/classified.txt"
@@ -378,7 +381,8 @@ cmd_leak() {
             split($0, f, " "); dst = f[2]; sub(/:[^:]*$/, "", dst)
             who = ""
             for (c in owner) if (index(c, "->" dst ":") || index(c, "->[" dst "]:")) { if (index(who, owner[c]) == 0) who = who (who ? ", " : "") owner[c] }
-            printf "        %s  %s packets  (%s)%s\n", f[2], f[3], (who ? who : "process unknown"), ((f[4] == "old") ? "  [opened before the capture]" : "")
+            note = (f[4] == "old") ? "  [opened before the capture]" : ((f[5] == "UDP") ? "  [UDP: the capture cannot tell when it started]" : "")
+            printf "        %s  %s %s packets  (%s)%s\n", f[2], f[3], f[5], (who ? who : "process unknown"), note
         }' "$dir/sockets.txt" "$dir/classified.txt" | sort -k2 -nr > "$dir/leaks.txt"
 
     # Other VPN clients send their own encrypted traffic on the physical interface by design.
@@ -389,7 +393,7 @@ cmd_leak() {
     elif [ ! -s "$dir/leaks.txt" ]; then
         # Never let a broken attribution step read as "only other VPN clients leaked".
         fail "$leaks packet(s) left $PHYS for the internet outside the tunnel, and the script could not attribute them; destinations:"
-        awk '$1 == "LEAK" {print "        " $2 "  " $3 " packets  (" $4 ")"}' "$dir/classified.txt" | head -15
+        awk '$1 == "LEAK" {print "        " $2 "  " $3 " " $5 " packets  (" $4 ")"}' "$dir/classified.txt" | head -15
     elif [ -z "$others" ]; then
         warn "$leaks packet(s) left $PHYS from another VPN client's own connections (Tailscale, Cloudflare WARP); quit them for a clean result:"
         head -15 "$dir/leaks.txt"
@@ -591,13 +595,13 @@ cmd_soak() {
     need_vpn
     local csv="$HOME/Desktop/swiftsshvpn-soak-$(date +%Y%m%d-%H%M%S).csv"
     local outages="${csv%.csv}-outages.txt"
-    echo "time,app_rss_mb,hev_rss_mb,ssh_workers,ssh_pids,app_fds,tunnel_up,pf_rules,trace_ms,egress,network,diag,hev_fds" > "$csv"
+    echo "time,app_rss_mb,hev_rss_mb,ssh_workers,ssh_pids,app_fds,tunnel_up,pf_rules,trace_ms,egress,network,diag,hev_fds,hev_udp,hev_tcp" > "$csv"
     info "sampling every $interval s for $minutes min into $csv"
     info "details of each outage go to $outages"
     info "use the Mac normally; also try sleep/wake and a Wi-Fi change during the run"
     info "press Ctrl-C to stop early; the summary is still printed"
 
-    local i=0 end app hev rss_app rss_hev pids workers fds hevfds up rules t ms ip net diag in_outage=0
+    local i=0 end app hev rss_app rss_hev pids workers fds hevfds hevudp hevtcp up rules t ms ip net diag in_outage=0
     SOAK_STOP=0
     trap 'SOAK_STOP=1' INT
     end=$(($(date +%s) + minutes * 60))
@@ -615,7 +619,7 @@ cmd_soak() {
         rules="$(pf_rule_count)"
         ms=""; ip=""
         diag=""
-        hevfds="$(hev_fd_count)"
+        read -r hevfds hevudp hevtcp <<< "$(hev_fd_count)"
         if t="$(trace 8)"; then
             set -- $t; ms="$1"; ip="$2"; in_outage=0
         elif [ "$up" -eq 1 ]; then
@@ -624,9 +628,9 @@ cmd_soak() {
             in_outage=1
         fi
         net="$(physical_default | awk '{print $2 "/" $1}')"
-        echo "$(date +%H:%M:%S),${rss_app:-},${rss_hev:-},$workers,$(echo "$pids" | tr ' ' '/'),${fds:-},$up,${rules:-0},$ms,$ip,$net,$diag,${hevfds:-}" >> "$csv"
-        printf '%s  app %s MB  hev %s MB  workers %s  fds %s/%s  tunnel %s  trace %s  %s%s\n' \
-            "$(date +%H:%M:%S)" "${rss_app:--}" "${rss_hev:--}" "$workers" "${fds:--}" "${hevfds:--}" "$up" "${ms:-FAIL}" "${net:-no network}" "${diag:+  [$diag]}"
+        echo "$(date +%H:%M:%S),${rss_app:-},${rss_hev:-},$workers,$(echo "$pids" | tr ' ' '/'),${fds:-},$up,${rules:-0},$ms,$ip,$net,$diag,${hevfds:-},${hevudp:-},${hevtcp:-}" >> "$csv"
+        printf '%s  app %s MB  hev %s MB  workers %s  fds %s/%s (hev udp %s tcp %s)  tunnel %s  trace %s  %s%s\n' \
+            "$(date +%H:%M:%S)" "${rss_app:--}" "${rss_hev:--}" "$workers" "${fds:--}" "${hevfds:--}" "${hevudp:--}" "${hevtcp:--}" "$up" "${ms:-FAIL}" "${net:-no network}" "${diag:+  [$diag]}"
         [ "$SOAK_STOP" -eq 0 ] && sleep "$interval"
     done
     trap - INT
@@ -642,6 +646,8 @@ cmd_soak() {
           if ($3 + 0 > hmax) hmax = $3 + 0
           if ($6 + 0 > fmax) fmax = $6 + 0
           if ($13 + 0 > hfmax) hfmax = $13 + 0
+          if ($14 + 0 > humax) humax = $14 + 0
+          if ($15 + 0 > htmax) htmax = $15 + 0
           if ($5 != prev && n > 1) changes++
           prev = $5
           if ($9 == "" && $7 == 1) { run++; if (run == 1) outages++; if (run > longest) longest = run } else run = 0
@@ -653,7 +659,7 @@ cmd_soak() {
           printf "INFO  %d outage(s) with the tunnel up but no traffic, longest %d sample(s); %d network change(s)\n", outages, longest, netchanges
           printf "INFO  app memory %s -> %s MB (max %.1f); hev %s -> %s MB (max %.1f)\n", a0, a1, amax, h0, h1, hmax
           printf "INFO  app open files %s -> %s (max %d); SSH worker set changed %d times\n", f0, f1, fmax, changes
-          if (hfmax > 0) printf "INFO  hev open files: max %d\n", hfmax
+          if (hfmax > 0) printf "INFO  hev open files: max %d (max %d UDP and %d TCP sockets)\n", hfmax, humax, htmax
           for (d in diag) printf "INFO  failed samples with %s: %d\n", d, diag[d]
         }' "$csv"
     info "in the diag column: dns = a lookup the way apps do it; udp53 = a lookup sent to 1.1.1.1 over UDP (hev's UDP relay and the app's DNS forwarder); tcp53 = the same over TCP (skips the forwarder); ip = HTTPS to 1.1.1.1 (no DNS); socks = HTTPS through the app's SOCKS port (no tunnel interface); ns = the nameserver macOS uses"

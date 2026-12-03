@@ -902,10 +902,11 @@ HEV_TCP_BUFFER_SIZE="${HEV_TCP_BUFFER_SIZE:-524288}"
 HEV_CONNECT_TIMEOUT="${HEV_CONNECT_TIMEOUT:-15000}"
 HEV_RW_TIMEOUT="${HEV_RW_TIMEOUT:-600000}"
 # launchd starts daemons, and so this script and hev, with a soft limit of 256 open files.
-# hev holds one descriptor per TCP flow and two per UDP session (DNS included), and a UDP
-# session lives for the whole read-write timeout, so a burst of DNS retries after a network
-# change can use them all. hev's own default (65535) is above what macOS accepts (OPEN_MAX,
-# 10240), so its own attempt to raise the limit fails; the limit is raised for it here.
+# hev holds one descriptor per TCP flow and two per UDP session (DNS included), so a burst
+# of DNS retries after a network change can use them all. (The app ends each UDP session
+# after 30 s; hev alone would keep it for the whole read-write timeout.) hev's own default
+# (65535) is above what macOS accepts (OPEN_MAX, 10240), so its own attempt to raise the
+# limit fails; the limit is raised for it here.
 HEV_NOFILE="${HEV_NOFILE:-10240}"
 
 cat > "$CONFIG_FILE" << EOF
