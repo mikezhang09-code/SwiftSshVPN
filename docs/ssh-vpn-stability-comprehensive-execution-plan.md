@@ -1,5 +1,120 @@
 # SwiftSshVPN comprehensive stability execution plan
 
+## Remaining work after Mac round 4 (2026-12-03)
+
+This section is the current priority list. It merges a source review of `7fcf39e` with the round 4 Mac results ([sprint4-mac-validation.md](sprint4-mac-validation.md)). Everything after it is the historical record. The original findings and "still requiring" lists describe the `c8f67a6` baseline, and the sprint sections record what was built and tested since. Do not treat those older lists as work still undone.
+
+### Where things stand
+
+| Area | State | Still open |
+|---|---|---|
+| SSH keepalive, idle TCP | Keepalive 10 s × 3; hev read-write timeout 600 s | hev still uses one timeout for TCP and UDP (the app now ends UDP associations itself, see DNS) |
+| Recovery and failover | Local network faults (no source address, unreachable, no uplink, path changing) never count toward failover; ssh's last error line is kept | Round 4 overnight check of the dark-wake fix |
+| Helper | Run-owned lifecycle, shared repair budget; cleanup after a hev crash takes 0.5 s (round 4) | Helper-only repair continues after a failed kill-switch activation (N3); a daemon restart rebuilds the run instead of adopting it |
+| Routes | Bulk installer (5,503 prefixes in 48 ms on the Mac); `refresh_routes` after EADDRNOTAVAIL | Keep covering network switches and Strict PF |
+| DNS | Cause of the DNS-only outages found in round 4: hev's lwIP has 1,024 UDP slots, held per DNS flow for 10 min. `1dd9c4b` ends each UDP association after 30 s | Round 5 soak to confirm; bounded forwarding (N2) |
+| hev file limit | Raised to 10,240; round 4 saw hev at 3,096 open files | None |
+| Observability | Run and episode IDs, disconnect snapshots, per-minute log budget, soak `diag` layers, hev socket counts | DNS queue depth, in-flight queries and oldest query age are not exported |
+| Benchmarks | In-app benchmark and `Scripts/benchmark.py` | Neither measures the Full VPN path (N6) |
+
+The TCP relay already has a high-water mark, reusable scratch buffers, bounded work per read, TCP_NODELAY and sharded traffic accounting. Do not propose those again.
+
+### N1 — P1: Confirm on the Mac
+
+Run the round 4 overnight check on the round 4 build, then round 5 ("Fifth round: what to run" in the validation record).
+
+**Done when:** no run of soak samples reading `udp53:fail tcp53:ok`; hev's TCP sockets stay in the hundreds and fall back within a minute of a network switch; no failover overnight; Chrome connections opened after Connect do not leave the physical interface.
+
+### N2 — P1: Bound the DNS forwarder and answer failures
+
+In `DnsTcpPool`, the two-connection limit and the four-query scale threshold do not cap outstanding queries: once two connections exist, the least-loaded one takes any amount of work. The retry path that excludes a worker merges its new connection back into the list, so a resolver can end up with more than two connections. `pendingBeforeReady`, `inFlight` and `DnsPendingQueries` have no limits, and there is no end-to-end deadline: up to three attempts of a 3.5 s dial plus a 2.5 s query.
+
+When forwarding fails, `dnsPending.fail` sends nothing back. Clients wait for their own timeout, then retry from new source ports. Every retry is a new hev UDP session, which is how a network change filled hev's slot table in round 4.
+
+- Add global and per-resolver limits on queries and connections, a bounded wait queue, a cap on waiters per question, and one deadline per query that covers queueing and retries. Enforce the limits across retry paths.
+- Answer a valid query that runs out of time or attempts with SERVFAIL (`DnsResponseCache.buildErrorResponse`, not cached). Keep the kill switch's existing SERVFAIL behavior.
+- Count cancellation, policy block, overload, resolver timeout and worker failure separately, and keep local cancellations out of resolver health scoring.
+
+**Done when:** tests through the production pool with an injected upstream cover a slow resolver, a dead worker, floods of unique and duplicate queries, and stop/reset. Limits hold, no waiter outlives its deadline, and latency returns to normal after the load ends. Choose the numbers from measured normal peaks.
+
+### N3 — P1: Protect the helper-only repair
+
+In `restartTunnelHelperOnly`, a failed kill-switch activation is only logged ("system kill switch activation before repair failed"). The old helper is then stopped and replaced anyway. Every other lifecycle path already treats required protection as mandatory. Do this before any new automatic repair, such as N4.
+
+On activation failure, keep the existing protection and helper, or enter an explicit protected error state with retry. Never infer protection from a preference or a flag.
+
+**Done when:** tests inject activation failure, timeout and a stale owner during the repair, and show protection stays in effect and no newer run is stopped. A Mac packet capture through this path is clean.
+
+### N4 — P2: DNS health check and further UDP limits, only if round 5 still shows DNS outages
+
+- A low-rate DNS probe that follows the routing policy and the pool generation. Repair the failing layer: reset DNS upstream connections for a forwarder failure, rebind DNS for a system-only failure, and repair hev only when its UDP path is shown broken. Use the existing repair budget and cooldowns. It must never fall back to direct DNS under Strict PF.
+- hev changes in `vendor/hev-socks5-tunnel`:
+  - more UDP slots (`MEMP_NUM_UDP_PCB` in `third-part/lwip/src/ports/include/lwipopts.h`)
+  - a separate UDP read-write timeout
+  `build-app.sh` rebuilds hev from the vendor tree on every Mac build, so these reach the user's build directly. CI bundles the checked-in binary, which must be rebuilt for both architectures and committed alongside the change.
+
+### N5 — P2: DNS cache correctness
+
+`DnsResponseCache.store`:
+- raises a zero TTL to 5 s
+- keeps NXDOMAIN for a fixed 15 s
+- keeps a NOERROR answer with no records (NODATA) for 300 s, because it falls back to the default TTL when there are no answers
+
+The cache and coalescing key is the question only, so a reply is reused between queries with different CD/DO flags or EDNS buffer sizes.
+
+- Respect TTL 0.
+- Use the SOA minimum for negative answers, and cache only briefly without one.
+- Either include the flags that matter in the key, or bypass the cache for queries that set them.
+- Do not send a reply larger than the client's advertised UDP size.
+
+Existing tests encode the fixed NXDOMAIN policy and need updating.
+
+### N6 — P2: Benchmarks that can guide tuning
+
+The in-app benchmark uses the SOCKS server whenever one exists, so it never measures hev, utun or the system resolver. Its three sequential downloads can also reuse one connection, so they say nothing about the worker pool.
+
+`Scripts/benchmark.py` has framing bugs. It reads SOCKS replies with single `recv` calls and a fixed reply size, so a split reply can count reply bytes as payload. It rejects a fragmented greeting, accepts an empty transfer as success, and samples its own process's CPU and memory instead of the app's, ssh's and hev's.
+
+1. Fix the framing: read exactly, parse every reply address type, and check the payload length.
+2. Measure labeled paths to one controlled target: Full VPN (system routing), SOCKS, and HTTP CONNECT. Never relax Strict PF to get a baseline.
+3. Record the build, the hev hash, the profile and the network for each run. Use warm-up, 20–30 s transfers, and 1, 8 and 32 flows across 1, 2 and 4 workers. Sample the app's, ssh's and hev's CPU, memory and descriptors during the load.
+
+Then tune one dimension at a time: worker count first, then TCP buffer, then MTU.
+
+Facts for the buffer work:
+- hev clamps the TCP buffer to `TCP_SND_BUF` (524,224) and raises the task stack to at least 20,480 plus the buffer. A smaller stack setting alone changes nothing.
+- Each UDP session runs two tasks at the full stack size.
+
+### N7 — P2: Traffic identity and drain policy
+
+Ordinary SOCKS, DNS, HTTP CONNECT, udpgw and local-forward dials still update worker health by port alone. A late callback can therefore land on a new worker that reuses the port. Pool refresh gives retired workers at most 0.4 s to drain (1.5 s after sleep), even when their path still works.
+
+- Carry worker identity (port and generation) through every dial, progress and stall path, and count dials in progress as load.
+- Choose drain time by retirement reason: replace dead workers immediately, and let healthy ones drain for a measured, bounded time (try 5, 15 and 30 s).
+
+### N8 — P3: Idle efficiency and UDP limits
+
+The helper watchdog wakes every 250 ms and checks the physical network every 2 s with external commands. Measure idle CPU and wakeups before changing it.
+
+The UDP gateway's `sendRawFrame` has no queue limit. The SOCKS UDP receive loop uses a 4,096-byte buffer and does not detect truncation. Add a queue limit and handle oversized datagrams.
+
+### Defer
+
+Do not:
+- replace the SSH engine or bypass the Swift relay until profiling blames it
+- raise workers, buffers or descriptor limits instead of adding admission control
+- tune BBR or ciphers before measuring the path and CPU (BBR support already exists)
+
+ProxyJump in Full VPN and Strict PF with Tailscale stay explicit, deliberate feature work. Daemon-restart adoption reduces disruption, but the current rebuild recovers in about 8 s.
+
+### Release gates
+
+- No DNS-only outage longer than 30 s after the uplink is usable, across the transition matrix: hotspot ↔ Wi-Fi, same-address rejoin, short and 20+ minute sleep, overnight dark wakes. Report the number of transitions and the outage durations.
+- DNS, connection and retired-worker limits hold under load, and resources return to baseline afterwards.
+- No failover caused only by an offline or settling network, and no restart loop.
+- No protection gap in the repair and fault matrix. Disconnect restores DNS, routes and Tailscale.
+- Three-hour transition soak and overnight run pass on a recorded build. When hev changes, test both architectures and record which ones ran on the Mac.
+
 ## Purpose
 
 This document updates the stability and performance plan after the latest implementation work, through commit `c8f67a6` (`Eliminate hidden tab layout churn and redundant @Published UI updates`). It records what is now implemented, what remains risky, and the tests required before treating the VPN as release-ready.
@@ -788,6 +903,11 @@ Implement D1–D4, run the integration matrix, compare performance against the S
   - **Narrowed:** the long outages are DNS only. New TCP connections through the tunnel worked while name lookups failed, for 24 and 17 minutes. The lead: hev runs with launchd's limit of 256 open files, and holds two per DNS session for its 10-minute timeout. The helper now raises hev's limit to 10,240. The soak records hev's open files and splits the DNS check into UDP, TCP and resolver-config layers, so round 4 can confirm or rule out the lead.
   - **Fixed on PR #11:** overnight, two dark-wake reconnects failed over to backup servers. ssh exited with status 255 and no message, which the app dropped, while the network was down or had just come back. The app now reads ssh's output to the end, and an attempt never counts toward failover when the path has no uplink or changed within 15 s of it.
   - **Fixed on PR #11:** the leak check's attribution step crashed on macOS awk, so its verdict could not be trusted. Every awk program in the script now parses with the one true awk.
+- **Mac validation, fourth round (2026-12-03, build from `7fcf39e`):**
+  - **Confirmed:** the helper's cleanup after a hev crash takes 0.5 s (was 20 s). The Tailscale exit node chosen during the VPN survives Disconnect.
+  - **Found:** the long DNS outages were not hev's file limit (hev reached 3,096 open files). The vendored hev's lwIP has 1,024 UDP slots, and holds one per DNS flow for its 10-minute timeout. After a network change, retries filled the table, and new UDP flows were dropped silently while TCP worked. hev held 1,023 sessions throughout the 9-minute outage.
+  - **Fixed on PR #11 (`1dd9c4b`):** the SOCKS server ends each UDP association after 30 s, which frees hev's slot. Round 5 soaks it.
+  - **Open:** Chrome sent 7 packets to Google over IPv6 outside the tunnel, with no SYN marker, so either a new TCP connection or UDP (QUIC). The leak check now prints the protocol, and round 5 restarts Chrome after Connect to tell the two apart.
 
 ## Review evidence and limitations
 
