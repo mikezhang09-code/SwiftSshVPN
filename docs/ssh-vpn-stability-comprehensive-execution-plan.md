@@ -584,7 +584,7 @@ Run on supported macOS versions with controlled profiles and a test VPS:
 | Wi-Fi/Ethernet switch and sleep/wake | Routes and SSH workers recover without overlap |
 | IPv6 enabled with missing route | Startup fails or remains protected, never reports ready |
 | Configured bypass route | Verification accepts intended physical route |
-| Tailscale user change during VPN | User state is preserved |
+| Tailscale exit-node change during VPN | The exit node you picked while connected is kept |
 | Tailscale CLI unavailable during cleanup | Cleanup is bounded and journal remains recoverable |
 | Website diagnostic through SOCKS5 | Reachability and HTTP policy errors are distinguished |
 

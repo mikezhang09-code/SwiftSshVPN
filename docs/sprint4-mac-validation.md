@@ -102,7 +102,7 @@ Expected results:
 
 Also export a support bundle (**Diagnostics → Export Support Bundle…**). `disconnects` should match the outages you noticed. Recovery episodes should each have one start and one end.
 
-## Manual check: Tailscale user change during VPN
+## Manual check: Tailscale exit-node change during VPN
 
 1. Turn on a Tailscale exit node (A), then connect the VPN. The app logs that it paused the exit node.
 2. While connected, pick a different exit node (B) in Tailscale's menu.
@@ -148,7 +148,7 @@ Record outcomes here, with the commit tested.
 | 2026-12-02 | `3564234` | 1 Recommended | Inconclusive | Built from `3564234`, not the latest commit, so the cleanup and log fixes were not in it. `leak 60`: the script's attribution step crashed on macOS awk, so its warning that 120 packets were all Tailscale's was never checked (script bug, fixed). Tailscale was still running. `kill-hev` recovered in 22 s; the helper's cleanup still took 20 s, as expected without the fix. `restart-helper`: traffic in 8 s, run rebuilt, not adopted. `cleanup` passed. |
 | 2026-12-02 | `3564234` | 2 Strict PF | Passed | `leak 90` while `restart-helper` ran: no packet left Wi-Fi outside the SSH connection, and no DNS to the router. `restart-helper`: traffic in 0 s, 17 rules unchanged, run rebuilt, not adopted. `cleanup` passed. |
 | 2026-12-02 | `3564234` | 3 Soak | Failed (180 min) | 148 samples, two outages: 24 min after a hotspot → home Wi-Fi → hotspot switch, and 17 min after a 22-minute sleep. Both were DNS only: every failed sample with the tunnel up read `dns:fail ip:ok socks:ok` (bug 3, narrowed). After the sleep the app reconnected to the same VPS (bug 4 fix held). Memory flat: app 140–236 MB, hev 18–74 MB. Left connected overnight after the soak, it failed over twice to backup servers during dark wakes (bug 5). |
-| | | Tailscale user change | Not run | |
+| | | Tailscale exit-node change | Not run | |
 
 ### First round findings (2026-12-02)
 
@@ -179,7 +179,7 @@ Build from `test/sprint4-mac-validation`. The app asks for an admin password onc
 1. **Session 1** in full, with Tailscale quit. `fault kill-hev` and `fault restart-helper` should now both pass, including "tunnel still up 10 s later".
 2. **Session 2**: `routes` and `leak 120 recovery`. Both should now pass outright.
 3. **Session 3** with at least one hotspot ⇄ Wi-Fi switch. After each switch, the app log should show "Asked the helper to rebuild bypass routes" and then "route rebuild requested by the app", and traffic should come back within about 30 s without a manual reconnect.
-4. The **Tailscale user-change check**.
+4. The **Tailscale exit-node change check** (same Tailscale account; you switch the exit node while connected).
 
 ### Second round findings (2026-12-02)
 
@@ -228,7 +228,7 @@ Pull the branch, quit the app, rebuild and open it. The app asks for the admin p
    - `socks:fail`: the SSH side is broken.
 
    After a long sleep, the app should reconnect to the same VPS, not a backup. During an outage, also export a support bundle.
-5. The **Tailscale user-change check**.
+5. The **Tailscale exit-node change check** (same Tailscale account; you switch the exit node while connected).
 
 ### Third round findings (2026-12-03)
 
@@ -267,4 +267,4 @@ Pull the branch, quit the app, rebuild and open it. **Check the build first:** t
 2. **Session 3**: `soak 180`, with a home Wi-Fi → hotspot switch and a sleep of 20 minutes or more. Send back the CSV, the report, and the `…-outages.txt` file if one was written.
 3. **Overnight**: leave the VPN connected while the Mac sleeps. The next morning, the app should still be on the Tokyo VPS, and the log should show no "Auto-failing over".
 4. Copy both `disconnects.log` files, as before.
-5. The **Tailscale user-change check** (still not run).
+5. The **Tailscale exit-node change check** (same Tailscale account; you switch the exit node while connected) (still not run).
