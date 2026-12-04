@@ -35,6 +35,9 @@ private final class HelperDaemonState {
     private var pfKillSwitchActive = false
     /// The run that owns the anchor and PF token. See `HelperRunOwnership`.
     private var pfOwnerRunId: String?
+    /// The app that started `pfOwnerRunId`. It outlives the run's own `activeAppPid`, so a
+    /// daemon restart during a repair still knows protection is in use.
+    private var pfOwnerAppPid: pid_t?
     private var pfConfig: PfConfig?
 
     func currentSession(requestedRunId: String?) -> (runId: String, runDir: String)? {
@@ -62,9 +65,22 @@ private final class HelperDaemonState {
 
     /// Makes `runId` the owner of PF protection. A starting run takes over whatever protection
     /// a preserving predecessor left in place.
-    func takePfOwnership(runId: String) {
-        lock.withLock { pfOwnerRunId = runId }
+    func takePfOwnership(runId: String, appPid: pid_t) {
+        lock.withLock {
+            pfOwnerRunId = runId
+            pfOwnerAppPid = appPid
+        }
         persistJournal()
+    }
+
+    /// Whether a daemon being stopped by launchd keeps PF protection for its successor.
+    func keepKillSwitchOnShutdown() -> Bool {
+        let (active, owner, appPid) = lock.withLock { (pfKillSwitchActive, pfOwnerRunId, pfOwnerAppPid) }
+        return HelperRunOwnership.keepKillSwitchOnShutdown(
+            pfActive: active,
+            pfOwnerRunId: owner,
+            ownerAppAlive: appPid.map(Self.isProcessAlive) ?? false
+        )
     }
 
     func killSwitchChangeAllowed(block: Bool, requestedRunId: String?) -> Bool {
@@ -175,6 +191,7 @@ private final class HelperDaemonState {
             pfEnableToken = nil
             pfKillSwitchActive = false
             pfOwnerRunId = nil
+            pfOwnerAppPid = nil
             pfConfig = nil
             return t
         }
@@ -201,7 +218,7 @@ private final class HelperDaemonState {
                 runId: activeRunId,
                 runDir: activeRunDir,
                 pid: activePid,
-                appPid: activeAppPid,
+                appPid: activeAppPid ?? pfOwnerAppPid,
                 pfOwnerRunId: pfOwnerRunId,
                 pfActive: pfKillSwitchActive,
                 vpsIP: pfConfig?.vpsIP,
@@ -307,6 +324,7 @@ private final class HelperDaemonState {
                 activeAppPid = j.appPid
                 activeUtunInterface = PfKillSwitchPolicy.utunInterface(fromStatus: status)
                 pfOwnerRunId = j.pfOwnerRunId
+                pfOwnerAppPid = j.pfOwnerRunId == nil ? nil : j.appPid
                 pfKillSwitchActive = j.pfActive && anchorHasRules
                 pfEnableToken = token
                 if let ip = j.vpsIP {
@@ -320,6 +338,7 @@ private final class HelperDaemonState {
             guard let j = record else { return }
             lock.withLock {
                 pfOwnerRunId = j.pfOwnerRunId ?? j.runId
+                pfOwnerAppPid = j.appPid
                 pfKillSwitchActive = anchorHasRules
                 pfEnableToken = token
                 if let ip = j.vpsIP {
@@ -333,6 +352,7 @@ private final class HelperDaemonState {
         case .failClosed:
             lock.withLock {
                 pfOwnerRunId = nil
+                pfOwnerAppPid = nil
                 pfKillSwitchActive = true
                 pfEnableToken = token
             }
@@ -734,7 +754,7 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
             if keepPf {
                 // Protection moves to this run before anything can fail, so the client that
                 // sent this start can always release it with its run ID.
-                state.takePfOwnership(runId: runId)
+                state.takePfOwnership(runId: runId, appPid: peerPid)
             }
             do {
                 let runDir = try ensureRootRunDirectory()
@@ -851,7 +871,7 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
                     return HelperControlResponse(ok: false, error: err, runId: req.runId)
                 }
                 if let runId = req.runId {
-                    state.takePfOwnership(runId: runId)
+                    state.takePfOwnership(runId: runId, appPid: peerPid)
                 }
                 return HelperControlResponse(ok: true, runId: req.runId, status: "blocking")
             } else {
@@ -906,7 +926,15 @@ private func runDaemon() -> Never {
         // Runs on the lifecycle queue so shutdown waits for any in-flight start, stop, or
         // kill-switch change, and nothing queued after it can run before the process exits.
         lifecycleQueue.sync {
-            _ = state.stopActive(expectedRunId: nil, force: true, preserveKillSwitch: false)
+            // The run itself still stops: launchd ends the daemon's process group anyway.
+            // While the app that owns protection is alive, PF stays loaded and the journal
+            // keeps the owner, so the next daemon keeps protection and the app's repair
+            // starts its replacement behind it.
+            let keepPf = state.keepKillSwitchOnShutdown()
+            if keepPf {
+                fputs("[helper] Stopping with the app still connected; keeping the kill switch for the next daemon\n", stderr)
+            }
+            _ = state.stopActive(expectedRunId: nil, force: true, preserveKillSwitch: keepPf)
             unlink(socketPath)
             exit(0)
         }

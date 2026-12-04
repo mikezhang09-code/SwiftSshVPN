@@ -250,12 +250,22 @@ final class TunnelHelperClient: @unchecked Sendable {
         )
     }
 
-    static func uninstallDaemon() async throws {
-        let shellCmd = """
+    /// Removes the daemon and everything it owns. A daemon stopped while the app is connected
+    /// with the system kill switch keeps PF loaded for its successor; with no successor coming,
+    /// the uninstall releases the anchor and the PF token itself.
+    static func uninstallShellCommand() -> String {
+        let tokenFile = "/var/run/swiftsshvpn/pf_killswitch.token"
+        return """
         /bin/launchctl bootout system/\(daemonLabel) >/dev/null 2>&1 || true; \
+        /sbin/pfctl -a \(shellEscape(PfKillSwitchPolicy.anchorName)) -F all >/dev/null 2>&1 || true; \
+        if [ -s \(tokenFile) ]; then /sbin/pfctl -X "$(/bin/cat \(tokenFile))" >/dev/null 2>&1 || true; fi; \
         /bin/rm -f \(shellEscape(plistPath)) \(shellEscape(socketPath)); \
         /bin/rm -rf \(shellEscape(installDir)) /var/run/swiftsshvpn
         """
+    }
+
+    static func uninstallDaemon() async throws {
+        let shellCmd = uninstallShellCommand()
         let appleScript = "do shell script \"\(appleScriptEscape(shellCmd))\" with administrator privileges"
         try await runOsascript(appleScript)
     }

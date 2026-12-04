@@ -78,6 +78,45 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertEqual(R.decide(journal: .missing, runAlive: false, appAlive: false, anchorHasRules: true), .cleanup)
     }
 
+    func testDaemonShutdownKeepsTheKillSwitchWhileItsAppIsConnected() {
+        typealias O = HelperRunOwnership
+        // Round 6: `launchctl kickstart -k` under Strict PF released protection on SIGTERM,
+        // and traffic left on en0 for about 3 s until the app's repair re-enabled it.
+        XCTAssertTrue(O.keepKillSwitchOnShutdown(pfActive: true, pfOwnerRunId: "R", ownerAppAlive: true))
+        XCTAssertFalse(O.keepKillSwitchOnShutdown(pfActive: true, pfOwnerRunId: "R", ownerAppAlive: false),
+                       "with the app gone, nothing would ever release it")
+        XCTAssertFalse(O.keepKillSwitchOnShutdown(pfActive: false, pfOwnerRunId: "R", ownerAppAlive: true))
+        XCTAssertFalse(O.keepKillSwitchOnShutdown(pfActive: true, pfOwnerRunId: nil, ownerAppAlive: true),
+                       "unowned protection is not handed over")
+        XCTAssertFalse(O.keepKillSwitchOnShutdown(pfActive: true, pfOwnerRunId: "", ownerAppAlive: true))
+
+        // What the stopping daemon leaves behind: the run is stopped, protection and its app
+        // are still recorded, so the next daemon keeps protection for the app's repair.
+        let afterShutdown = HelperRunJournal(appPid: 7, pfOwnerRunId: "R", pfActive: true, vpsIP: "203.0.113.5", sshPort: 22)
+        XCTAssertFalse(afterShutdown.isEmpty)
+        XCTAssertEqual(
+            HelperStartupRecovery.decide(journal: .valid(afterShutdown), runAlive: false, appAlive: true, anchorHasRules: true),
+            .keepProtection
+        )
+        XCTAssertEqual(
+            HelperStartupRecovery.decide(journal: .valid(afterShutdown), runAlive: false, appAlive: false, anchorHasRules: true),
+            .cleanup
+        )
+    }
+
+    func testUninstallReleasesTheKillSwitchAfterStoppingTheDaemon() {
+        let cmd = TunnelHelperClient.uninstallShellCommand()
+        guard let bootout = cmd.range(of: "launchctl bootout system/\(TunnelHelperClient.daemonLabel)"),
+              let flush = cmd.range(of: "/sbin/pfctl -a '\(PfKillSwitchPolicy.anchorName)' -F all"),
+              let release = cmd.range(of: "/sbin/pfctl -X \"$(/bin/cat /var/run/swiftsshvpn/pf_killswitch.token)\""),
+              let removeRunDir = cmd.range(of: "/bin/rm -rf") else {
+            return XCTFail("uninstall command is missing a step: \(cmd)")
+        }
+        XCTAssertLessThan(bootout.lowerBound, flush.lowerBound, "the daemon must be gone before PF is released")
+        XCTAssertLessThan(flush.lowerBound, release.lowerBound)
+        XCTAssertLessThan(release.lowerBound, removeRunDir.lowerBound, "the token file is read before it is deleted")
+    }
+
     func testRunJournalRoundTripsAndReportsEmptiness() throws {
         let journal = HelperRunJournal(runId: "R", runDir: "/d", pid: 1, appPid: 2, pfOwnerRunId: "R", pfActive: true, vpsIP: "203.0.113.5", sshPort: 2222)
         let decoded = try JSONDecoder().decode(HelperRunJournal.self, from: JSONEncoder().encode(journal))
