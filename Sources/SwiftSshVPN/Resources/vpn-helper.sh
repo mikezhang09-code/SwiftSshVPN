@@ -465,6 +465,25 @@ switch_vps_bypass_route() {
     fi
 }
 
+# A network change is noticed as soon as the new gateway and address appear, while macOS is
+# still moving the interface's addresses, and the VPS route added at that moment can keep a
+# source address that is gone a moment later. SSH then fails with EADDRNOTAVAIL until the route
+# is added again. Round 7 on the Mac: the first SSH attempt after the helper's own refresh
+# failed that way 31 times out of 34, and the first attempt after a rebuild about a second
+# later worked 30 times out of 31. So after a network change the helper adds the VPS route
+# once more after ROUTE_FOLLOWUP_DELAY_TICKS watchdog ticks (0.25 s each). The log line differs
+# from "network refresh complete" on purpose: that one makes the app start fresh workers.
+ROUTE_FOLLOWUP_DELAY_TICKS=4
+ROUTE_FOLLOWUP_TICKS=0
+
+tick_vps_route_followup() {
+    [ "${ROUTE_FOLLOWUP_TICKS:-0}" -gt 0 ] || return 0
+    ROUTE_FOLLOWUP_TICKS=$((ROUTE_FOLLOWUP_TICKS - 1))
+    [ "$ROUTE_FOLLOWUP_TICKS" -eq 0 ] || return 0
+    switch_vps_bypass_route "$IFACE" "$GATEWAY" "$GATEWAY6"
+    echo "[helper] added the VPS route again now that the network change has settled ($IFACE/$GATEWAY)"
+}
+
 apply_physical_bindings() {
     local mode="${1:-full}"
     local raw_dns
@@ -1006,6 +1025,7 @@ echo "[helper] VPN active on $UTUN_IF"
 # Watchdog: exit cleanly on stop/app exit/hev exit, and refresh bypass/DNS on network switches
 NET_CHECK_TICKS=0
 FORCE_NET_REFRESH=0
+NEXT_ROUTE_FOLLOWUP=0
 while true; do
     if [ -f "$STOP_FILE" ]; then
         echo "[helper] stop requested"
@@ -1026,6 +1046,8 @@ while true; do
         NET_CHECK_TICKS=8
     fi
 
+    tick_vps_route_followup
+
     NET_CHECK_TICKS=$((NET_CHECK_TICKS + 1))
     if [ "$NET_CHECK_TICKS" -ge 8 ]; then
         NET_CHECK_TICKS=0
@@ -1036,8 +1058,10 @@ while true; do
            { [ "$FORCE_NET_REFRESH" -eq 1 ] || [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ] || [ "$CUR_ADDR" != "$IFACE_ADDR" ]; }; then
             if [ "$FORCE_NET_REFRESH" -eq 1 ] && [ "$CUR_IFACE" = "$IFACE" ] && [ "$CUR_GATEWAY" = "$GATEWAY" ] && [ "$CUR_ADDR" = "$IFACE_ADDR" ]; then
                 echo "[helper] route rebuild requested by the app ($IFACE/$GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
+                NEXT_ROUTE_FOLLOWUP=0
             else
                 echo "[helper] network changed ($IFACE/$GATEWAY addr=${IFACE_ADDR:-none} -> $CUR_IFACE/$CUR_GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
+                NEXT_ROUTE_FOLLOWUP="$ROUTE_FOLLOWUP_DELAY_TICKS"
             fi
             FORCE_NET_REFRESH=0
             # Switch the VPS host route first so SSH packets never loop into utun while bulk routes refresh
@@ -1060,6 +1084,7 @@ while true; do
                 fi
             fi
             echo "[helper] network refresh complete ($IFACE/$GATEWAY)"
+            ROUTE_FOLLOWUP_TICKS="$NEXT_ROUTE_FOLLOWUP"
         fi
     fi
 

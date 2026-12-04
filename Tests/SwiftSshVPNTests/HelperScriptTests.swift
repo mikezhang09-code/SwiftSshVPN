@@ -248,6 +248,48 @@ final class HelperScriptTests: XCTestCase {
         XCTAssertTrue(journal?.contains("SAVED_EXIT_NODE=node-x") == true, "a failed restore keeps the obligation")
     }
 
+    // MARK: - Network switch: VPS route follow-up
+
+    func testVpsRouteIsAddedAgainOnceAfterANetworkChange() throws {
+        // Round 7: the VPS route added the moment a switch is noticed often keeps a source
+        // address that is about to go away; adding it again a moment later fixed SSH.
+        let r = try run("""
+        switch_vps_bypass_route() { echo "switch $1 $2 ${3:-none}"; }
+        IFACE=en0; GATEWAY=192.168.110.1; GATEWAY6=""
+        ROUTE_FOLLOWUP_TICKS=4
+        for i in 1 2 3 4 5 6 7 8; do echo "tick $i"; tick_vps_route_followup; done
+        ROUTE_FOLLOWUP_TICKS=0
+        tick_vps_route_followup
+        echo "idle done"
+        """)
+        XCTAssertEqual(r.status, 0, r.output)
+        let lines = r.output.split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines.filter { $0.hasPrefix("switch ") }, ["switch en0 192.168.110.1 none"],
+                       "exactly one re-add per network change: \(r.output)")
+        let switchIndex = lines.firstIndex { $0.hasPrefix("switch ") }
+        XCTAssertEqual(switchIndex.map { lines[$0 - 1] }, "tick 4", "the re-add waits four ticks (about 1 s): \(r.output)")
+        XCTAssertTrue(r.output.contains("added the VPS route again"), r.output)
+        XCTAssertFalse(r.output.contains("network refresh complete"),
+                       "that line makes the app start fresh workers; a follow-up must not trigger it")
+        XCTAssertTrue(r.output.hasSuffix("idle done\n"), "nothing happens without a pending follow-up: \(r.output)")
+    }
+
+    func testOnlyANetworkChangeArmsTheRouteFollowUp() throws {
+        // The main loop is not extracted; check the wiring in its text. An app-requested
+        // rebuild already re-adds the route late enough (30 of 31 worked in round 7).
+        let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
+        func position(of needle: String) -> String.Index? { script.range(of: needle)?.lowerBound }
+        let rebuild = try XCTUnwrap(position(of: #"echo "[helper] route rebuild requested by the app"#))
+        let changed = try XCTUnwrap(position(of: #"echo "[helper] network changed ("#))
+        let disarm = try XCTUnwrap(position(of: "NEXT_ROUTE_FOLLOWUP=0\n            else"))
+        let arm = try XCTUnwrap(position(of: #"NEXT_ROUTE_FOLLOWUP="$ROUTE_FOLLOWUP_DELAY_TICKS""#))
+        let complete = try XCTUnwrap(position(of: #"echo "[helper] network refresh complete"#))
+        let apply = try XCTUnwrap(position(of: #"ROUTE_FOLLOWUP_TICKS="$NEXT_ROUTE_FOLLOWUP""#))
+        XCTAssertTrue(rebuild < disarm && disarm < changed && changed < arm, "rebuild disarms, change arms")
+        XCTAssertTrue(arm < complete && complete < apply, "armed only once the refresh completed")
+        XCTAssertNotNil(script.range(of: "\n    tick_vps_route_followup\n"), "the watchdog loop ticks the follow-up")
+    }
+
     // MARK: - C1: IPv6 readiness
 
     func testIpv6ReadinessRequiresBothRoutesOnlyWhenIpv6CanLeak() throws {

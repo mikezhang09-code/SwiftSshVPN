@@ -864,9 +864,36 @@ final class SwiftSshVPNTests: XCTestCase {
     /// slots, for its 10-minute timeout; once they ran out, all UDP DNS failed for up to 10
     /// minutes while TCP worked. The server now closes each association after a short lifetime.
     func testUdpAssociationControlConnectionClosesAfterItsLifetime() throws {
-        XCTAssertEqual(Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp: false), 30)
+        XCTAssertEqual(Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp: false), 10)
+        XCTAssertGreaterThan(
+            Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp: false),
+            Socks5Server.defaultDnsQueryDeadline,
+            "an association must outlive the DNS answer it waits for, SERVFAIL included"
+        )
         XCTAssertEqual(Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp: true), 120)
 
+        let open = try timeUdpAssociation(lifetime: 0.4, killSwitchBlocking: false)
+        XCTAssertGreaterThanOrEqual(open, 0.25, "closed before its lifetime")
+        XCTAssertLessThan(open, 2.5)
+    }
+
+    /// Round 7 on the Mac: hev held 1,696 UDP sockets at the end of a 28 s reconnect under the
+    /// kill switch. Queries are answered with SERVFAIL at once then, so associations opened
+    /// while it blocks close after `killSwitchUdpAssociationLifetime` instead.
+    func testUdpAssociationOpenedUnderTheKillSwitchClosesSooner() throws {
+        XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 10, killSwitchBlocking: true), 2)
+        XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 10, killSwitchBlocking: false), 10)
+        XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 0.4, killSwitchBlocking: true), 0.4,
+                       "never longer than the configured lifetime")
+
+        let open = try timeUdpAssociation(lifetime: 30, killSwitchBlocking: true)
+        XCTAssertGreaterThanOrEqual(open, 1.5, "closed before its lifetime")
+        XCTAssertLessThan(open, 4.5, "an association opened under the kill switch must not live 30 s")
+    }
+
+    /// Opens one UDP association the way hev does and returns how long the server kept its
+    /// control connection open.
+    private func timeUdpAssociation(lifetime: TimeInterval, killSwitchBlocking: Bool) throws -> TimeInterval {
         let probeFd = try Socks5Dialer.createLoopbackListener(port: 0)
         var bound = sockaddr_in()
         var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -881,10 +908,11 @@ final class SwiftSshVPNTests: XCTestCase {
         let server = Socks5Server(
             port: socksPort,
             transport: .openSsh(pool: OpenSshPortPool(ports: [1]), log: { _ in }),
-            udpAssociationLifetime: 0.4
+            udpAssociationLifetime: lifetime
         )
         try server.start()
         defer { server.stop() }
+        if killSwitchBlocking { server.setKillSwitchBlocking(true) }
 
         let ctrlFd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         XCTAssertGreaterThanOrEqual(ctrlFd, 0)
@@ -900,7 +928,7 @@ final class SwiftSshVPNTests: XCTestCase {
             }
         }
         XCTAssertEqual(connRes, 0)
-        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
         Darwin.setsockopt(ctrlFd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
         let greeting: [UInt8] = [0x05, 0x01, 0x00]
@@ -920,9 +948,7 @@ final class SwiftSshVPNTests: XCTestCase {
         var buf = [UInt8](repeating: 0, count: 16)
         let n = Darwin.recv(ctrlFd, &buf, buf.count, 0)
         XCTAssertEqual(n, 0, "the server should end the association by closing its control connection")
-        let open = Date().timeIntervalSince(associatedAt)
-        XCTAssertGreaterThanOrEqual(open, 0.25, "closed before its lifetime")
-        XCTAssertLessThan(open, 2.5)
+        return Date().timeIntervalSince(associatedAt)
     }
 
     func testHttpProxyServerImmediateRebindOnSamePortSucceeds() throws {
