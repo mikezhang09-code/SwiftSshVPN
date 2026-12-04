@@ -25,8 +25,13 @@ final class DnsCacheCorrectnessTests: XCTestCase {
     private func be32(_ v: UInt32) -> [UInt8] { [UInt8(v >> 24), UInt8((v >> 16) & 0xff), UInt8((v >> 8) & 0xff), UInt8(v & 0xff)] }
 
     private func optRecord(_ e: EdnsSpec) -> [UInt8] {
-        [0x00] + be16(41) + be16(e.udpSize) + [0x00, 0x00, e.dnssecOK ? 0x80 : 0x00, 0x00]
-            + be16(UInt16(e.options.count)) + e.options
+        var out: [UInt8] = [0x00]
+        out.append(contentsOf: be16(41))
+        out.append(contentsOf: be16(e.udpSize))
+        out.append(contentsOf: [0x00, 0x00, e.dnssecOK ? 0x80 : 0x00, 0x00])
+        out.append(contentsOf: be16(UInt16(e.options.count)))
+        out.append(contentsOf: e.options)
+        return out
     }
 
     private func query(
@@ -41,8 +46,12 @@ final class DnsCacheCorrectnessTests: XCTestCase {
         var p: [UInt8] = be16(txid)
         p.append(rd ? 0x01 : 0x00)
         p.append((cd ? 0x10 : 0x00) | (ad ? 0x20 : 0x00))
-        p += be16(1) + be16(0) + be16(0) + be16(edns == nil ? 0 : 1)
-        p += encodeName(name) + be16(qtype) + be16(1)
+        for count in [1, 0, 0, edns == nil ? 0 : 1] {
+            p.append(contentsOf: be16(UInt16(count)))
+        }
+        p.append(contentsOf: encodeName(name))
+        p.append(contentsOf: be16(qtype))
+        p.append(contentsOf: be16(1))
         if let edns { p += optRecord(edns) }
         return Data(p)
     }
@@ -64,15 +73,30 @@ final class DnsCacheCorrectnessTests: XCTestCase {
         var p: [UInt8] = Array(q[0..<2])
         p.append(0x81 | (truncatedFlag ? 0x02 : 0x00))
         p.append(0x80 | rcode)
-        p += be16(1) + be16(UInt16(answerTTLs.count)) + be16(soa == nil ? 0 : 1) + be16(opt == nil ? 0 : 1)
+        for count in [1, answerTTLs.count, soa == nil ? 0 : 1, opt == nil ? 0 : 1] {
+            p.append(contentsOf: be16(UInt16(count)))
+        }
         p += Array(q[12..<qEnd])
         for ttl in answerTTLs {
-            p += [0xc0, 0x0c] + be16(1) + be16(1) + be32(ttl) + be16(4) + [192, 0, 2, 1]
+            p.append(contentsOf: [0xc0, 0x0c])
+            p.append(contentsOf: be16(1))
+            p.append(contentsOf: be16(1))
+            p.append(contentsOf: be32(ttl))
+            p.append(contentsOf: be16(4))
+            p.append(contentsOf: [192, 0, 2, 1])
         }
         if let soa {
             // MNAME and RNAME both point at the question name.
-            let rdata: [UInt8] = [0xc0, 0x0c, 0xc0, 0x0c] + be32(2024010101) + be32(7200) + be32(3600) + be32(1209600) + be32(soa.minimum)
-            p += [0xc0, 0x0c] + be16(6) + be16(1) + be32(soa.ttl) + be16(UInt16(rdata.count)) + rdata
+            var rdata: [UInt8] = [0xc0, 0x0c, 0xc0, 0x0c]
+            for field in [2024010101, 7200, 3600, 1209600, soa.minimum] as [UInt32] {
+                rdata.append(contentsOf: be32(field))
+            }
+            p.append(contentsOf: [0xc0, 0x0c])
+            p.append(contentsOf: be16(6))
+            p.append(contentsOf: be16(1))
+            p.append(contentsOf: be32(soa.ttl))
+            p.append(contentsOf: be16(UInt16(rdata.count)))
+            p.append(contentsOf: rdata)
         }
         if let opt { p += optRecord(opt) }
         return Data(p)
