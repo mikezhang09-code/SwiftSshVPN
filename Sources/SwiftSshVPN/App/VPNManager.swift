@@ -1728,6 +1728,53 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         PoolEscalationBudget(cooldownSeconds: 0, windowSeconds: 600, maxEscalationsInWindow: 3)
     }
 
+    /// What the helper-only repair may do once it has asked the stopped run to block traffic.
+    enum HelperRepairGate: Equatable {
+        /// Protection is confirmed (or not required): replace the helper.
+        case proceed
+        /// The stopped run no longer owns protection, so asking it again cannot succeed. The
+        /// replacement's start takes protection over before it does anything else, and fails
+        /// if PF cannot be enabled.
+        case protectedStart
+        /// The repair no longer belongs to the live connection: touch nothing.
+        case stale
+    }
+
+    /// Seconds between kill-switch confirmations while a repair waits for protection.
+    nonisolated static func helperRepairRetryDelay(attempt: Int) -> Double {
+        min(8, pow(2, Double(max(0, attempt - 1))))
+    }
+
+    /// Confirms the system kill switch before the helper-only repair stops the old run. A
+    /// failure that may pass keeps the repair waiting, with traffic blocked, until protection
+    /// is confirmed or the repair goes stale; it never goes ahead unprotected.
+    static func gateHelperRepair(
+        protectionRequired: Bool,
+        confirm: () async -> KillSwitchConfirmation,
+        isCurrent: () -> Bool,
+        onUnconfirmed: (String, Int) -> Void,
+        sleep: (Double) async -> Void
+    ) async -> HelperRepairGate {
+        guard isCurrent() else { return .stale }
+        guard protectionRequired else { return .proceed }
+        var attempt = 1
+        while true {
+            let outcome = await confirm()
+            guard isCurrent() else { return .stale }
+            switch outcome {
+            case .confirmed:
+                return .proceed
+            case .notOwner:
+                return .protectedStart
+            case .failed(let reason):
+                onUnconfirmed(reason, attempt)
+                await sleep(helperRepairRetryDelay(attempt: attempt))
+                guard isCurrent() else { return .stale }
+                attempt += 1
+            }
+        }
+    }
+
     /// Minimum spacing between route rebuild requests to the helper.
     nonisolated static let routeRefreshMinInterval: TimeInterval = 10
 
@@ -2422,9 +2469,31 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         )
         let proxyCidrs = profile.customProxyCIDRs.compactMap(SplitTunnelCIDR.normalize)
 
-        if profile.systemKillSwitch, let oldHelper {
-            if let err = await oldHelper.setSystemKillSwitch(block: true, vpsIP: remoteIP, sshPort: profile.port, bypassCidrs: bypassCidrs) {
-                appendLog("[helper] Warning: system kill switch activation before repair failed: \(err)")
+        if let oldHelper {
+            let gate = await Self.gateHelperRepair(
+                protectionRequired: profile.systemKillSwitch,
+                confirm: {
+                    await oldHelper.confirmSystemKillSwitch(vpsIP: remoteIP, sshPort: profile.port, bypassCidrs: bypassCidrs)
+                },
+                isCurrent: { [weak self] in
+                    guard let self else { return false }
+                    return self.connectionAttemptId == attemptId && self.tunnelHelper === oldHelper
+                },
+                onUnconfirmed: { [weak self] reason, attempt in
+                    self?.noteUnconfirmedKillSwitch(reason, retryNumber: attempt)
+                },
+                sleep: { seconds in
+                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                }
+            )
+            switch gate {
+            case .stale:
+                return
+            case .proceed:
+                break
+            case .protectedStart:
+                appendLog("[helper] The stopped run no longer owns the system kill switch; the replacement takes it over before starting")
+                recordEvent(category: .helper, eventName: "helper_repair_protected_start", reasonCode: "pf_owner_lost")
             }
         }
         _ = await oldHelper?.stopAsync(preserveKillSwitch: profile.systemKillSwitch)

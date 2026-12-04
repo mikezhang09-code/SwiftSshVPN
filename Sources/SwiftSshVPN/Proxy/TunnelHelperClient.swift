@@ -357,32 +357,63 @@ final class TunnelHelperClient: @unchecked Sendable {
         sshPort: Int = 22,
         bypassCidrs: [String] = []
     ) async -> String? {
-        guard let runId = lock.withLock({ activeRunId }) else {
-            return "No helper run owns the system kill switch"
+        switch await requestSystemKillSwitch(block: block, vpsIP: vpsIP, sshPort: sshPort, bypassCidrs: bypassCidrs) {
+        case .confirmed:
+            return nil
+        case .notOwner(let reason), .failed(let reason):
+            return reason
         }
-        let req = HelperControlRequest(
-            cmd: "killswitch",
-            runId: runId,
-            vpsIP: vpsIP,
-            sshPort: sshPort,
-            bypassCidrs: bypassCidrs,
-            block: block
-        )
-        let failure: String?
-        do {
-            let resp = try await Self.sendSocketRequestAsync(req)
-            failure = resp.ok ? nil : (resp.error ?? "Helper rejected kill switch update")
-        } catch {
-            failure = error.localizedDescription
+    }
+
+    /// Asks the helper to block non-tunnel traffic for this client's run, and says whether a
+    /// failure can be retried or means this run no longer owns protection at all.
+    func confirmSystemKillSwitch(vpsIP: String, sshPort: Int = 22, bypassCidrs: [String] = []) async -> KillSwitchConfirmation {
+        await requestSystemKillSwitch(block: true, vpsIP: vpsIP, sshPort: sshPort, bypassCidrs: bypassCidrs)
+    }
+
+    private func requestSystemKillSwitch(
+        block: Bool,
+        vpsIP: String,
+        sshPort: Int,
+        bypassCidrs: [String]
+    ) async -> KillSwitchConfirmation {
+        let outcome: KillSwitchConfirmation
+        if let runId = lock.withLock({ activeRunId }) {
+            let req = HelperControlRequest(
+                cmd: "killswitch",
+                runId: runId,
+                vpsIP: vpsIP,
+                sshPort: sshPort,
+                bypassCidrs: bypassCidrs,
+                block: block
+            )
+            do {
+                let resp = try await Self.sendSocketRequestAsync(req)
+                outcome = Self.killSwitchConfirmation(from: resp)
+            } catch {
+                outcome = .failed(error.localizedDescription)
+            }
+        } else {
+            outcome = .notOwner("No helper run owns the system kill switch")
         }
         lock.withLock {
-            if let failure {
-                pfStatus = .unconfirmed(failure)
-            } else {
+            switch outcome {
+            case .confirmed:
                 pfStatus = block ? .blocking : .armed
+            case .notOwner(let reason), .failed(let reason):
+                pfStatus = .unconfirmed(reason)
             }
         }
-        return failure
+        return outcome
+    }
+
+    /// Reads the helper's answer to a `killswitch` request. A refusal marked superseded means
+    /// the run no longer owns protection (the daemon restarted or another run took over), so
+    /// asking again cannot succeed.
+    static func killSwitchConfirmation(from resp: HelperControlResponse) -> KillSwitchConfirmation {
+        if resp.ok { return .confirmed }
+        let reason = resp.error ?? "Helper rejected kill switch update"
+        return resp.status == HelperStatus.superseded ? .notOwner(reason) : .failed(reason)
     }
 
     /// Asks the helper to rebuild the run's bypass routes and DNS bindings on the current
@@ -745,6 +776,17 @@ final class TunnelHelperClient: @unchecked Sendable {
         s.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
+}
+
+/// The helper's answer when a run asks it to block non-tunnel traffic.
+enum KillSwitchConfirmation: Equatable, Sendable {
+    /// PF is blocking.
+    case confirmed
+    /// This run no longer owns protection (no run, daemon restarted, or superseded); asking
+    /// again through this run cannot succeed.
+    case notOwner(String)
+    /// The request failed or timed out; it may succeed if asked again.
+    case failed(String)
 }
 
 /// The client's view of the system (PF) kill switch, for diagnostics. The helper is the

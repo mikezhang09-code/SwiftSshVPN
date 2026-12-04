@@ -89,7 +89,8 @@ final class Socks5Server: @unchecked Sendable {
     private let ipv6Capability = IPv6CapabilityTracker()
     private let dnsServers: [String]
     private let dnsCache = DnsResponseCache(defaultTtlSeconds: 300)
-    private let dnsPending = DnsPendingQueries()
+    private let dnsPending: DnsPendingQueries
+    private let dnsQueryDeadline: TimeInterval
     private let resolverHealth: DnsResolverHealthTracker
     private lazy var dnsTcpPool = DnsTcpPool(
         transport: transport,
@@ -172,6 +173,8 @@ final class Socks5Server: @unchecked Sendable {
         enableUdpRelay: Bool = false,
         udpgwPort: UInt16 = 7300,
         udpAssociationLifetime: TimeInterval? = nil,
+        dnsQueryDeadline: TimeInterval = Socks5Server.defaultDnsQueryDeadline,
+        dnsPending: DnsPendingQueries = DnsPendingQueries(),
         blockIPv6Dns: Bool = false,
         metricsCollector: RuntimeMetricsCollector? = nil,
         onStatsUpdate: ((Int, UInt64, UInt64) -> Void)? = nil
@@ -186,6 +189,8 @@ final class Socks5Server: @unchecked Sendable {
         self.udpgwPort = udpgwPort
         self.udpAssociationLifetime = udpAssociationLifetime
             ?? Self.defaultUdpAssociationLifetime(relaysNonDnsUdp: enableUdpRelay)
+        self.dnsQueryDeadline = dnsQueryDeadline
+        self.dnsPending = dnsPending
         self.blockIPv6Dns = blockIPv6Dns
         self.metricsCollector = metricsCollector
         self.onStatsUpdate = onStatsUpdate
@@ -236,6 +241,7 @@ final class Socks5Server: @unchecked Sendable {
         tcpListenFd = -1
 
         dnsTcpPool.stop()
+        dnsPending.failAll()
         udpgwClient?.stop()
         udpgwClient = nil
 
@@ -266,6 +272,12 @@ final class Socks5Server: @unchecked Sendable {
     static func defaultUdpAssociationLifetime(relaysNonDnsUdp: Bool) -> TimeInterval {
         relaysNonDnsUdp ? 120 : 30
     }
+
+    /// How long one forwarded DNS query may take, queueing and retries included, before the
+    /// client gets SERVFAIL. Without an answer, clients wait for their own timeout and retry
+    /// from a new source port, and every retry is a new hev UDP session; after a network
+    /// switch those retries filled hev's UDP table.
+    static let defaultDnsQueryDeadline: TimeInterval = 5
 
     private func startUdpRelay() throws {
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
@@ -411,21 +423,14 @@ final class Socks5Server: @unchecked Sendable {
         let dnsQuery = Data(b[headerEnd..<b.endIndex])
 
         if isKillSwitchBlocking() {
-            if let servFail = DnsResponseCache.buildErrorResponse(from: dnsQuery, rcode: 2) {
-                var datagram = Data(capacity: header.count + servFail.count)
-                datagram.append(header)
-                datagram.append(servFail)
-                sendUdpDatagram(datagram, to: clientAddr, addrLen: addrLen)
-            }
+            metricsCollector?.recordDnsPolicyBlock()
+            sendDnsError(rcode: 2, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
             return
         }
 
-        if blockIPv6Dns, DnsResponseCache.questionType(from: dnsQuery) == 28,
-           let emptyNoError = DnsResponseCache.buildErrorResponse(from: dnsQuery, rcode: 0) {
-            var datagram = Data(capacity: header.count + emptyNoError.count)
-            datagram.append(header)
-            datagram.append(emptyNoError)
-            sendUdpDatagram(datagram, to: clientAddr, addrLen: addrLen)
+        if blockIPv6Dns, DnsResponseCache.questionType(from: dnsQuery) == 28 {
+            metricsCollector?.recordDnsPolicyBlock()
+            sendDnsError(rcode: 0, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
             return
         }
 
@@ -441,11 +446,16 @@ final class Socks5Server: @unchecked Sendable {
         metricsCollector?.recordDnsQuery(cacheHit: false)
         let hintedHost = Self.resolvePublicDnsHost(dstHost, fallbackPrimary: dnsServers.first ?? "1.1.1.1")
         let upstreamDnsHost = resolverHealth.selectResolver(preferredHint: hintedHost, excluding: nil) ?? hintedHost
-        udpTrafficShard.add(sent: UInt64(dnsQuery.count), received: 0)
-        logTrace("[DNS] query \(dstHost):53 -> \(upstreamDnsHost):53 (\(dnsQuery.count)B)")
 
-        let shouldForward = dnsPending.join(query: dnsQuery) { [weak self] response in
-            guard let self, var reply = response else { return }
+        let joined = dnsPending.join(query: dnsQuery) { [weak self] response in
+            guard let self else { return }
+            guard var reply = response else {
+                // No answer within the deadline: say so, so the client does not wait out its
+                // own timeout and retry from a new port.
+                self.metricsCollector?.recordDnsServfail()
+                self.sendDnsError(rcode: 2, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
+                return
+            }
             if reply.count >= 2 && dnsQuery.count >= 2 {
                 reply[0] = dnsQuery[0]
                 reply[1] = dnsQuery[1]
@@ -456,9 +466,37 @@ final class Socks5Server: @unchecked Sendable {
             self.sendUdpDatagram(datagram, to: clientAddr, addrLen: addrLen)
         }
 
-        if shouldForward {
-            forwardDnsOverTcp(host: upstreamDnsHost, query: dnsQuery)
+        switch joined {
+        case .forward(let token):
+            udpTrafficShard.add(sent: UInt64(dnsQuery.count), received: 0)
+            logTrace("[DNS] query \(dstHost):53 -> \(upstreamDnsHost):53 (\(dnsQuery.count)B)")
+            let deadline = DispatchTime.now() + dnsQueryDeadline
+            udpQueue.asyncAfter(deadline: deadline) { [weak self] in
+                guard let self else { return }
+                if self.dnsPending.fail(query: dnsQuery, token: token) > 0 {
+                    self.metricsCollector?.recordDnsDeadlineExpired()
+                    self.logError("[DNS] no answer from \(upstreamDnsHost):53 within \(Int(self.dnsQueryDeadline * 1000))ms; answering SERVFAIL")
+                }
+            }
+            forwardDnsOverTcp(host: upstreamDnsHost, query: dnsQuery, token: token, deadline: deadline)
+        case .joined:
+            break
+        case .overloaded:
+            metricsCollector?.recordDnsOverload()
+            metricsCollector?.recordDnsServfail()
+            sendDnsError(rcode: 2, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
+        case .invalid:
+            return
         }
+    }
+
+    /// Answers `query` with an empty reply carrying `rcode` (2 = SERVFAIL, 0 = no records).
+    private func sendDnsError(rcode: UInt8, for query: Data, header: Data, to addr: sockaddr_storage, addrLen: socklen_t) {
+        guard let body = DnsResponseCache.buildErrorResponse(from: query, rcode: rcode) else { return }
+        var datagram = Data(capacity: header.count + body.count)
+        datagram.append(header)
+        datagram.append(body)
+        sendUdpDatagram(datagram, to: addr, addrLen: addrLen)
     }
 
     static func resolvePublicDnsHost(_ host: String, fallbackPrimary: String = "1.1.1.1") -> String {
@@ -493,15 +531,21 @@ final class Socks5Server: @unchecked Sendable {
         return fallbackPrimary
     }
 
-    private func forwardDnsOverTcp(host: String, query: Data) {
+    private func forwardDnsOverTcp(host: String, query: Data, token: UInt64, deadline: DispatchTime) {
         switch transport {
         case .openSsh:
-            dnsTcpPool.query(host: host, query: query) { [weak self] response in
+            dnsTcpPool.query(host: host, query: query, deadline: deadline) { [weak self] result in
                 guard let self else { return }
-                if let response {
+                switch result {
+                case .success(let response):
                     self.finishDns(response, query: query)
-                } else {
-                    self.dnsPending.fail(query: query)
+                case .failure(let cause):
+                    switch cause {
+                    case .overloaded: self.metricsCollector?.recordDnsOverload()
+                    case .cancelled: self.metricsCollector?.recordDnsCancelled()
+                    default: break
+                    }
+                    self.dnsPending.fail(query: query, token: token)
                 }
             }
 
@@ -509,12 +553,12 @@ final class Socks5Server: @unchecked Sendable {
             let session = box.current
             Task { [weak self] in
                 guard let self else { return }
-                await self.forwardDnsOverLibssh2(session: session, host: host, query: query)
+                await self.forwardDnsOverLibssh2(session: session, host: host, query: query, token: token)
             }
         }
     }
 
-    private func forwardDnsOverLibssh2(session: SocketSession, host: String, query: Data) async {
+    private func forwardDnsOverLibssh2(session: SocketSession, host: String, query: Data, token: UInt64) async {
         var tcpPayload = Data(capacity: 2 + query.count)
         var lenBE = UInt16(query.count).bigEndian
         tcpPayload.append(Data(bytes: &lenBE, count: 2))
@@ -524,7 +568,7 @@ final class Socks5Server: @unchecked Sendable {
         let timeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             if state.markFailedIfIncomplete() {
-                self?.dnsPending.fail(query: query)
+                self?.dnsPending.fail(query: query, token: token)
             }
         }
 
@@ -545,7 +589,7 @@ final class Socks5Server: @unchecked Sendable {
             if eof {
                 timeoutTask.cancel()
                 if state.markFailedIfIncomplete() {
-                    self.dnsPending.fail(query: query)
+                    self.dnsPending.fail(query: query, token: token)
                 }
                 session.unregister(channel: channel)
             }
@@ -554,7 +598,7 @@ final class Socks5Server: @unchecked Sendable {
         guard let ch else {
             timeoutTask.cancel()
             if state.markFailedIfIncomplete() {
-                dnsPending.fail(query: query)
+                dnsPending.fail(query: query, token: token)
             }
             let err = await session.lastErrorMessage()
             transport.log("DNS-over-TCP direct-tcpip failed for \(host):53: \(err)")
@@ -566,7 +610,7 @@ final class Socks5Server: @unchecked Sendable {
             if sent != tcpPayload.count {
                 timeoutTask.cancel()
                 if state.markFailedIfIncomplete() {
-                    self?.dnsPending.fail(query: query)
+                    self?.dnsPending.fail(query: query, token: token)
                 }
                 session.unregister(channel: ch)
                 Task { await ch.close() }
@@ -692,6 +736,8 @@ final class Socks5Server: @unchecked Sendable {
             metricsCollector?.addUdpBytes(sent: u.sent, received: u.received)
         }
         metricsCollector?.updateDnsResolverSnapshots(resolverHealth.snapshots())
+        let pendingDns = dnsPending.snapshot()
+        metricsCollector?.updateDnsPending(questions: pendingDns.questions, oldestWaitMs: pendingDns.oldestWaitMs)
         let f = fallbackTrafficShard.drain()
         deltaSent &+= f.sent
         deltaReceived &+= f.received
@@ -812,9 +858,45 @@ final class DnsResolverHealthTracker: @unchecked Sendable {
     }
 }
 
+/// Why a forwarded DNS query got no answer. Only a resolver that timed out or whose
+/// connection failed counts against that resolver's health; local cancellation and the
+/// forwarder's own limits say nothing about it.
+enum DnsFailureCause: Error, Equatable {
+    /// Stopped locally: the server is stopping, or the kill switch reset DNS connections.
+    case cancelled
+    /// Refused by the forwarder's limits.
+    case overloaded
+    /// The resolver did not answer in time.
+    case timedOut
+    /// The connection to the resolver failed (dial, EOF, write or read error).
+    case upstreamFailed
+    /// No SSH worker can carry the query.
+    case noWorker
+    /// The packet is not a usable query.
+    case invalidQuery
+
+    var isRetryable: Bool { self == .timedOut || self == .upstreamFailed }
+    var countsAgainstResolver: Bool { isRetryable }
+}
+
+/// Limits of the DNS-over-TCP pool.
+enum DnsTcpPoolLimits {
+    /// Connections to one resolver. A retry that avoids a worker never adds a third.
+    static let maxConnectionsPerHost = 2
+    /// Queries on the least-loaded connection before a second one is opened.
+    static let maxInFlightBeforeScale = 4
+    /// Queries one connection may hold, queued before it is ready or in flight. Beyond this
+    /// the pool answers `overloaded` at once instead of queueing without limit.
+    static let maxQueriesPerConnection = 64
+    /// Connections across all resolvers. Clients can name any public resolver, and each
+    /// gets its own pool entry.
+    static let maxConnectionsTotal = 6
+    /// Attempts per query, the first included.
+    static let maxAttempts = 3
+}
+
 private final class DnsTcpPool: @unchecked Sendable {
-    private static let maxConnectionsPerHost = 2
-    private static let maxInFlightBeforeScale = 4
+    private typealias Limits = DnsTcpPoolLimits
 
     private let transport: TunnelTransport
     private let dnsServers: [String]
@@ -845,7 +927,7 @@ private final class DnsTcpPool: @unchecked Sendable {
             self.stopped = true
             for (_, list) in self.pools {
                 for conn in list {
-                    conn.close(reason: "stopped")
+                    conn.close(reason: "stopped", cause: .cancelled)
                 }
             }
             self.pools.removeAll()
@@ -857,94 +939,131 @@ private final class DnsTcpPool: @unchecked Sendable {
             guard let self else { return }
             for (_, list) in self.pools {
                 for conn in list {
-                    conn.close(reason: "kill switch blocking", retryable: false)
+                    conn.close(reason: "kill switch blocking", cause: .cancelled)
                 }
             }
             self.pools.removeAll()
         }
     }
 
-    func query(host: String, query: Data, excludingPort: UInt16? = nil, attempt: Int = 0, completion: @escaping (Data?) -> Void) {
+    private func openConnectionCount() -> Int {
+        pools.values.reduce(0) { total, list in total + list.filter { !$0.isClosed }.count }
+    }
+
+    /// Forwards `query` to `host` over DNS-over-TCP through an SSH worker. Retries a timeout
+    /// or failed connection on another resolver and worker while `deadline` allows.
+    func query(
+        host: String,
+        query: Data,
+        deadline: DispatchTime,
+        excludingPort: UInt16? = nil,
+        attempt: Int = 0,
+        completion: @escaping (Result<Data, DnsFailureCause>) -> Void
+    ) {
         queue.async { [weak self] in
             guard let self, !self.stopped else {
-                completion(nil)
+                completion(.failure(.cancelled))
                 return
             }
             guard case .openSsh(let pool, _) = self.transport else {
-                completion(nil)
+                completion(.failure(.noWorker))
+                return
+            }
+            guard DispatchTime.now() < deadline else {
+                completion(.failure(.timedOut))
                 return
             }
 
             var list = (self.pools[host] ?? []).filter { conn in
                 if conn.isClosed { return false }
                 if conn.isStaleIdle {
-                    conn.close(reason: "idle refresh")
-                    return false
-                }
-                if let excludingPort, conn.socksPort == excludingPort {
+                    conn.close(reason: "idle refresh", cause: .cancelled)
                     return false
                 }
                 return true
             }
+            self.pools[host] = list.isEmpty ? nil : list
+
+            let candidates = list.filter { conn in
+                guard let excludingPort else { return true }
+                return conn.socksPort != excludingPort
+            }
+            let canOpen = list.count < Limits.maxConnectionsPerHost
+                && self.openConnectionCount() < Limits.maxConnectionsTotal
 
             let conn: DnsTcpConnection
-            if let leastLoaded = list.min(by: { $0.activeQueryCount < $1.activeQueryCount }),
-               leastLoaded.activeQueryCount < Self.maxInFlightBeforeScale || list.count >= Self.maxConnectionsPerHost {
+            if let leastLoaded = candidates.min(by: { $0.activeQueryCount < $1.activeQueryCount }),
+               leastLoaded.activeQueryCount < Limits.maxInFlightBeforeScale || !canOpen {
+                guard leastLoaded.activeQueryCount < Limits.maxQueriesPerConnection else {
+                    completion(.failure(.overloaded))
+                    return
+                }
                 conn = leastLoaded
-            } else {
+            } else if canOpen {
                 guard let socksPort = pool.dnsPort(excluding: excludingPort) else {
-                    self.pools[host] = list
-                    completion(nil)
+                    completion(.failure(.noWorker))
                     return
                 }
                 let created = DnsTcpConnection(host: host, socksPort: socksPort, pool: pool, queue: self.queue, onTrace: self.onTrace) { [weak self] failed in
                     guard let self else { return }
                     self.pools[host]?.removeAll { $0 === failed }
+                    if self.pools[host]?.isEmpty == true { self.pools[host] = nil }
                 }
                 created.start()
                 list.append(created)
-                conn = created
-            }
-            if excludingPort == nil {
                 self.pools[host] = list
+                conn = created
             } else {
-                var fullList = (self.pools[host] ?? []).filter { !$0.isClosed }
-                if !fullList.contains(where: { $0 === conn }) {
-                    fullList.append(conn)
-                }
-                self.pools[host] = fullList
+                // Every connection to this resolver is on the worker being avoided, and no
+                // other may be opened.
+                completion(.failure(.overloaded))
+                return
             }
 
             let startNs = DispatchTime.now().uptimeNanoseconds
             let usedWorkerPort = conn.socksPort
             conn.enqueue(query: query) { [weak self] result in
                 guard let self else {
-                    completion(nil)
+                    completion(.failure(.cancelled))
                     return
                 }
                 switch result {
                 case .success(let response):
                     let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000.0
                     self.resolverHealth.recordSuccess(server: host, latencyMs: elapsedMs)
-                    completion(response)
-                case .failure(let retryable):
-                    self.resolverHealth.recordFailure(server: host)
-                    self.metricsCollector?.recordDnsTimeout()
+                    completion(.success(response))
+                case .failure(let cause):
+                    if cause.countsAgainstResolver {
+                        self.resolverHealth.recordFailure(server: host)
+                    }
+                    if cause == .timedOut {
+                        self.metricsCollector?.recordDnsTimeout()
+                    } else if cause == .upstreamFailed {
+                        self.metricsCollector?.recordDnsUpstreamFailure()
+                    }
                     if conn.isClosed {
                         self.pools[host]?.removeAll { $0 === conn }
+                        if self.pools[host]?.isEmpty == true { self.pools[host] = nil }
                     }
                     guard !self.stopped else {
-                        completion(nil)
+                        completion(.failure(.cancelled))
                         return
                     }
-                    if retryable && attempt < 2 {
+                    if cause.isRetryable && attempt + 1 < Limits.maxAttempts && DispatchTime.now() < deadline {
                         self.metricsCollector?.recordDnsRetry()
                         let fallbackHost = self.resolverHealth.selectResolver(preferredHint: nil, excluding: host)
                             ?? self.dnsServers.first(where: { $0 != host })
                             ?? (host == "1.1.1.1" ? "8.8.8.8" : "1.1.1.1")
-                        self.query(host: fallbackHost, query: query, excludingPort: usedWorkerPort, attempt: attempt + 1, completion: completion)
+                        self.query(
+                            host: fallbackHost,
+                            query: query,
+                            deadline: deadline,
+                            excludingPort: usedWorkerPort,
+                            attempt: attempt + 1,
+                            completion: completion
+                        )
                     } else {
-                        completion(nil)
+                        completion(.failure(cause))
                     }
                 }
             }
@@ -954,7 +1073,7 @@ private final class DnsTcpPool: @unchecked Sendable {
 
 private enum DnsQueryResult {
     case success(Data)
-    case failure(retryable: Bool)
+    case failure(DnsFailureCause)
 }
 
 private final class DnsTcpConnection: @unchecked Sendable {
@@ -1061,18 +1180,18 @@ private final class DnsTcpConnection: @unchecked Sendable {
             case .failure(let err):
                 _ = self.pool.recordDialFailure(on: self.socksPort, error: err)
                 self.onTrace("[DNS] dial \(self.host):53 failed: \(err.localizedDescription)")
-                self.close(reason: err.localizedDescription, retryable: true)
+                self.close(reason: err.localizedDescription, cause: .upstreamFailed)
             }
         }
     }
 
     func enqueue(query: Data, completion: @escaping (DnsQueryResult) -> Void) {
         guard !isClosed else {
-            completion(.failure(retryable: true))
+            completion(.failure(.upstreamFailed))
             return
         }
         guard query.count >= 2 else {
-            completion(.failure(retryable: false))
+            completion(.failure(.invalidQuery))
             return
         }
         if !ready {
@@ -1084,7 +1203,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
 
     private func sendNow(query: Data, completion: @escaping (DnsQueryResult) -> Void) {
         guard !isClosed, let stream else {
-            completion(.failure(retryable: true))
+            completion(.failure(.upstreamFailed))
             return
         }
 
@@ -1104,7 +1223,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
             guard let self, let item = self.inFlight.removeValue(forKey: wireId) else { return }
             let now = DispatchTime.now().uptimeNanoseconds
             let quietForNs = now &- self.lastRxNs
-            item.completion(.failure(retryable: true))
+            item.completion(.failure(.timedOut))
             if quietForNs >= 2_500_000_000 {
                 // A silent DNS connection is as consistent with a slow resolver as with a dead
                 // worker, so it only counts against the worker when another signal agrees.
@@ -1112,7 +1231,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
                 if !attributed {
                     self.onTrace("[DNS] \(self.host):53 silent for \(quietForNs / 1_000_000)ms on worker \(self.socksPort); treating as resolver delay")
                 }
-                self.close(reason: "DNS TCP stalled (\(quietForNs / 1_000_000)ms without upstream rx)", retryable: true)
+                self.close(reason: "DNS TCP stalled (\(quietForNs / 1_000_000)ms without upstream rx)", cause: .timedOut)
             } else {
                 self.onTrace("[DNS] query \(wireId) on \(self.host):53 timed out after 2500ms (conn active); failing over")
             }
@@ -1199,7 +1318,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
         }
     }
 
-    func close(reason: String, retryable: Bool = true) {
+    func close(reason: String, cause: DnsFailureCause = .upstreamFailed) {
         guard !isClosed else { return }
         isClosed = true
         ready = false
@@ -1213,14 +1332,14 @@ private final class DnsTcpConnection: @unchecked Sendable {
         let queued = pendingBeforeReady
         pendingBeforeReady.removeAll()
         for item in queued {
-            item.completion(.failure(retryable: retryable))
+            item.completion(.failure(cause))
         }
 
         let active = inFlight
         inFlight.removeAll()
         for (_, item) in active {
             item.timeoutTimer.cancel()
-            item.completion(.failure(retryable: retryable))
+            item.completion(.failure(cause))
         }
         onDead(self)
     }
@@ -1446,34 +1565,99 @@ final class DnsResponseCache: @unchecked Sendable {
     }
 }
 
+/// Coalesces identical questions while one forward is outstanding, and bounds the work: how
+/// many distinct questions can be outstanding, and how many clients can wait on one.
 final class DnsPendingQueries: @unchecked Sendable {
-    private let lock = NSLock()
-    private var pending: [Data: [(Data?) -> Void]] = [:]
+    enum JoinResult: Equatable {
+        /// The first asker: forward the query. `token` names this forward, so a late failure
+        /// from it cannot end a newer forward of the same question.
+        case forward(token: UInt64)
+        /// Waiting on a forward that is already out.
+        case joined
+        /// Too many questions outstanding, or too many waiters on this one: answer SERVFAIL.
+        case overloaded
+        /// The packet has no readable question.
+        case invalid
+    }
 
-    func join(query: Data, onResolved: @escaping (Data?) -> Void) -> Bool {
-        guard let key = DnsResponseCache.questionKey(from: query) else { return true }
-        return lock.withLock {
-            if pending[key] != nil {
-                pending[key]?.append(onResolved)
-                return false
-            }
-            pending[key] = [onResolved]
-            return true
+    static let defaultMaxQuestions = 256
+    static let defaultMaxWaitersPerQuestion = 32
+
+    private struct Entry {
+        let token: UInt64
+        let startedAt: UInt64
+        var waiters: [(Data?) -> Void]
+    }
+
+    private let lock = NSLock()
+    private let maxQuestions: Int
+    private let maxWaitersPerQuestion: Int
+    private var pending: [Data: Entry] = [:]
+    private var nextToken: UInt64 = 1
+
+    init(maxQuestions: Int = defaultMaxQuestions, maxWaitersPerQuestion: Int = defaultMaxWaitersPerQuestion) {
+        self.maxQuestions = max(1, maxQuestions)
+        self.maxWaitersPerQuestion = max(1, maxWaitersPerQuestion)
+    }
+
+    /// Distinct questions waiting for an answer, and how long the oldest has waited.
+    func snapshot(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> (questions: Int, oldestWaitMs: UInt64) {
+        lock.withLock {
+            let oldest = pending.values.map(\.startedAt).min()
+            return (pending.count, oldest.map { (nowNs &- $0) / 1_000_000 } ?? 0)
         }
     }
 
+    func join(query: Data, onResolved: @escaping (Data?) -> Void) -> JoinResult {
+        guard let key = DnsResponseCache.questionKey(from: query) else { return .invalid }
+        return lock.withLock {
+            if var entry = pending[key] {
+                guard entry.waiters.count < maxWaitersPerQuestion else { return .overloaded }
+                entry.waiters.append(onResolved)
+                pending[key] = entry
+                return .joined
+            }
+            guard pending.count < maxQuestions else { return .overloaded }
+            let token = nextToken
+            nextToken &+= 1
+            pending[key] = Entry(token: token, startedAt: DispatchTime.now().uptimeNanoseconds, waiters: [onResolved])
+            return .forward(token: token)
+        }
+    }
+
+    /// Hands an answer to everyone waiting on its question, whichever forward produced it.
     func resolve(query: Data, response: Data) {
         guard let key = DnsResponseCache.questionKey(from: query) else { return }
-        let callbacks = lock.withLock { pending.removeValue(forKey: key) ?? [] }
+        let callbacks = lock.withLock { pending.removeValue(forKey: key)?.waiters ?? [] }
         for cb in callbacks {
             cb(response)
         }
     }
 
-    func fail(query: Data) {
-        guard let key = DnsResponseCache.questionKey(from: query) else { return }
-        let callbacks = lock.withLock { pending.removeValue(forKey: key) ?? [] }
+    /// Ends the forward named `token` without an answer. Returns how many waiters it failed;
+    /// zero when the question was already answered or belongs to a newer forward.
+    @discardableResult
+    func fail(query: Data, token: UInt64) -> Int {
+        guard let key = DnsResponseCache.questionKey(from: query) else { return 0 }
+        let callbacks: [(Data?) -> Void] = lock.withLock {
+            guard let entry = pending[key], entry.token == token else { return [] }
+            pending.removeValue(forKey: key)
+            return entry.waiters
+        }
         for cb in callbacks {
+            cb(nil)
+        }
+        return callbacks.count
+    }
+
+    /// Fails every outstanding question (the server is stopping or blocking traffic).
+    func failAll() {
+        let all = lock.withLock { () -> [(Data?) -> Void] in
+            let waiters = pending.values.flatMap(\.waiters)
+            pending.removeAll()
+            return waiters
+        }
+        for cb in all {
             cb(nil)
         }
     }
