@@ -67,7 +67,7 @@ final class SwiftSshVPNTests: XCTestCase {
     }
 
     func testDnsCacheCaseInsensitiveKeyAndTTLDecrement() {
-        let cache = DnsResponseCache(defaultTtlSeconds: 300)
+        let cache = DnsResponseCache()
         let q1 = makeDnsQuery(txid: 0x1111, name: "Api.Example.COM")
         let q2 = makeDnsQuery(txid: 0x2222, name: "api.example.com")
         XCTAssertEqual(DnsResponseCache.questionKey(from: q1), DnsResponseCache.questionKey(from: q2))

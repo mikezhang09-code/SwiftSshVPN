@@ -172,6 +172,8 @@ struct RuntimeMetricsSnapshot: Equatable, Sendable {
     var dnsServfails: UInt64 = 0
     /// Forwards that reached their deadline without an answer.
     var dnsDeadlineExpired: UInt64 = 0
+    /// Replies too large for the client's UDP limit, sent truncated (TC set) so it retries over TCP.
+    var dnsTruncatedReplies: UInt64 = 0
     /// Distinct questions waiting for an answer at the last sample.
     var dnsPendingQuestions: Int = 0
     /// How long the oldest of them had waited, in milliseconds.
@@ -207,6 +209,7 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
     private var dnsPolicyBlocks: UInt64 = 0
     private var dnsServfails: UInt64 = 0
     private var dnsDeadlineExpired: UInt64 = 0
+    private var dnsTruncatedReplies: UInt64 = 0
     private var dnsPendingQuestions: Int = 0
     private var dnsOldestPendingMs: UInt64 = 0
     private var udpBytesSent: UInt64 = 0
@@ -236,6 +239,7 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
     func recordDnsPolicyBlock() { lock.withLock { dnsPolicyBlocks &+= 1 } }
     func recordDnsServfail() { lock.withLock { dnsServfails &+= 1 } }
     func recordDnsDeadlineExpired() { lock.withLock { dnsDeadlineExpired &+= 1 } }
+    func recordDnsTruncatedReply() { lock.withLock { dnsTruncatedReplies &+= 1 } }
 
     func updateDnsPending(questions: Int, oldestWaitMs: UInt64) {
         lock.withLock {
@@ -281,6 +285,7 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
                 dnsPolicyBlocks: dnsPolicyBlocks,
                 dnsServfails: dnsServfails,
                 dnsDeadlineExpired: dnsDeadlineExpired,
+                dnsTruncatedReplies: dnsTruncatedReplies,
                 dnsPendingQuestions: dnsPendingQuestions,
                 dnsOldestPendingMs: dnsOldestPendingMs,
                 bytesSent: bytesSent,
@@ -312,6 +317,7 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
             dnsPolicyBlocks = 0
             dnsServfails = 0
             dnsDeadlineExpired = 0
+            dnsTruncatedReplies = 0
             dnsPendingQuestions = 0
             dnsOldestPendingMs = 0
             udpBytesSent = 0
@@ -597,10 +603,12 @@ struct SupportBundleExporter {
         websiteChecks: [WebsiteCheckResult] = [],
         benchmarks: [String] = [],
         websiteCheckHistory: [String] = [],
-        runtime: SupportBundleRuntimeState? = nil
+        runtime: SupportBundleRuntimeState? = nil,
+        build: String = BuildInfo.commit
     ) throws -> Data {
         struct BundlePayload: Encodable {
             let exportedAt: Date
+            let build: String
             let profileName: String
             let endpoint: String
             let mode: String
@@ -617,6 +625,7 @@ struct SupportBundleExporter {
         let sanitizedLogs = logs.map { ConnectionEvent.redactSensitiveTokens($0) }
         let payload = BundlePayload(
             exportedAt: Date(),
+            build: build,
             profileName: profileName ?? "none",
             endpoint: endpoint ?? "none",
             mode: mode ?? "none",
@@ -640,6 +649,7 @@ struct SupportBundleExporter {
                 "dnsPolicyBlocks": snapshot.dnsPolicyBlocks,
                 "dnsServfails": snapshot.dnsServfails,
                 "dnsDeadlineExpired": snapshot.dnsDeadlineExpired,
+                "dnsTruncatedReplies": snapshot.dnsTruncatedReplies,
                 "dnsPendingQuestions": UInt64(snapshot.dnsPendingQuestions),
                 "dnsOldestPendingMs": snapshot.dnsOldestPendingMs,
                 "bytesSent": snapshot.bytesSent,

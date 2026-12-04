@@ -11,6 +11,9 @@
 #                                             VPN connected: inject one failure, time the recovery
 #   Scripts/mac-validate.sh soak [minutes]    VPN connected: sample resources and reachability
 #                                             every 60 s into a CSV, then summarize
+#   Scripts/mac-validate.sh dns               VPN connected: the app's DNS forwarder truncates
+#                                             replies too large for the client and keeps DNSSEC
+#                                             and plain answers apart in its cache
 #   Scripts/mac-validate.sh cleanup           after Disconnect: everything the VPN changed is gone
 #
 # Each run prints PASS/FAIL/WARN/INFO lines and saves a copy on the Desktop. Commands that need
@@ -716,6 +719,84 @@ cmd_soak() {
 }
 
 # ---------------------------------------------------------------------------------------------
+# Parts of dig's output: the header flags ("qr rd ra tc"), the reply size, the answer count.
+dig_flags() { awk '/;; flags:/ { sub(/.*;; flags: /, ""); sub(/;.*/, ""); print; exit }'; }
+dig_size() { awk '/MSG SIZE/ { print $NF; exit }'; }
+dig_answers() { awk '/ANSWER: / { sub(/.*ANSWER: /, ""); sub(/,.*/, ""); print; exit }'; }
+dig_has_flag() { case " $1 " in *" $2 "*) return 0 ;; *) return 1 ;; esac; }
+
+# Every query goes to 1.1.1.1 over UDP, so it passes through utun, hev's UDP relay and the app's
+# DNS forwarder and cache (Sprint 7, N5).
+cmd_dns() {
+    need_vpn
+    local name="${DNS_BIG_NAME:-google.com}" type="${DNS_BIG_TYPE:-TXT}"
+    local out size rsize flags n plain signed again nx1 nx2 nxname
+
+    out="$(dig @1.1.1.1 +tcp +time=5 +tries=1 "$type" "$name" 2>/dev/null)"
+    size="$(echo "$out" | dig_size)"
+    if [ -z "$size" ]; then
+        fail "$type $name over TCP: no answer, so the size checks cannot run"
+    else
+        info "$type $name is $size bytes in full (asked over TCP)"
+        out="$(dig @1.1.1.1 +notcp +noedns +ignore +time=5 +tries=1 "$type" "$name" 2>/dev/null)"
+        flags="$(echo "$out" | dig_flags)"
+        rsize="$(echo "$out" | dig_size)"
+        if [ "$size" -gt 512 ]; then
+            if dig_has_flag "$flags" tc && [ "${rsize:-99999}" -le 512 ]; then
+                pass "without EDNS, the $size-byte answer came back truncated ($rsize bytes, flags: $flags)"
+            else
+                fail "without EDNS, a $size-byte answer must come back as at most 512 bytes with TC set (got ${rsize:-no reply} bytes, flags: ${flags:-none})"
+            fi
+            out="$(dig @1.1.1.1 +noedns +time=5 +tries=1 "$type" "$name" 2>/dev/null)"
+            n="$(echo "$out" | dig_answers)"
+            if echo "$out" | grep -q 'status: NOERROR' && [ "${n:-0}" -gt 0 ]; then
+                pass "dig then asked again over TCP and got all $n records"
+            else
+                fail "dig's retry over TCP did not get the answer ($(echo "$out" | grep -o 'status: [A-Z]*' | head -1))"
+            fi
+        else
+            warn "the answer is only $size bytes, too small to test truncation; run again with DNS_BIG_NAME=<name> DNS_BIG_TYPE=<type>"
+        fi
+        if [ "$size" -le 1232 ]; then
+            out="$(dig @1.1.1.1 +notcp +bufsize=1232 +ignore +time=5 +tries=1 "$type" "$name" 2>/dev/null)"
+            flags="$(echo "$out" | dig_flags)"
+            if [ -n "$flags" ] && ! dig_has_flag "$flags" tc; then
+                pass "with an EDNS size of 1232, the answer came back whole ($(echo "$out" | dig_size) bytes)"
+            else
+                fail "with an EDNS size of 1232, a $size-byte answer must come back whole (flags: ${flags:-no reply})"
+            fi
+        fi
+    fi
+
+    plain="$(dig @1.1.1.1 +notcp +nodnssec +time=5 +tries=1 A cloudflare.com 2>/dev/null)"
+    signed="$(dig @1.1.1.1 +notcp +dnssec +time=5 +tries=1 A cloudflare.com 2>/dev/null)"
+    again="$(dig @1.1.1.1 +notcp +nodnssec +time=5 +tries=1 A cloudflare.com 2>/dev/null)"
+    if echo "$plain" | grep -qE '[[:space:]]IN[[:space:]]+A[[:space:]]' && ! echo "$plain" | grep -qE '[[:space:]]RRSIG[[:space:]]'; then
+        pass "a plain query got addresses without signatures"
+    else
+        fail "a plain query for cloudflare.com should get addresses and no RRSIG"
+    fi
+    if echo "$signed" | grep -qE '[[:space:]]RRSIG[[:space:]]'; then
+        pass "a DNSSEC query right after it got signatures, not the cached plain reply"
+    else
+        fail "a DNSSEC query (+dnssec) got no RRSIG: it was answered from the plain query's cache entry"
+    fi
+    if ! echo "$again" | grep -qE '[[:space:]]RRSIG[[:space:]]'; then
+        pass "a plain query after that still got no signatures"
+    else
+        fail "a plain query got RRSIG records from the DNSSEC query's cache entry"
+    fi
+
+    nxname="nx-check-$(date +%s)-$$.example.com"
+    nx1="$(dig @1.1.1.1 +notcp +time=5 +tries=1 A "$nxname" 2>/dev/null | grep -o 'status: [A-Z]*' | head -1)"
+    nx2="$(dig @1.1.1.1 +notcp +time=5 +tries=1 A "$nxname" 2>/dev/null | grep -o 'status: [A-Z]*' | head -1)"
+    check "a name that does not exist" "status: NXDOMAIN" "$nx1"
+    check "the same name again, from the cache" "status: NXDOMAIN" "$nx2"
+
+    info "the support bundle's dnsTruncatedReplies counter shows how often real apps got a truncated reply"
+    summary
+}
+
 cmd_cleanup() {
     need_sudo
     local vps utun_left
@@ -773,9 +854,9 @@ cmd_cleanup() {
 CMD="${1:-}"
 [ $# -gt 0 ] && shift
 case "$CMD" in
-    routes|leak|fault|soak|cleanup) ;;
+    routes|leak|fault|soak|dns|cleanup) ;;
     *)
-        sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
         exit 1
         ;;
 esac

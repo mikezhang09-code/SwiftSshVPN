@@ -99,6 +99,13 @@ Only if DNS-only outages return:
 
 ### N5 — P2: DNS cache correctness
 
+**Implemented on PR #14 (Sprint 7) ([sprint7-mac-validation.md](sprint7-mac-validation.md)); Mac round 8 pending.**
+- TTL 0 is not cached. Negative answers use the SOA's negative TTL, capped at 5 min, or 5 s without an SOA.
+- The cache and coalescing key includes RD, AD, CD, EDNS presence, DO and the EDNS options.
+- Replies over the client's UDP size are sent truncated with TC set, and counted as `dnsTruncatedReplies`.
+
+The review findings that led to it:
+
 `DnsResponseCache.store`:
 - raises a zero TTL to 5 s
 - keeps NXDOMAIN for a fixed 15 s

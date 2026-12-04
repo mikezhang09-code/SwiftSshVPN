@@ -57,7 +57,7 @@ final class DnsAndUdpTests: XCTestCase {
     }
 
     func testDnsCacheCnameChainMultipleTTLsNxdomainAndEdnsOpt() {
-        let cache = DnsResponseCache(defaultTtlSeconds: 300)
+        let cache = DnsResponseCache()
         let now = Date(timeIntervalSince1970: 2_000_000)
 
         let query = buildDnsQuery(txid: 0x1001, labels: ["cdn", "example", "com"], qtype: 1)
@@ -75,12 +75,12 @@ final class DnsAndUdpTests: XCTestCase {
         // EDNS OPT flags byte at tail must remain unaltered across TTL decrement
         XCTAssertEqual(cached!.suffix(11), cnameResp.suffix(11))
 
-        // NXDOMAIN caches for 15s; SERVFAIL must not cache
+        // NXDOMAIN without an SOA caches only briefly; SERVFAIL must not cache
         let nxQuery = buildDnsQuery(txid: 0x3003, labels: ["missing", "example", "com"])
         let nxResp = DnsResponseCache.buildErrorResponse(from: nxQuery, rcode: 3)!
         cache.store(query: nxQuery, response: nxResp, now: now)
-        XCTAssertNotNil(cache.lookup(query: nxQuery, now: now.addingTimeInterval(10)))
-        XCTAssertNil(cache.lookup(query: nxQuery, now: now.addingTimeInterval(16)))
+        XCTAssertNotNil(cache.lookup(query: nxQuery, now: now.addingTimeInterval(4)))
+        XCTAssertNil(cache.lookup(query: nxQuery, now: now.addingTimeInterval(DnsResponseCache.negativeTtlWithoutSoa + 1)))
 
         let sfQuery = buildDnsQuery(txid: 0x4004, labels: ["broken", "example", "com"])
         let sfResp = DnsResponseCache.buildErrorResponse(from: sfQuery, rcode: 2)!

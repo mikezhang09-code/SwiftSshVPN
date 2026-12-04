@@ -87,6 +87,7 @@ enum DisconnectLogRecorder {
         bytesSent: UInt64,
         bytesReceived: UInt64,
         logs: [String],
+        build: String = BuildInfo.commit,
         timestamp: Date = Date()
     ) -> String {
         let ts = isoFormatter.string(from: timestamp)
@@ -98,7 +99,7 @@ enum DisconnectLogRecorder {
         var lines: [String] = [
             "===== [\(ts)] EVENT: \(event) =====",
             "reason: \(reason)",
-            "profile: \(profileText) (\(endpointText)) | mode: \(modeText) | utun: \(utunText) | tx: \(bytesSent) | rx: \(bytesReceived)",
+            "profile: \(profileText) (\(endpointText)) | mode: \(modeText) | utun: \(utunText) | tx: \(bytesSent) | rx: \(bytesReceived) | build: \(build)",
             "--- recent logs (\(logs.count) lines) ---"
         ]
         lines.append(contentsOf: logs)
