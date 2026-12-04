@@ -711,6 +711,31 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         return min(delay, clampedCeiling)
     }
 
+    /// While reconnect attempts keep failing because of this Mac's own network (no source
+    /// address yet, no uplink), the reconnect loop retries this often instead of backing off.
+    /// Those attempts fail at once and cost nothing on the server. Round 7: when a switch
+    /// dropped the interface, the ladder spaced the attempts at 1, 2, 4 and 8 s and the
+    /// tunnel came back 20 to 28 s after the switch, although the network had settled
+    /// within a few seconds.
+    nonisolated static let localFaultRetrySeconds: UInt64 = 2
+    /// How long a run of local failures keeps the fast cadence. A Mac that stays offline
+    /// goes back to the ladder after this.
+    nonisolated static let localFaultFastRetryWindow: TimeInterval = 20
+
+    /// The wait before the next reconnect attempt: the ladder, shortened to
+    /// `localFaultRetrySeconds` while the failures since `localFaultsSince` have all been local.
+    nonisolated static func reconnectWaitSeconds(
+        attempt: Int,
+        maxDelaySeconds: Int = 12,
+        localFaultsSince: Date?,
+        now: Date
+    ) -> UInt64 {
+        let ladder = reconnectDelaySeconds(attempt: attempt, maxDelaySeconds: maxDelaySeconds)
+        guard let localFaultsSince,
+              now.timeIntervalSince(localFaultsSince) < localFaultFastRetryWindow else { return ladder }
+        return min(ladder, localFaultRetrySeconds)
+    }
+
     /// True when the libssh2/CSSH session is serving traffic, rather than having been a temporary
     /// setup session that handed off to an OpenSSH pool.
     private var isLibsshTransportActive: Bool {
@@ -1724,8 +1749,14 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             // say nothing about the server, so they do not count toward failing over to a
             // backup VPS.
             var serverAttributableFailures = 0
+            var localFaultsSince: Date?
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
-                let waitSec = Self.reconnectDelaySeconds(attempt: retryIdx, maxDelaySeconds: maxDelay)
+                let waitSec = Self.reconnectWaitSeconds(
+                    attempt: retryIdx,
+                    maxDelaySeconds: maxDelay,
+                    localFaultsSince: localFaultsSince,
+                    now: Date()
+                )
                 retryIdx += 1
                 self.state = .reconnecting("Attempt #\(retryIdx) in \(waitSec)s...")
                 try? await Task.sleep(nanoseconds: waitSec * 1_000_000_000)
@@ -1777,11 +1808,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                             retryNumber: retryIdx
                         )
                         self.appendLog("[ssh] Local network not ready (\(fault.logDescription)); retrying without counting toward failover")
+                        if localFaultsSince == nil { localFaultsSince = Date() }
                         if fault == .addressNotAvailable {
                             await self.requestHelperRouteRefreshIfDue(reason: "SSH reconnect could not get a source address")
                         }
                         continue
                     }
+                    localFaultsSince = nil
                     serverAttributableFailures += 1
                     if serverAttributableFailures >= failoverThreshold,
                        self.store.autoFailover,
@@ -1988,8 +2021,14 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             var attempt = 0
             var consecutiveAuthFailures = 0
             var serverAttributableFailures = 0
+            var localFaultsSince: Date?
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
-                let waitSec = Self.reconnectDelaySeconds(attempt: attempt, maxDelaySeconds: maxDelay)
+                let waitSec = Self.reconnectWaitSeconds(
+                    attempt: attempt,
+                    maxDelaySeconds: maxDelay,
+                    localFaultsSince: localFaultsSince,
+                    now: Date()
+                )
                 attempt += 1
                 self.state = .reconnecting("Attempt #\(attempt) in \(waitSec)s...")
                 try? await Task.sleep(nanoseconds: waitSec * 1_000_000_000)
@@ -2067,11 +2106,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
                     if let fault = self.localFault(forFailure: reason, attemptStartedAt: attemptStartedAt) {
                         self.appendLog("[CSSH] Local network not ready (\(fault.logDescription)); retrying without counting toward failover")
+                        if localFaultsSince == nil { localFaultsSince = Date() }
                         if fault == .addressNotAvailable {
                             await self.requestHelperRouteRefreshIfDue(reason: "CSSH reconnect could not get a source address")
                         }
                         continue
                     }
+                    localFaultsSince = nil
                     serverAttributableFailures += 1
                     if serverAttributableFailures >= failoverThreshold,
                        self.store.autoFailover,

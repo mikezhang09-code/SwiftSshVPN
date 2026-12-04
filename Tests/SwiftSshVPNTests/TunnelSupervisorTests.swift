@@ -606,6 +606,38 @@ final class TunnelSupervisorTests: XCTestCase {
         )
     }
 
+    func testReconnectRetriesQuicklyWhileTheLocalNetworkSettles() {
+        // Round 7: a switch that dropped the interface killed every worker; the reconnect loop
+        // backed off 1, 2, 4, 8 s through instant EADDRNOTAVAIL failures and the tunnel came
+        // back 20-28 s after the switch.
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        let waits = (0..<6).map {
+            VPNManager.reconnectWaitSeconds(attempt: $0, localFaultsSince: t0, now: t0.addingTimeInterval(Double($0) * 2))
+        }
+        XCTAssertEqual(waits, [1, 2, 2, 2, 2, 2])
+
+        // Server-side failures keep the ladder.
+        XCTAssertEqual(VPNManager.reconnectWaitSeconds(attempt: 3, localFaultsSince: nil, now: t0), 8)
+        // A Mac that stays offline goes back to the ladder after the window.
+        XCTAssertEqual(
+            VPNManager.reconnectWaitSeconds(
+                attempt: 6,
+                localFaultsSince: t0,
+                now: t0.addingTimeInterval(VPNManager.localFaultFastRetryWindow)
+            ),
+            VPNManager.reconnectDelaySeconds(attempt: 6)
+        )
+        // A short profile ceiling still wins.
+        XCTAssertEqual(VPNManager.reconnectWaitSeconds(attempt: 0, maxDelaySeconds: 4, localFaultsSince: t0, now: t0), 1)
+
+        // The fast cadence covers the helper's route follow-up (about 1 s after it sees the
+        // change) with several attempts to spare.
+        XCTAssertGreaterThanOrEqual(
+            VPNManager.localFaultFastRetryWindow / Double(VPNManager.localFaultRetrySeconds),
+            5
+        )
+    }
+
     func testHelperRepairBudgetAllowsBackToBackFaultsButStopsALoop() {
         // Mac validation: a hev kill and a helper restart 8 s apart must both be repaired.
         var budget = VPNManager.makeHelperRepairBudget()

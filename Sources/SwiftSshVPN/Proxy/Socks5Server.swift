@@ -276,6 +276,16 @@ final class Socks5Server: @unchecked Sendable {
         relaysNonDnsUdp ? 120 : 10
     }
 
+    /// While the kill switch blocks, every DNS query is answered with SERVFAIL as it arrives,
+    /// so an association opened then has nothing to wait for. Round 7 on the Mac: at the end
+    /// of a 28 s reconnect under the kill switch, hev held 1,696 UDP sockets, most of them
+    /// associations of DNS retries that had been answered long before.
+    static let killSwitchUdpAssociationLifetime: TimeInterval = 2
+
+    static func udpAssociationLifetime(base: TimeInterval, killSwitchBlocking: Bool) -> TimeInterval {
+        killSwitchBlocking ? min(base, killSwitchUdpAssociationLifetime) : base
+    }
+
     /// How long one forwarded DNS query may take, queueing and retries included, before the
     /// client gets SERVFAIL. Without an answer, clients wait for their own timeout and retry
     /// from a new source port, and every retry is a new hev UDP session; after a network
@@ -1880,7 +1890,11 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                 }
                 // Closing the control connection ends the client's association; see
                 // `Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp:)`.
-                queue.asyncAfter(deadline: .now() + udpAssociationLifetime) { [weak self] in
+                let lifetime = Socks5Server.udpAssociationLifetime(
+                    base: udpAssociationLifetime,
+                    killSwitchBlocking: isKillSwitchBlocking()
+                )
+                queue.asyncAfter(deadline: .now() + lifetime) { [weak self] in
                     guard let self, self.phase == .udpControl else { return }
                     self.closeOnQueue()
                 }
