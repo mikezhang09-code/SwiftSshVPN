@@ -1,6 +1,6 @@
 # SwiftSshVPN comprehensive stability execution plan
 
-## Remaining work after Mac round 5 (2026-12-04)
+## Remaining work after Mac round 6 (2026-12-04)
 
 This section is the current priority list. It merges a source review of `7fcf39e` with the round 4 and round 5 Mac results ([sprint4-mac-validation.md](sprint4-mac-validation.md)). Everything after it is the historical record. The original findings and "still requiring" lists describe the `c8f67a6` baseline, and the sprint sections record what was built and tested since. Do not treat those older lists as work still undone.
 
@@ -10,9 +10,9 @@ This section is the current priority list. It merges a source review of `7fcf39e
 |---|---|---|
 | SSH keepalive, idle TCP | Keepalive 10 s × 3; hev read-write timeout 600 s | hev still uses one timeout for TCP and UDP (the app now ends UDP associations itself, see DNS) |
 | Recovery and failover | Local network faults (no source address, unreachable, no uplink, path changing) never count toward failover; ssh's last error line is kept. Round 5 overnight: no failover through six dark wakes | None |
-| Helper | Run-owned lifecycle, shared repair budget; cleanup after a hev crash takes 0.5 s (round 4); the helper-only repair waits for confirmed protection (PR #12) | Mac check of the repair under Strict PF (round 6); a daemon restart rebuilds the run instead of adopting it |
+| Helper | Run-owned lifecycle, shared repair budget; cleanup after a hev crash takes 0.5 s (round 4); the helper-only repair waits for confirmed protection (PR #12, seen working in round 6); the daemon keeps PF loaded through its own restart (`2a6bb07`) | Round 6b: leak capture through `restart-helper`; a daemon restart rebuilds the run instead of adopting it |
 | Routes | Bulk installer (5,503 prefixes in 48 ms on the Mac); `refresh_routes` after EADDRNOTAVAIL | Keep covering network switches and Strict PF |
-| DNS | Cause of the DNS-only outages found in round 4: hev's lwIP has 1,024 UDP slots, held per DNS flow for 10 min. `1dd9c4b` ends each UDP association after 30 s; round 5 had no DNS-only outage | The table still fills for under a minute right after a network switch. PR #12 bounds forwarding and answers SERVFAIL (N2); round 6 measures the peak again before shorter associations (N4) |
+| DNS | Cause of the DNS-only outages found in round 4: hev's lwIP has 1,024 UDP slots, held per DNS flow for 10 min. `1dd9c4b` ends each UDP association after 30 s; round 5 had no DNS-only outage | The table still fills for under a minute right after a network switch. PR #12 bounds forwarding and answers SERVFAIL (N2). Round 6: the table still filled once, after an address change with a 20 s outage, so N4 goes ahead |
 | hev file limit | Raised to 10,240; round 4 saw hev at 3,096 open files | None |
 | Observability | Run and episode IDs, disconnect snapshots, per-minute log budget, soak `diag` layers, hev socket counts | DNS queue depth, in-flight queries and oldest query age are not exported |
 | Benchmarks | In-app benchmark and `Scripts/benchmark.py` | Neither measures the Full VPN path (N6) |
@@ -25,7 +25,7 @@ Round 5 on `b88a9d5` passed: no soak sample read `udp53:fail tcp53:ok`, every ou
 
 ### N2 — P1: Bound the DNS forwarder and answer failures
 
-**Implemented on PR #12 (Sprint 5); Mac round 6 pending ([sprint5-mac-validation.md](sprint5-mac-validation.md)).** Each query has one 5 s deadline. Failures and overloads are answered with SERVFAIL. Limits:
+**Implemented on PR #12 (Sprint 5).** Round 6 ([sprint5-mac-validation.md](sprint5-mac-validation.md)) saw the deadline answer SERVFAIL three times, all during network switches, and no overloads. Each query has one 5 s deadline. Failures and overloads are answered with SERVFAIL. Limits:
 - 256 outstanding questions, 32 waiters per question
 - 2 connections per resolver, 6 in all, 64 queries per connection
 
@@ -46,7 +46,7 @@ When forwarding fails, `dnsPending.fail` sends nothing back. Clients wait for th
 
 ### N3 — P1: Protect the helper-only repair
 
-**Implemented on PR #12 (Sprint 5); Mac round 6 pending.**
+**Implemented on PR #12 (Sprint 5).** Round 6 saw the repair wait for protection and hand it to the replacement. The same test found a gap in the daemon: on SIGTERM it released PF itself, and 119 packets left en0. `2a6bb07` keeps PF loaded through a daemon restart while the owning app is alive; round 6b repeats the leak capture.
 - After a failed activation, the repair keeps the old helper and retries with backoff while traffic stays blocked.
 - If the old run lost ownership, the replacement's start takes protection over first.
 - A stale repair touches nothing.
@@ -62,7 +62,9 @@ On activation failure, keep the existing protection and helper, or enter an expl
 
 ### N4 — P2: Shorter UDP associations; DNS health check and hev changes only if outages return
 
-- After N2, measure the post-switch peak again. If hev's table still fills, shorten the association lifetime from 30 s to about 10 s (`Socks5Server.defaultUdpAssociationLifetime`), or end an association soon after its reply. The app cannot tell which association a datagram belongs to, because hev's ASSOCIATE request carries no address, so ending on reply needs a relay port per association.
+- **Round 6 result:** after N2 the table still filled once (2,046 UDP), after a hotspot address change. Each switch stops traffic for about 20 s: fresh workers fail with "Can't assign requested address", nothing retries them for about 10 s, then the liveness probes escalate to a reconnect. Do both:
+  - **Shorter outage:** retry fresh workers as soon as the helper's route rebuild completes, instead of waiting for the liveness probes. A shorter outage creates fewer sessions.
+  - **Shorter associations:** cut the lifetime from 30 s to about 10 s (`Socks5Server.defaultUdpAssociationLifetime`), or end an association soon after its reply. The app cannot tell which association a datagram belongs to, because hev's ASSOCIATE request carries no address, so ending on reply needs a relay port per association.
 
 Only if DNS-only outages return:
 
