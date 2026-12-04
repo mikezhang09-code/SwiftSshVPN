@@ -153,6 +153,9 @@ Record outcomes here, with the commit tested.
 | 2026-12-03 | `7fcf39e` | 3 Soak | Failed (180 min) | 171 samples, 4 outages. Three lasted one sample each, during hotspot ↔ home Wi-Fi switches. Two longer ones (10:35–10:44, and 10:49–10:56 after a 4-minute recovery) were **UDP DNS only**: `udp53:fail tcp53:ok ip:ok socks:ok`. hev's open files reached 3,096, so the 10,240 limit took effect, and the cause was hev's fixed table of UDP sessions, not its file limit (bug 3, found; see below). Memory flat: app 114–213 MB, hev 8–60 MB. |
 | 2026-12-03 | `7fcf39e` | Overnight | Moved to round 5 | Run on the round 5 build instead, which has the same failover code. |
 | 2026-12-03 | `b88a9d5` | 1 Leak, Chrome restarted | Passed (script said failed) | 14 packets. Tailscale's network extension and WARP's background service (both still running after their menu-bar apps quit): 12 packets on connections opened before the capture. One packet to 185.45.5.35 on an old connection. The one "new UDP" packet was the kernel's ICMPv6 port-unreachable reply to a QUIC packet from Meta for a socket that had closed; the script took it for UDP because the line mentions "udp port". **Chrome's IPv6 traffic to Google stayed in the tunnel**, so round 4's leak was connections opened before Connect. The script now reports ICMP error replies separately and labels QUIC as UDP (tcpdump prints it as `quic, protected`). |
+| 2026-12-03 | `b88a9d5` | 2 Soak | Passed (180 min) | 71 samples (the Mac slept for part of it, once for 71 min), 6 network changes, 4 outages: each one sample, all at a network switch or a wake. **No DNS-only outage**: no sample read `udp53:fail tcp53:ok`. hev's UDP table still filled twice, right after the switches at 17:22–17:25 and 17:47 (2,046 UDP and 1,026 TCP sockets, which is 1,023 sessions), but drained within the next sample, against 10 minutes in round 4. Memory flat: app 215–281 MB, hev 13–48 MB. From 18:46 the hev columns are empty because the sudo ticket expired during a sleep; the soak now says so. |
+| 2026-12-04 | `b88a9d5` | 3 Overnight | Passed | Stayed on the Tokyo VPS all night. Dark wakes at 05:04, 05:38, 06:04, 06:38, 07:34 and 07:50 hit "Network is unreachable" or "no usable source address", and each was logged as "retrying without counting toward failover". No "Auto-failing over" anywhere. **Bug 5 is fixed.** |
+| 2026-12-04 | `b88a9d5` | Cleanup | Passed (script said failed) | Everything removed. The internet check ran 3 s after Disconnect, while the helper was turning the Tailscale exit node back on, and failed on its one 6 s try. Round 4 had the exit node off and passed. The check now retries for up to 30 s. |
 
 ### First round findings (2026-12-02)
 
@@ -433,3 +436,19 @@ Put everything in `test_results/round5/`:
 - From the Desktop: `swiftsshvpn-leak-*.txt`, `swiftsshvpn-soak-*.txt`, `swiftsshvpn-soak-*.csv`, `swiftsshvpn-soak-*-outages.txt` if one was written, and `swiftsshvpn-cleanup-*.txt`.
 - `disconnects.log` and `disconnects.log.1` from `logs/` in the repository folder, copied after the overnight check.
 - The server the app showed in the morning.
+
+### Fifth round findings (2026-12-04)
+
+**The UDP slot fix works.** In round 4, two DNS-only outages lasted 10 and 7 minutes. In round 5 every outage lasted one sample, at a switch or a wake, and DNS never failed on its own.
+
+**hev's UDP table can still fill for under a minute.** Right after a network switch, clients re-resolve everything and retry from new source ports. hev reached 1,023 DNS sessions twice within 30 s, which means more than 34 new DNS flows a second. While the table is full, new DNS queries are dropped until older sessions end, which can add up to 30 s to a recovery. It no longer causes long outages. Two changes would lower the peak (execution plan, N2 and N4): answer failed queries with SERVFAIL so clients stop retrying, and end each association sooner, about 10 s, since a DNS exchange takes seconds.
+
+**Dark-wake failover (bug 5) is fixed.** Overnight, every dark-wake error was a local network fault, and none counted toward failover.
+
+**Script changes.**
+- `cleanup` retries the internet check for up to 30 s, because Disconnect turns the Tailscale exit node back on and Tailscale takes a few seconds to carry traffic.
+- `soak` prints a note when the sudo ticket expires during a sleep, since hev's sockets and log can no longer be read.
+- `leak` (during the round): ICMP error replies are not leaks, and QUIC counts as UDP.
+
+**Still open:** a helper daemon restart rebuilds the run instead of adopting it (execution plan, Defer).
+

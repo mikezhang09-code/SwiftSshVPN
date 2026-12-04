@@ -613,6 +613,7 @@ cmd_soak() {
 
     local i=0 end app hev rss_app rss_hev pids workers fds hevfds hevudp hevtcp up rules t ms ip net diag in_outage=0
     SOAK_STOP=0
+    local sudo_lost=0
     trap 'SOAK_STOP=1' INT
     end=$(($(date +%s) + minutes * 60))
     while [ "$SOAK_STOP" -eq 0 ] && [ "$(date +%s)" -lt "$end" ]; do
@@ -625,7 +626,11 @@ cmd_soak() {
         workers="$(echo "$pids" | wc -w | tr -d ' ')"
         fds="$( [ -n "$app" ] && lsof -p "$app" 2>/dev/null | wc -l | tr -d ' ')"
         up=0; [ -n "$(our_utun)" ] && [ "$(route_if 8.8.8.8)" = "$(our_utun)" ] && up=1
-        sudo -n true 2>/dev/null
+        # The sudo ticket times out while the Mac sleeps; without it hev's columns stay empty.
+        if ! sudo -n true 2>/dev/null && [ "$sudo_lost" -eq 0 ]; then
+            sudo_lost=1
+            echo "$(date '+%H:%M:%S')  NOTE  sudo timed out (probably during a sleep): hev's sockets and log are no longer recorded; everything else still is."
+        fi
         rules="$(pf_rule_count)"
         ms=""; ip=""
         diag=""
@@ -714,12 +719,20 @@ cmd_cleanup() {
         fi
     fi
 
-    local t
-    if t="$(trace)"; then
+    # Disconnect hands the network back (and turns a paused Tailscale exit node on again), which
+    # can take several seconds, so allow up to 30 s.
+    local t start waited
+    start="$(date +%s)"
+    while ! t="$(trace)"; do
+        [ $(($(date +%s) - start)) -ge 30 ] && break
+        sleep 2
+    done
+    waited=$(($(date +%s) - start))
+    if [ -n "$t" ]; then
         set -- $t
-        pass "internet reachable without the VPN, egress $2"
+        pass "internet reachable without the VPN after ${waited} s, egress $2"
     else
-        fail "internet not reachable after disconnect"
+        fail "internet not reachable within 30 s after disconnect"
     fi
     summary
 }
