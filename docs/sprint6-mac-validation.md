@@ -1,4 +1,4 @@
-# Sprint 6 Mac validation (round 7)
+# Sprint 6 Mac validation (rounds 7 and 7b)
 
 Sprint 6 implements the first part of the execution plan's N4, using what round 6 showed ([sprint5-mac-validation.md](sprint5-mac-validation.md)):
 
@@ -126,9 +126,55 @@ Put these in `test_results/round7b/`:
 - From `logs/` in the repository folder: `disconnects.log` and `disconnects.log.1`.
 - The three times from step 6, if you ran it.
 
+## Round 7b findings
+
+A 2-hour soak on `26c0a77`, 18:41 to 20:41, with a 3-minute sleep, then about 45 minutes of use until 21:26. The app log shows 12 network changes in the soak and 2 after it. 110 samples: 89 had traffic, 16 did not (7 outages), and 5 were taken while the VPN was off. The support bundle and cleanup came back clean (8 passed).
+
+**Switches to the hotspot now recover in 3 to 7 s.** Round 7 took 22 to 29 s when a switch dropped the interface. Recovery times, from the switch to working workers:
+
+| Time | Old workers | Recovery | Failed samples |
+|---|---|---|---|
+| 18:52 | survived | 6 s (fresh workers) | 0 |
+| 18:59 | survived | 3.5 s | 0 |
+| 19:04 | already reconnecting | 9 s | 0 |
+| 19:33 | died (interface dropped) | 5 s (full reconnect) | 0 |
+| 20:07 | died (interface dropped) | 6 s (full reconnect) | 2, see below |
+| 21:23 (after the soak) | died | 7 s | not sampled |
+
+- **The route follow-up works.** The helper logged `added the VPS route again` after each change. An attempt that failed with "Can't assign requested address" was followed by a working one within 2 to 4 s.
+- **Local failures retry fast.** At 20:07:10 a reconnect failed locally, and the pool was back at 20:07:14.
+- **hev's table stayed well below full.** The peak was 950 UDP sockets, once, just after the 18:52 switch. Round 7's peak was 1,696. Every other sample was under 620, and most were under 30.
+- **DNS answers.** No sample read `udp53:fail tcp53:ok`.
+- **Wake from sleep** (20:06, 208 s) recovered in 23 s on home Wi-Fi.
+- **20:07 on the hotspot.** After the reconnect, the liveness probes failed twice in the next 90 s (20:07:53, 20:08:44). Each recovery took 3.5 s with fresh workers on the first try, so the hotspot was briefly not passing traffic.
+
+**One switch failed: 19:10, to the hotspot with a new address (172.20.10.2).**
+- From 19:10:13 to 19:11:32, five SSH attempts to the Seoul VPS (two sets of fresh workers, then three reconnects) all timed out. None failed with "Can't assign requested address".
+- After the third reconnect the app failed over to Tokyo. The tunnel came down (5 samples), and plain HTTPS over the hotspot worked in every one of them.
+- OpenSSH to Tokyo also timed out. The CSSH fallback then got a TCP connection but no SSH handshake, until the server closed it 2 minutes later (19:13:45).
+- The connect to e2-ubuntu at 19:14 sat in "TCP preparing" until it was stopped at 19:15. At 19:16 it connected in 1 s.
+
+So the hotspot carried HTTPS but not SSH to two VPSes for over a minute. That points to the network, not the routes. But it exposed a gap in the app: **the CSSH fallback had no deadline for the TCP connect and the SSH handshake.** It waited for the server, or forever.
+
+**Home Wi-Fi is slow to the VPS regardless of the app.**
+- With the VPN off, `ssh` to the tunnel's VPS took 10.8 s on home Wi-Fi. To another server, it took 8.8 s on home Wi-Fi and 1.4 s on the hotspot.
+- With the VPN on, switches to home Wi-Fi took 14 to 32 s. Most attempts waited out the app's 12 s limit, or ssh reported "Connection timed out during banner exchange".
+- The liveness probes escalated 4 times in the first 7 minutes there.
+- After the soak, at 21:13, home Wi-Fi could not reach e2-ubuntu at all. The app failed over to GCP-east, which came up in 10 s.
+
+These failures happen before SSH starts, on that network's path to the VPS, so the app cannot fix them.
+
+**Tailscale.** At 18:40 no exit node was in use. From 19:16 an exit node was on (the helper paused it while connected), so the cleanup found it on.
+
+**Fix on `sprint6/faster-switch-recovery`:**
+- **CSSH sessions give up after 30 s without a finished handshake** (`SocketSession.defaultHandshakeDeadlineSeconds`).
+- The deadline covers only the TCP connect and the SSH handshake. Host key approval and password prompts come after it, so the user's time is not counted.
+- A failover target that does not carry SSH now fails in about 40 s (12 s of OpenSSH, then 30 s of CSSH), not after 2 minutes or never.
+- The reason is classified as a timeout, not an authentication failure.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
 |---|---|---|---|---|
 | 2026-12-04 | `ff0689c` | Soak with switches and a sleep (round 7) | Partly passed | Switches with live workers recovered in about 5 s. Wake cost one sample. No `udp53:fail tcp53:ok`. Switches that dropped the interface took 22 to 29 s: the helper added the VPS route too early, and the reconnect loop backed off. hev reached 1,696 UDP once, at the end of a 28 s reconnect. Home Wi-Fi was too slow to the VPS for SSH. |
-| | (this branch) | Round 7b: switches after the route follow-up and fast local retries | Not yet run | |
+| 2026-12-04 | `26c0a77` | Soak with switches and a sleep (round 7b) | Passed, with one network-caused failure | Switches to the hotspot recovered in 3 to 7 s, including those that dropped the interface (round 7: 22 to 29 s). hev peaked at 950 UDP. No `udp53:fail tcp53:ok`. One hotspot switch could not reach SSH on two VPSes for over a minute while HTTPS worked; the CSSH fallback then hung for 2 minutes, now bounded at 30 s. Home Wi-Fi took 10.8 s to open SSH to the VPS without the VPN. |

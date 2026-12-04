@@ -373,7 +373,21 @@ final class SocketSession: Session, @unchecked Sendable {
     private var dropHandled = false
     private var keepaliveTask: Task<Void, Never>?
     private var viabilityLossTask: Task<Void, Never>?
+    private var handshakeDeadlineTask: Task<Void, Never>?
+    private var handshakeFinished = false
     private var ioTraceBudget = 0
+
+    /// How long the TCP connect plus the SSH handshake may take before the session gives up.
+    /// Neither step waits for the user (host key approval and passwords come after it), so a
+    /// session still short of a finished handshake by then is on a path that is not carrying
+    /// SSH. Round 7b: a failover target accepted TCP but never finished the handshake, and the
+    /// CSSH session waited 2 minutes for the server to close it; a later one sat in
+    /// "TCP preparing" until the user gave up.
+    static let defaultHandshakeDeadlineSeconds: TimeInterval = 30
+
+    static func handshakeTimeoutReason(hostname: String, port: Int, seconds: TimeInterval) -> String {
+        "Timed out after \(Int(seconds.rounded())) s waiting for the SSH handshake with \(hostname):\(port); the network may not be carrying SSH to this server"
+    }
 
     private func traceIO(_ message: String) {
         let shouldLog: Bool = stateLock.withLock {
@@ -392,7 +406,12 @@ final class SocketSession: Session, @unchecked Sendable {
 
     var resolvedRemoteIP: String?
 
-    init(config: SshTargetConfig, knownHostsPath: String, delegate: VpnSessionDelegate) {
+    init(
+        config: SshTargetConfig,
+        knownHostsPath: String,
+        delegate: VpnSessionDelegate,
+        handshakeDeadlineSeconds: TimeInterval = SocketSession.defaultHandshakeDeadlineSeconds
+    ) {
         let send: socketCbType = { socket, buffer, length, flags, abstract in
             SocketSession.sendCallback(socket: socket, buffer: buffer, length: length, flags: flags, abstract: abstract)
         }
@@ -457,7 +476,28 @@ final class SocketSession: Session, @unchecked Sendable {
                 }
             }
         }
+        let deadline = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0, handshakeDeadlineSeconds) * 1_000_000_000))
+            guard let self, !Task.isCancelled, !self.isClosed else { return }
+            guard !self.stateLock.withLock({ self.handshakeFinished }) else { return }
+            self.handleDrop(reason: SocketSession.handshakeTimeoutReason(
+                hostname: self.config.hostname,
+                port: self.config.port,
+                seconds: handshakeDeadlineSeconds
+            ))
+        }
+        stateLock.withLock { handshakeDeadlineTask = deadline }
         connection.start(queue: SocketSession.networkQueue)
+    }
+
+    private func cancelHandshakeDeadline(finished: Bool) {
+        let task = stateLock.withLock { () -> Task<Void, Never>? in
+            if finished { handshakeFinished = true }
+            let t = handshakeDeadlineTask
+            handshakeDeadlineTask = nil
+            return t
+        }
+        task?.cancel()
     }
 
     func shutdown(reason: String? = nil) {
@@ -470,6 +510,7 @@ final class SocketSession: Session, @unchecked Sendable {
         }
         keepaliveTask?.cancel()
         keepaliveTask = nil
+        cancelHandshakeDeadline(finished: false)
         let vTask = stateLock.withLock { () -> Task<Void, Never>? in
             let t = viabilityLossTask
             viabilityLossTask = nil
@@ -611,6 +652,7 @@ final class SocketSession: Session, @unchecked Sendable {
             handleDrop(reason: "SSH handshake failed: \(libSsh2ErrorToString(error: hs))")
             return
         }
+        cancelHandshakeDeadline(finished: true)
 
         let banner = await sessionActor.getBanner()
         if !banner.isEmpty {
