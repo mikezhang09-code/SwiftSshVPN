@@ -165,7 +165,9 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
 
         proc.terminationHandler = { [weak self] p in
             guard let self else { return }
-            errPipe.fileHandleForReading.readabilityHandler = nil
+            // The readability handler clears itself at EOF. Clearing it here instead can drop
+            // ssh's last stderr line, the one that says why it exited, when termination is
+            // reported before that line has been read.
             let intentional = self.lock.withLock { self.stopping }
             if !intentional {
                 self.onUnexpectedExit?(p.terminationStatus)
@@ -185,7 +187,7 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
                         // stderr is read on another queue; give its final line a moment to land
                         // so callers can tell a local network fault from a server problem.
                         var reason = self.lastErrorLine
-                        for _ in 0..<10 where reason == nil {
+                        for _ in 0..<50 where reason == nil {
                             usleep(10_000)
                             reason = self.lastErrorLine
                         }

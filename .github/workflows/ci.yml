@@ -14,7 +14,7 @@ jobs:
       - name: Show toolchain
         run: swift --version
       - name: Check helper script syntax
-        run: bash -n Sources/SwiftSshVPN/Resources/vpn-helper.sh
+        run: bash -n Sources/SwiftSshVPN/Resources/vpn-helper.sh && /bin/bash -n Scripts/mac-validate.sh
       - name: Build package
         run: swift build
       - name: Run unit tests

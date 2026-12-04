@@ -3,7 +3,7 @@ import Foundation
 /// Shared control protocol contract and policy models between `SwiftSshVPN`,
 /// `SwiftSshVPNHelper`, and the unit test suite.
 public enum HelperProtocol {
-    public static let version = "9"
+    public static let version = "10"
 
     /// Validates that a decoded request carries the expected protocol version.
     /// Read-only `info` requests bypass version checking so an older or mismatched app
@@ -207,6 +207,14 @@ public enum HelperRunOwnership {
     public static func pollMatches(requestedRunId: String?, activeRunId: String?) -> Bool {
         guard let activeRunId else { return false }
         guard let requestedRunId, !requestedRunId.isEmpty else { return true }
+        return requestedRunId == activeRunId
+    }
+
+    /// True when a `refresh_routes` request naming `requestedRunId` may touch the active run.
+    /// Unlike `poll`, the run must be named: a refresh from a stale client must not disturb
+    /// a successor run.
+    public static func routeRefreshAllowed(requestedRunId: String?, activeRunId: String?) -> Bool {
+        guard let requestedRunId, !requestedRunId.isEmpty, let activeRunId else { return false }
         return requestedRunId == activeRunId
     }
 

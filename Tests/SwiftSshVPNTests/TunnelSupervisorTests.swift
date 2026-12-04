@@ -504,6 +504,104 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertFalse(VPNManager.isLocalNetworkFault("OpenSSH exited with status 255"))
     }
 
+    func testLogRateLimiterRefillsEachMinuteAndReportsDrops() {
+        var limiter = LogRateLimiter(limit: 2, windowSeconds: 60)
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        XCTAssertTrue(limiter.admit(now: t0).log)
+        XCTAssertTrue(limiter.admit(now: t0.addingTimeInterval(1)).log)
+        XCTAssertFalse(limiter.admit(now: t0.addingTimeInterval(2)).log)
+        XCTAssertFalse(limiter.admit(now: t0.addingTimeInterval(3)).log)
+        // Hours into a session, failures are logged again, with a note of what was dropped.
+        let later = limiter.admit(now: t0.addingTimeInterval(3_600))
+        XCTAssertTrue(later.log)
+        XCTAssertEqual(later.suppressedEarlier, 2)
+        // The note is given once.
+        XCTAssertEqual(limiter.admit(now: t0.addingTimeInterval(3_601)).suppressedEarlier, 0)
+    }
+
+    func testUnreachableNetworkAfterWakeDoesNotCountTowardFailover() {
+        // Seen in the Mac soak: two attempts in the 4 s after a wake failed this way and,
+        // counted as server failures, moved the session to a slower backup VPS.
+        XCTAssertEqual(
+            VPNManager.localNetworkFault("OpenSSH exited with status 255: ssh: connect to host 138.2.31.190 port 22: Network is unreachable"),
+            .networkUnreachable
+        )
+        XCTAssertEqual(
+            VPNManager.localNetworkFault("The operation couldn\u{2019}t be completed. (Network.NWError error 50 - Network is down)"),
+            .networkUnreachable
+        )
+        // Only a missing source address asks the helper to rebuild routes.
+        XCTAssertEqual(
+            VPNManager.localNetworkFault("ssh: connect to host 1.2.3.4 port 22: Can't assign requested address"),
+            .addressNotAvailable
+        )
+        // An unreachable host can be the server's side, so it still counts.
+        XCTAssertNil(VPNManager.localNetworkFault("ssh: connect to host 1.2.3.4 port 22: No route to host"))
+    }
+
+    func testFailuresWhileTheNetworkIsDownOrSettlingDoNotCountTowardFailover() {
+        // Seen overnight in the third Mac round: during dark wakes ssh exited with status 255
+        // and no message while the path had no uplink or had changed seconds earlier, and the
+        // session failed over twice to slower backup servers.
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let wifi = NetworkPathSnapshot(isUp: true, interfaces: ["en0"])
+
+        XCTAssertEqual(
+            VPNManager.localNetworkState(
+                path: NetworkPathSnapshot(isUp: true, interfaces: []),
+                lastPathChangeAt: nil,
+                attemptStartedAt: start
+            ),
+            .noUplink,
+            "\"up:\" with no physical interface is no network at all"
+        )
+        XCTAssertEqual(
+            VPNManager.localNetworkState(path: NetworkPathSnapshot(isUp: false, interfaces: ["en0"]), lastPathChangeAt: nil, attemptStartedAt: start),
+            .noUplink
+        )
+        XCTAssertEqual(
+            VPNManager.localNetworkState(path: wifi, lastPathChangeAt: start.addingTimeInterval(-12), attemptStartedAt: start),
+            .networkChanging,
+            "the path came up 12 s before the attempt"
+        )
+        XCTAssertEqual(
+            VPNManager.localNetworkState(path: wifi, lastPathChangeAt: start.addingTimeInterval(1), attemptStartedAt: start),
+            .networkChanging,
+            "the path changed during the attempt"
+        )
+        XCTAssertNil(
+            VPNManager.localNetworkState(path: wifi, lastPathChangeAt: start.addingTimeInterval(-60), attemptStartedAt: start),
+            "a settled network leaves the failure to the server"
+        )
+        XCTAssertNil(VPNManager.localNetworkState(path: nil, lastPathChangeAt: nil, attemptStartedAt: start))
+    }
+
+    func testRouteRefreshRequestsAreSpacedOut() {
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertTrue(VPNManager.routeRefreshDue(lastRequestAt: nil, now: t0))
+        XCTAssertFalse(VPNManager.routeRefreshDue(lastRequestAt: t0, now: t0.addingTimeInterval(3)))
+        XCTAssertTrue(VPNManager.routeRefreshDue(
+            lastRequestAt: t0,
+            now: t0.addingTimeInterval(VPNManager.routeRefreshMinInterval)
+        ))
+    }
+
+    func testHelperRepairBudgetAllowsBackToBackFaultsButStopsALoop() {
+        // Mac validation: a hev kill and a helper restart 8 s apart must both be repaired.
+        var budget = VPNManager.makeHelperRepairBudget()
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertTrue(budget.canEscalate(now: t0))
+        budget.recordEscalation(now: t0)
+        XCTAssertTrue(budget.canEscalate(now: t0.addingTimeInterval(8)))
+        budget.recordEscalation(now: t0.addingTimeInterval(8))
+        XCTAssertTrue(budget.canEscalate(now: t0.addingTimeInterval(20)))
+        budget.recordEscalation(now: t0.addingTimeInterval(20))
+        // A fourth failure inside ten minutes is a crash loop: disconnect instead.
+        XCTAssertFalse(budget.canEscalate(now: t0.addingTimeInterval(60)))
+        // Later in a long session, repairs are available again.
+        XCTAssertTrue(budget.canEscalate(now: t0.addingTimeInterval(700)))
+    }
+
     func testPoolProbeCurrencyRequiresSameAttemptEpochAndMaintainableState() {
         let attempt = UUID()
         XCTAssertTrue(VPNManager.isPoolProbeCurrent(capturedAttemptId: attempt, capturedEpoch: 4, currentAttemptId: attempt, currentEpoch: 4, canMaintain: true))

@@ -16,6 +16,9 @@ STATUS_FILE="$CONTROL_DIR/status"
 LOG_FILE="$CONTROL_DIR/helper.log"
 CONFIG_FILE="$CONTROL_DIR/hev.yml"
 STOP_FILE="$CONTROL_DIR/stop"
+# The app touches this (helper `refresh_routes` command) when SSH gets EADDRNOTAVAIL: the bypass
+# routes then point at an address object macOS has replaced, even if the address looks unchanged.
+REFRESH_FILE="$CONTROL_DIR/refresh_routes"
 
 exec >"$LOG_FILE" 2>&1
 
@@ -825,18 +828,31 @@ cleanup() {
     CLEANED=1
     echo "[helper] cleaning up..."
 
-    if [ "$ROUTES_ADDED" -eq 1 ] && [ -n "$UTUN_IF" ]; then
+    # When hev dies its utun goes with it, and the kernel drops every route bound to that
+    # interface. `route ... -interface utunN` then cannot find the interface and falls back to
+    # resolving "utunN" as a host name, which stalled each delete for seconds (a hev crash took
+    # 20 s to clean up), so only delete those routes while the interface still exists.
+    local utun_present=0
+    if [ -n "$UTUN_IF" ] && /sbin/ifconfig "$UTUN_IF" >/dev/null 2>&1; then
+        utun_present=1
+    elif [ -n "$UTUN_IF" ]; then
+        echo "[helper] $UTUN_IF is already gone; its routes went with it"
+    fi
+
+    if [ "$ROUTES_ADDED" -eq 1 ] && [ "$utun_present" -eq 1 ]; then
         /sbin/route -n delete -net 0.0.0.0/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
         /sbin/route -n delete -net 128.0.0.0/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true
     fi
 
-    if [ -n "$UTUN_IF" ]; then
+    if [ "$utun_present" -eq 1 ]; then
         [ "$ROUTES6_LOW_ADDED" -eq 1 ] && { /sbin/route -n delete -inet6 -net ::/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true; }
         [ "$ROUTES6_HIGH_ADDED" -eq 1 ] && { /sbin/route -n delete -inet6 -net 8000::/1 -interface "$UTUN_IF" >/dev/null 2>&1 || true; }
     fi
 
     if [ -n "$UTUN_IF" ]; then
         remove_proxy_cidrs
+    fi
+    if [ "$utun_present" -eq 1 ]; then
         local dns_ip
         for dns_ip in $DNS_SERVERS; do
             /sbin/route -n delete -host "$dns_ip" -interface "$UTUN_IF" >/dev/null 2>&1 || true
@@ -885,6 +901,13 @@ HEV_TASK_STACK_SIZE="${HEV_TASK_STACK_SIZE:-606208}"
 HEV_TCP_BUFFER_SIZE="${HEV_TCP_BUFFER_SIZE:-524288}"
 HEV_CONNECT_TIMEOUT="${HEV_CONNECT_TIMEOUT:-15000}"
 HEV_RW_TIMEOUT="${HEV_RW_TIMEOUT:-600000}"
+# launchd starts daemons, and so this script and hev, with a soft limit of 256 open files.
+# hev holds one descriptor per TCP flow and two per UDP session (DNS included), so a burst
+# of DNS retries after a network change can use them all. (The app ends each UDP session
+# after 30 s; hev alone would keep it for the whole read-write timeout.) hev's own default
+# (65535) is above what macOS accepts (OPEN_MAX, 10240), so its own attempt to raise the
+# limit fails; the limit is raised for it here.
+HEV_NOFILE="${HEV_NOFILE:-10240}"
 
 cat > "$CONFIG_FILE" << EOF
 tunnel:
@@ -906,11 +929,16 @@ misc:
   tcp-buffer-size: $HEV_TCP_BUFFER_SIZE
   connect-timeout: $HEV_CONNECT_TIMEOUT
   read-write-timeout: $HEV_RW_TIMEOUT
+  limit-nofile: $HEV_NOFILE
   log-file: $CONTROL_DIR/hev.log
   log-level: warn
 EOF
 
-"$HEV_BIN" "$CONFIG_FILE" &
+(
+    ulimit -n "$HEV_NOFILE" 2>/dev/null \
+        || echo "[helper] could not raise hev's open-file limit to $HEV_NOFILE; it stays at $(ulimit -n)"
+    exec "$HEV_BIN" "$CONFIG_FILE"
+) &
 HEV_PID=$!
 
 # Wait for hev-socks5-tunnel to create and configure the utun interface with 198.18.0.1
@@ -977,6 +1005,7 @@ echo "[helper] VPN active on $UTUN_IF"
 
 # Watchdog: exit cleanly on stop/app exit/hev exit, and refresh bypass/DNS on network switches
 NET_CHECK_TICKS=0
+FORCE_NET_REFRESH=0
 while true; do
     if [ -f "$STOP_FILE" ]; then
         echo "[helper] stop requested"
@@ -991,15 +1020,26 @@ while true; do
         break
     fi
 
+    if [ -f "$REFRESH_FILE" ]; then
+        rm -f "$REFRESH_FILE"
+        FORCE_NET_REFRESH=1
+        NET_CHECK_TICKS=8
+    fi
+
     NET_CHECK_TICKS=$((NET_CHECK_TICKS + 1))
     if [ "$NET_CHECK_TICKS" -ge 8 ]; then
         NET_CHECK_TICKS=0
         resolve_physical_network
         # An empty CUR_ADDR means the interface has no address yet (mid-rejoin); wait for it
-        # rather than treating it as a change.
+        # rather than treating it as a change. A requested refresh also waits for an address.
         if [ -n "$CUR_IFACE" ] && [ -n "$CUR_GATEWAY" ] && [ -n "$CUR_ADDR" ] && \
-           { [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ] || [ "$CUR_ADDR" != "$IFACE_ADDR" ]; }; then
-            echo "[helper] network changed ($IFACE/$GATEWAY addr=${IFACE_ADDR:-none} -> $CUR_IFACE/$CUR_GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
+           { [ "$FORCE_NET_REFRESH" -eq 1 ] || [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ] || [ "$CUR_ADDR" != "$IFACE_ADDR" ]; }; then
+            if [ "$FORCE_NET_REFRESH" -eq 1 ] && [ "$CUR_IFACE" = "$IFACE" ] && [ "$CUR_GATEWAY" = "$GATEWAY" ] && [ "$CUR_ADDR" = "$IFACE_ADDR" ]; then
+                echo "[helper] route rebuild requested by the app ($IFACE/$GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
+            else
+                echo "[helper] network changed ($IFACE/$GATEWAY addr=${IFACE_ADDR:-none} -> $CUR_IFACE/$CUR_GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
+            fi
+            FORCE_NET_REFRESH=0
             # Switch the VPS host route first so SSH packets never loop into utun while bulk routes refresh
             switch_vps_bypass_route "$CUR_IFACE" "$CUR_GATEWAY" "$CUR_GATEWAY6"
             remove_physical_bindings "keep_vps"

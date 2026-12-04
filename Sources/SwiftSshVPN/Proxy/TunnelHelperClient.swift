@@ -385,6 +385,20 @@ final class TunnelHelperClient: @unchecked Sendable {
         return failure
     }
 
+    /// Asks the helper to rebuild the run's bypass routes and DNS bindings on the current
+    /// network. Returns nil on success, or why the request failed.
+    func requestRouteRefresh() async -> String? {
+        guard let runId = lock.withLock({ activeRunId }) else {
+            return "No active helper run"
+        }
+        do {
+            let resp = try await Self.sendSocketRequestAsync(HelperControlRequest(cmd: "refresh_routes", runId: runId))
+            return resp.ok ? nil : (resp.error ?? "Helper rejected the route refresh")
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     /// Non-blocking helper stop for synchronous callers (e.g. `disconnectSync` on the main actor):
     /// cancels the poll monitor immediately and performs the Unix-socket `stop` request in the
     /// background so the UI can never freeze behind an unresponsive helper.

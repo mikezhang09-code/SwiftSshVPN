@@ -8,3 +8,6 @@ vendor/**/bin/
 vendor/**/build/
 logs/
 *.log
+
+# Raw Mac validation output (addresses, paths)
+test_results/
