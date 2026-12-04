@@ -10,9 +10,9 @@ This section is the current priority list. It merges a source review of `7fcf39e
 |---|---|---|
 | SSH keepalive, idle TCP | Keepalive 10 s × 3; hev read-write timeout 600 s | hev still uses one timeout for TCP and UDP (the app now ends UDP associations itself, see DNS) |
 | Recovery and failover | Local network faults (no source address, unreachable, no uplink, path changing) never count toward failover; ssh's last error line is kept. Round 5 overnight: no failover through six dark wakes | None |
-| Helper | Run-owned lifecycle, shared repair budget; cleanup after a hev crash takes 0.5 s (round 4) | Helper-only repair continues after a failed kill-switch activation (N3); a daemon restart rebuilds the run instead of adopting it |
+| Helper | Run-owned lifecycle, shared repair budget; cleanup after a hev crash takes 0.5 s (round 4); the helper-only repair waits for confirmed protection (PR #12) | Mac check of the repair under Strict PF (round 6); a daemon restart rebuilds the run instead of adopting it |
 | Routes | Bulk installer (5,503 prefixes in 48 ms on the Mac); `refresh_routes` after EADDRNOTAVAIL | Keep covering network switches and Strict PF |
-| DNS | Cause of the DNS-only outages found in round 4: hev's lwIP has 1,024 UDP slots, held per DNS flow for 10 min. `1dd9c4b` ends each UDP association after 30 s; round 5 had no DNS-only outage | The table still fills for under a minute right after a network switch; bounded forwarding with SERVFAIL (N2), shorter associations (N4) |
+| DNS | Cause of the DNS-only outages found in round 4: hev's lwIP has 1,024 UDP slots, held per DNS flow for 10 min. `1dd9c4b` ends each UDP association after 30 s; round 5 had no DNS-only outage | The table still fills for under a minute right after a network switch. PR #12 bounds forwarding and answers SERVFAIL (N2); round 6 measures the peak again before shorter associations (N4) |
 | hev file limit | Raised to 10,240; round 4 saw hev at 3,096 open files | None |
 | Observability | Run and episode IDs, disconnect snapshots, per-minute log budget, soak `diag` layers, hev socket counts | DNS queue depth, in-flight queries and oldest query age are not exported |
 | Benchmarks | In-app benchmark and `Scripts/benchmark.py` | Neither measures the Full VPN path (N6) |
@@ -25,6 +25,15 @@ Round 5 on `b88a9d5` passed: no soak sample read `udp53:fail tcp53:ok`, every ou
 
 ### N2 — P1: Bound the DNS forwarder and answer failures
 
+**Implemented on PR #12 (Sprint 5); Mac round 6 pending ([sprint5-mac-validation.md](sprint5-mac-validation.md)).** Each query has one 5 s deadline. Failures and overloads are answered with SERVFAIL. Limits:
+- 256 outstanding questions, 32 waiters per question
+- 2 connections per resolver, 6 in all, 64 queries per connection
+
+Failure causes are counted separately. The numbers are first estimates; the support bundle now reports pending questions and the oldest one's age, so round 6 can measure the real peaks.
+
+The original findings:
+
+
 In `DnsTcpPool`, the two-connection limit and the four-query scale threshold do not cap outstanding queries: once two connections exist, the least-loaded one takes any amount of work. The retry path that excludes a worker merges its new connection back into the list, so a resolver can end up with more than two connections. `pendingBeforeReady`, `inFlight` and `DnsPendingQueries` have no limits, and there is no end-to-end deadline: up to three attempts of a 3.5 s dial plus a 2.5 s query.
 
 When forwarding fails, `dnsPending.fail` sends nothing back. Clients wait for their own timeout, then retry from new source ports. Every retry is a new hev UDP session, which is how a network change filled hev's slot table in round 4, and still fills it for under a minute in round 5.
@@ -36,6 +45,14 @@ When forwarding fails, `dnsPending.fail` sends nothing back. Clients wait for th
 **Done when:** tests through the production pool with an injected upstream cover a slow resolver, a dead worker, floods of unique and duplicate queries, and stop/reset. Limits hold, no waiter outlives its deadline, and latency returns to normal after the load ends. Choose the numbers from measured normal peaks.
 
 ### N3 — P1: Protect the helper-only repair
+
+**Implemented on PR #12 (Sprint 5); Mac round 6 pending.**
+- After a failed activation, the repair keeps the old helper and retries with backoff while traffic stays blocked.
+- If the old run lost ownership, the replacement's start takes protection over first.
+- A stale repair touches nothing.
+
+The original finding:
+
 
 In `restartTunnelHelperOnly`, a failed kill-switch activation is only logged ("system kill switch activation before repair failed"). The old helper is then stopped and replaced anyway. Every other lifecycle path already treats required protection as mandatory. Do this before any new automatic repair, such as N4.
 
