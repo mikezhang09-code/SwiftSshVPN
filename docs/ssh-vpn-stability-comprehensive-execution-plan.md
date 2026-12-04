@@ -12,7 +12,7 @@ This section is the current priority list. It merges a source review of `7fcf39e
 | Recovery and failover | Local network faults (no source address, unreachable, no uplink, path changing) never count toward failover; ssh's last error line is kept. Round 5 overnight: no failover through six dark wakes | None |
 | Helper | Run-owned lifecycle, shared repair budget; cleanup after a hev crash takes 0.5 s (round 4); the helper-only repair waits for confirmed protection (PR #12, seen working in round 6); the daemon keeps PF loaded through its own restart (`2a6bb07`, round 6b clean) | A daemon restart rebuilds the run instead of adopting it |
 | Routes | Bulk installer (5,503 prefixes in 48 ms on the Mac); `refresh_routes` after EADDRNOTAVAIL | Keep covering network switches and Strict PF |
-| DNS | Cause of the DNS-only outages found in round 4: hev's lwIP has 1,024 UDP slots, held per DNS flow for 10 min. `1dd9c4b` ends each UDP association after 30 s; round 5 had no DNS-only outage | The table still fills for under a minute right after a network switch. PR #12 bounds forwarding and answers SERVFAIL (N2). Round 6: the table still filled once, after an address change with a 20 s outage, so N4 goes ahead |
+| DNS | Cause of the DNS-only outages found in round 4: hev's lwIP has 1,024 UDP slots, held per DNS flow for 10 min. `1dd9c4b` ends each UDP association after 30 s; round 5 had no DNS-only outage | PR #12 bounds forwarding and answers SERVFAIL (N2). Round 6: the table still filled once, after an address change with a 20 s outage. PR #13 (N4) shortens switch outages and associations; round 7 measures it |
 | hev file limit | Raised to 10,240; round 4 saw hev at 3,096 open files | None |
 | Observability | Run and episode IDs, disconnect snapshots, per-minute log budget, soak `diag` layers, hev socket counts | DNS queue depth, in-flight queries and oldest query age are not exported |
 | Benchmarks | In-app benchmark and `Scripts/benchmark.py` | Neither measures the Full VPN path (N6) |
@@ -61,6 +61,11 @@ On activation failure, keep the existing protection and helper, or enter an expl
 **Done when:** tests inject activation failure, timeout and a stale owner during the repair, and show protection stays in effect and no newer run is stopped. A Mac packet capture through this path is clean.
 
 ### N4 — P2: Shorter UDP associations; DNS health check and hev changes only if outages return
+
+**Both items below implemented on PR #13 (Sprint 6); Mac round 7 pending ([sprint6-mac-validation.md](sprint6-mac-validation.md)).**
+- A failed pool refresh on a local network fault retries after 2, 3 and 4 s.
+- Route rebuilds may repeat after 5 s.
+- Associations end after 10 s.
 
 - **Round 6 result:** after N2 the table still filled once (2,046 UDP), after a hotspot address change. Each switch stops traffic for about 20 s: fresh workers fail with "Can't assign requested address", nothing retries them for about 10 s, then the liveness probes escalate to a reconnect. Do both:
   - **Shorter outage:** retry fresh workers as soon as the helper's route rebuild completes, instead of waiting for the liveness probes. A shorter outage creates fewer sessions.
