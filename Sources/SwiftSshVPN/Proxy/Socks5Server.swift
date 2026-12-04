@@ -266,11 +266,14 @@ final class Socks5Server: @unchecked Sendable {
     /// closes or its 10-minute read-write timeout passes. When the slots run out, lwIP drops
     /// every new UDP flow without a trace, so DNS fails while TCP keeps working. Closing the
     /// control connection ends hev's session and frees the slot. hev only forwards UDP to port
-    /// 53, and a DNS exchange takes seconds, so 30 s cuts nothing in use; a later datagram on
-    /// the same flow simply opens a new association. With the udpgw relay on, SOCKS clients
-    /// may carry longer UDP flows, so they get longer.
+    /// 53, and every forwarded query is answered within `defaultDnsQueryDeadline` (5 s), so
+    /// 10 s cuts nothing in use; a later datagram on the same flow simply opens a new
+    /// association. Round 6 on the Mac: with 30 s, the DNS flows started during a 20 s
+    /// switch outage still filled the table once; 10 s needs three times the rate to fill
+    /// it. With the udpgw relay on, SOCKS clients may carry longer UDP flows, so they get
+    /// longer.
     static func defaultUdpAssociationLifetime(relaysNonDnsUdp: Bool) -> TimeInterval {
-        relaysNonDnsUdp ? 120 : 30
+        relaysNonDnsUdp ? 120 : 10
     }
 
     /// How long one forwarded DNS query may take, queueing and retries included, before the

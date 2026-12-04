@@ -586,6 +586,26 @@ final class TunnelSupervisorTests: XCTestCase {
         ))
     }
 
+    func testFreshWorkersAreRetriedWhileTheLocalNetworkSettles() {
+        // Round 6: after a switch, fresh workers failed with EADDRNOTAVAIL and nothing retried
+        // them until the liveness probes escalated, about 20 s per switch.
+        let delays = (0..<5).map { VPNManager.freshWorkerRetryDelay(fault: .addressNotAvailable, retry: $0) }
+        XCTAssertEqual(delays, [2, 3, 4, nil, nil])
+        XCTAssertEqual(VPNManager.freshWorkerRetryDelay(fault: .networkChanging, retry: 0), 2)
+        XCTAssertEqual(VPNManager.freshWorkerRetryDelay(fault: .networkUnreachable, retry: 1), 3)
+        XCTAssertNil(VPNManager.freshWorkerRetryDelay(fault: nil, retry: 0),
+                     "a server-side failure keeps the existing workers and waits for the probes")
+        XCTAssertNil(VPNManager.freshWorkerRetryDelay(fault: .addressNotAvailable, retry: -1))
+
+        // The retries finish within the window in which the liveness probes would escalate.
+        XCTAssertLessThanOrEqual(VPNManager.freshWorkerRetryDelays.reduce(0, +), 10)
+        // A route rebuild can be asked for again by the second retry (2 s + 3 s after the first).
+        XCTAssertLessThanOrEqual(
+            VPNManager.routeRefreshMinInterval,
+            VPNManager.freshWorkerRetryDelays[0] + VPNManager.freshWorkerRetryDelays[1]
+        )
+    }
+
     func testHelperRepairBudgetAllowsBackToBackFaultsButStopsALoop() {
         // Mac validation: a hev kill and a helper restart 8 s apart must both be repaired.
         var budget = VPNManager.makeHelperRepairBudget()

@@ -864,7 +864,12 @@ final class SwiftSshVPNTests: XCTestCase {
     /// slots, for its 10-minute timeout; once they ran out, all UDP DNS failed for up to 10
     /// minutes while TCP worked. The server now closes each association after a short lifetime.
     func testUdpAssociationControlConnectionClosesAfterItsLifetime() throws {
-        XCTAssertEqual(Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp: false), 30)
+        XCTAssertEqual(Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp: false), 10)
+        XCTAssertGreaterThan(
+            Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp: false),
+            Socks5Server.defaultDnsQueryDeadline,
+            "an association must outlive the DNS answer it waits for, SERVFAIL included"
+        )
         XCTAssertEqual(Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp: true), 120)
 
         let probeFd = try Socks5Dialer.createLoopbackListener(port: 0)

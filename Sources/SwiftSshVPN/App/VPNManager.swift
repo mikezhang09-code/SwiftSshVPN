@@ -334,6 +334,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private(set) var recoveryEpisodeId: UUID?
     private var recoveryEpisodeStartedAt: Date?
     private var recoveryEpisodeKind = ""
+    /// Counts pool refreshes. A scheduled fresh-worker retry runs only if no other refresh
+    /// started after the one it retries.
+    private var poolRefreshSerial: UInt64 = 0
     private var activeProfile: VPNProfile?
     private var activeRemoteIP: String?
     private var activeUtunName: String?
@@ -1282,15 +1285,27 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// Replaces every worker after a network change that may have silently broken their TCP paths.
     /// Existing workers keep serving until the fresh pool is up, so local listeners and utun stay intact;
     /// if the fresh pool cannot start, the existing workers are kept.
-    private func refreshOpenSshPool(config: ActiveOpenSshConfig, attemptId: UUID, reason: String) {
+    ///
+    /// - Parameter retry: how many earlier attempts of this refresh failed because the local
+    ///   network was not ready; 0 for a refresh started by a network event.
+    private func refreshOpenSshPool(config: ActiveOpenSshConfig, attemptId: UUID, reason: String, retry: Int = 0) {
         guard connectionAttemptId == attemptId, state.isConnected, !isReconnecting, !isRefreshingPool,
               openSshPool != nil else { return }
         isRefreshingPool = true
-        let ownsEpisode = beginRecoveryEpisode("pool_refresh", reason: reason)
+        poolRefreshSerial &+= 1
+        let refreshSerial = poolRefreshSerial
+        // A refresh continuing an open pool-refresh episode (a retry, or a refresh started
+        // while one was kept open) ends it, so the episode covers the whole outage.
+        let ownsEpisode = beginRecoveryEpisode("pool_refresh", reason: reason) || recoveryEpisodeKind == "pool_refresh"
         supervisor.markRefreshing()
-        appendLog("[ssh] \(reason); starting fresh workers before retiring existing ones")
-        recordInterruptionLog(event: "pool_refresh", reason: reason)
-        recordEvent(category: .pool, eventName: "pool_refresh_started", reasonCode: reason)
+        if retry == 0 {
+            appendLog("[ssh] \(reason); starting fresh workers before retiring existing ones")
+            recordInterruptionLog(event: "pool_refresh", reason: reason)
+        } else {
+            appendLog("[ssh] retrying fresh workers (attempt \(retry + 1)) after the network settles")
+        }
+        recordEvent(category: .pool, eventName: "pool_refresh_started", reasonCode: reason, retryNumber: retry)
+        let refreshStartedAt = Date()
         Task { @MainActor [weak self] in
             guard let self else { return }
             let fresh: [OpenSshTunnelProcess]
@@ -1309,11 +1324,34 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     }
                 } else {
                     self.supervisor.markConnected()
-                    self.appendLog("[ssh] fresh workers failed (\(error.localizedDescription)); keeping existing workers")
-                    if ownsEpisode { self.endRecoveryEpisode("kept_existing_workers") }
+                    let fault = self.localFault(forFailure: error.localizedDescription, attemptStartedAt: refreshStartedAt)
+                    let retryDelay = Self.freshWorkerRetryDelay(fault: fault, retry: retry)
+                    if let retryDelay, let fault {
+                        self.appendLog("[ssh] fresh workers failed (\(error.localizedDescription)); keeping existing workers, retrying in \(Int(retryDelay)) s (\(fault.logDescription))")
+                        self.recordEvent(
+                            category: .pool,
+                            eventName: "pool_refresh_retry_scheduled",
+                            reasonCode: fault.rawValue,
+                            detail: error.localizedDescription,
+                            retryNumber: retry + 1
+                        )
+                    } else {
+                        self.appendLog("[ssh] fresh workers failed (\(error.localizedDescription)); keeping existing workers")
+                        if ownsEpisode { self.endRecoveryEpisode("kept_existing_workers") }
+                    }
                     self.ensurePoolCapacity(config: config, attemptId: attemptId)
-                    if Self.localNetworkFault(error.localizedDescription) == .addressNotAvailable {
+                    if fault == .addressNotAvailable {
                         await self.requestHelperRouteRefreshIfDue(reason: "fresh SSH workers could not get a source address")
+                    }
+                    if let retryDelay {
+                        self.scheduleFreshWorkerRetry(
+                            config: config,
+                            attemptId: attemptId,
+                            reason: reason,
+                            retry: retry + 1,
+                            delay: retryDelay,
+                            afterRefresh: refreshSerial
+                        )
                     }
                 }
                 return
@@ -1360,6 +1398,42 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             if ownsEpisode { self.endRecoveryEpisode("refreshed") }
             self.appendLog("[ssh] network refresh complete (\(installed.accepted.count) fresh workers, \(uniqueRetired.count) retired; existing streams may reconnect)")
             self.ensurePoolCapacity(config: config, attemptId: attemptId)
+        }
+    }
+
+    /// Delays before retrying fresh workers that failed because the local network was not
+    /// ready. Round 6 on the Mac: after a switch, fresh workers failed with "Can't assign
+    /// requested address" for a few seconds, nothing retried them, and traffic waited about
+    /// 10 s more for the liveness probes to escalate, about 20 s per switch. Every UDP flow
+    /// started in that time held one of hev's slots, which filled the table once. The
+    /// retries end before the liveness probes would escalate anyway.
+    nonisolated static let freshWorkerRetryDelays: [TimeInterval] = [2, 3, 4]
+
+    /// The delay before retry number `retry + 1`, or nil when the failure is not a local
+    /// network fault or the retries are used up.
+    nonisolated static func freshWorkerRetryDelay(fault: LocalNetworkFault?, retry: Int) -> TimeInterval? {
+        guard fault != nil, retry >= 0, retry < freshWorkerRetryDelays.count else { return nil }
+        return freshWorkerRetryDelays[retry]
+    }
+
+    private func scheduleFreshWorkerRetry(
+        config: ActiveOpenSshConfig,
+        attemptId: UUID,
+        reason: String,
+        retry: Int,
+        delay: TimeInterval,
+        afterRefresh serial: UInt64
+    ) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            // A newer refresh (another network event) owns the episode and its own retries.
+            guard let self, self.connectionAttemptId == attemptId, self.poolRefreshSerial == serial else { return }
+            if self.canMaintainPool(attemptId: attemptId), self.openSshPool != nil {
+                self.refreshOpenSshPool(config: config, attemptId: attemptId, reason: reason, retry: retry)
+            } else if !self.isReconnecting, !self.isRefreshingPool, self.recoveryEpisodeKind == "pool_refresh" {
+                // Neither a reconnect nor another refresh took the episode over.
+                self.endRecoveryEpisode("abandoned")
+            }
         }
     }
 
@@ -1776,7 +1850,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     }
 
     /// Minimum spacing between route rebuild requests to the helper.
-    nonisolated static let routeRefreshMinInterval: TimeInterval = 10
+    /// 5 s lets the second fresh-worker retry after a switch ask again.
+    nonisolated static let routeRefreshMinInterval: TimeInterval = 5
 
     nonisolated static func routeRefreshDue(lastRequestAt: Date?, now: Date) -> Bool {
         guard let lastRequestAt else { return true }
