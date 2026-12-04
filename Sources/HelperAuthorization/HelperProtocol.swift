@@ -249,6 +249,20 @@ public enum HelperRunOwnership {
         return ownsProtection(requestedRunId: requestedRunId, activeRunId: activeRunId, pfOwnerRunId: pfOwnerRunId)
     }
 
+    /// Whether a daemon that launchd is stopping (`kickstart -k`, an upgrade, shutdown) should
+    /// leave PF protection loaded for the next daemon instead of releasing it. While the app
+    /// that owns protection is alive, the next daemon keeps it (`HelperStartupRecovery`), so
+    /// the app's repair never runs unprotected. Releasing it here opened a gap of several
+    /// seconds in which traffic left outside the tunnel.
+    public static func keepKillSwitchOnShutdown(
+        pfActive: Bool,
+        pfOwnerRunId: String?,
+        ownerAppAlive: Bool
+    ) -> Bool {
+        guard let pfOwnerRunId, !pfOwnerRunId.isEmpty else { return false }
+        return pfActive && ownerAppAlive
+    }
+
     /// Whether a client `killswitch` request may change PF. Blocking requires the active run;
     /// unblocking is also allowed for the run that still owns preserved protection.
     public static func killSwitchChangeAllowed(

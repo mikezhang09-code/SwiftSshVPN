@@ -242,7 +242,9 @@ final class HelperScriptTests: XCTestCase {
         FileManager.default.createFile(atPath: workDir.appendingPathComponent("ts/hang").path, contents: Data())
         let start = Date()
         _ = try run("load_tailscale_journal; restore_tailscale_exit_node")
-        XCTAssertLessThan(Date().timeIntervalSince(start), 9, "each CLI call is capped at about 4 s")
+        // Two capped calls take about 8 s; the margin absorbs slow CI runners (9.03 s seen).
+        // A hang would run far past it.
+        XCTAssertLessThan(Date().timeIntervalSince(start), 12, "each CLI call is capped at about 4 s")
         XCTAssertTrue(journal?.contains("SAVED_EXIT_NODE=node-x") == true, "a failed restore keeps the obligation")
     }
 

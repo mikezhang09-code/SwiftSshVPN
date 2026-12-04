@@ -564,6 +564,22 @@ cmd_fault() {
             follow_log "$log" "$(($(now_ms) + 1000))" sudo > "$dlog" 2>/dev/null &
             dpid=$!
             sleep 1
+            # With the Kill Switch on, sample the anchor through the restart: equal counts
+            # before and after can hide a few seconds with no rules loaded.
+            local pfwatch="" pfpid="" t_restart
+            if [ "${rules_before:-0}" -gt 0 ]; then
+                pfwatch="$(mktemp /tmp/swiftsshvpn-pfwatch.XXXXXX)"
+                (
+                    end=$(($(now_ms) + 10000))
+                    while :; do
+                        t="$(now_ms)"
+                        [ "$t" -lt "$end" ] || break
+                        echo "$t $(pf_rule_count)"
+                    done
+                ) > "$pfwatch" 2>/dev/null &
+                pfpid=$!
+            fi
+            t_restart="$(now_ms)"
             sudo launchctl kickstart -k "system/$HELPER_LABEL"
             sleep 3
             if secs="$(wait_recovered 60)"; then
@@ -573,6 +589,22 @@ cmd_fault() {
                 fail "traffic did not come back within 60 s of the helper restart"
             fi
             check "kill switch rules unchanged by the restart" "${rules_before:-0}" "$(pf_rule_count)"
+            if [ -n "$pfpid" ]; then
+                wait "$pfpid" 2>/dev/null
+                # Prints: samples, samples with no rules, first and last empty sample (ms since the restart).
+                local pf_n pf_z pf_first pf_last
+                read -r pf_n pf_z pf_first pf_last <<< "$(awk -v t0="$t_restart" '
+                    { n++; if ($2 + 0 == 0) { z++; d = $1 - t0; if (first == "") first = d; last = d } }
+                    END { printf "%d %d %s %s", n, z, (first == "" ? "-" : first), (last == "" ? "-" : last) }' "$pfwatch")"
+                if [ "${pf_n:-0}" -eq 0 ]; then
+                    warn "could not sample the kill switch rules during the restart"
+                elif [ "$pf_z" -eq 0 ]; then
+                    pass "kill switch rules stayed loaded throughout the restart ($pf_n samples over 10 s)"
+                else
+                    fail "kill switch rules were missing in $pf_z of $pf_n samples, from $pf_first ms to $pf_last ms after the restart; traffic could leave outside the tunnel"
+                fi
+                rm -f "$pfwatch"
+            fi
             # The new daemon is meant to adopt the live run; otherwise the app had to repair it,
             # and with the Kill Switch on, run 'leak 90' alongside to see whether anything escaped.
             run_after="$(active_session)"

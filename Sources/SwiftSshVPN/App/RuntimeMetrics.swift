@@ -160,6 +160,22 @@ struct RuntimeMetricsSnapshot: Equatable, Sendable {
     var dnsCacheHits: UInt64 = 0
     var dnsTimeouts: UInt64 = 0
     var dnsRetries: UInt64 = 0
+    /// A resolver connection failed (dial, EOF, write or read error), per attempt.
+    var dnsUpstreamFailures: UInt64 = 0
+    /// Queries refused by the forwarder's limits.
+    var dnsOverloads: UInt64 = 0
+    /// Queries ended locally (server stopping, kill switch reset).
+    var dnsCancelled: UInt64 = 0
+    /// Queries answered by policy (kill switch SERVFAIL, IPv6 DNS blocking).
+    var dnsPolicyBlocks: UInt64 = 0
+    /// Clients answered SERVFAIL because forwarding failed or the forwarder was overloaded.
+    var dnsServfails: UInt64 = 0
+    /// Forwards that reached their deadline without an answer.
+    var dnsDeadlineExpired: UInt64 = 0
+    /// Distinct questions waiting for an answer at the last sample.
+    var dnsPendingQuestions: Int = 0
+    /// How long the oldest of them had waited, in milliseconds.
+    var dnsOldestPendingMs: UInt64 = 0
 
     var bytesSent: UInt64 = 0
     var bytesReceived: UInt64 = 0
@@ -185,6 +201,14 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
     private var dnsCacheHits: UInt64 = 0
     private var dnsTimeouts: UInt64 = 0
     private var dnsRetries: UInt64 = 0
+    private var dnsUpstreamFailures: UInt64 = 0
+    private var dnsOverloads: UInt64 = 0
+    private var dnsCancelled: UInt64 = 0
+    private var dnsPolicyBlocks: UInt64 = 0
+    private var dnsServfails: UInt64 = 0
+    private var dnsDeadlineExpired: UInt64 = 0
+    private var dnsPendingQuestions: Int = 0
+    private var dnsOldestPendingMs: UInt64 = 0
     private var udpBytesSent: UInt64 = 0
     private var udpBytesReceived: UInt64 = 0
     private var dnsResolvers: [DnsResolverMetricSnapshot] = []
@@ -206,6 +230,19 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
 
     func recordDnsTimeout() { lock.withLock { dnsTimeouts &+= 1 } }
     func recordDnsRetry() { lock.withLock { dnsRetries &+= 1 } }
+    func recordDnsUpstreamFailure() { lock.withLock { dnsUpstreamFailures &+= 1 } }
+    func recordDnsOverload() { lock.withLock { dnsOverloads &+= 1 } }
+    func recordDnsCancelled() { lock.withLock { dnsCancelled &+= 1 } }
+    func recordDnsPolicyBlock() { lock.withLock { dnsPolicyBlocks &+= 1 } }
+    func recordDnsServfail() { lock.withLock { dnsServfails &+= 1 } }
+    func recordDnsDeadlineExpired() { lock.withLock { dnsDeadlineExpired &+= 1 } }
+
+    func updateDnsPending(questions: Int, oldestWaitMs: UInt64) {
+        lock.withLock {
+            dnsPendingQuestions = questions
+            dnsOldestPendingMs = oldestWaitMs
+        }
+    }
 
     func addUdpBytes(sent: UInt64, received: UInt64) {
         lock.withLock {
@@ -238,6 +275,14 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
                 dnsCacheHits: dnsCacheHits,
                 dnsTimeouts: dnsTimeouts,
                 dnsRetries: dnsRetries,
+                dnsUpstreamFailures: dnsUpstreamFailures,
+                dnsOverloads: dnsOverloads,
+                dnsCancelled: dnsCancelled,
+                dnsPolicyBlocks: dnsPolicyBlocks,
+                dnsServfails: dnsServfails,
+                dnsDeadlineExpired: dnsDeadlineExpired,
+                dnsPendingQuestions: dnsPendingQuestions,
+                dnsOldestPendingMs: dnsOldestPendingMs,
                 bytesSent: bytesSent,
                 bytesReceived: bytesReceived,
                 udpBytesSent: udpBytesSent,
@@ -261,6 +306,14 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
             dnsCacheHits = 0
             dnsTimeouts = 0
             dnsRetries = 0
+            dnsUpstreamFailures = 0
+            dnsOverloads = 0
+            dnsCancelled = 0
+            dnsPolicyBlocks = 0
+            dnsServfails = 0
+            dnsDeadlineExpired = 0
+            dnsPendingQuestions = 0
+            dnsOldestPendingMs = 0
             udpBytesSent = 0
             udpBytesReceived = 0
             dnsResolvers = []
@@ -581,6 +634,14 @@ struct SupportBundleExporter {
                 "dnsCacheHits": snapshot.dnsCacheHits,
                 "dnsTimeouts": snapshot.dnsTimeouts,
                 "dnsRetries": snapshot.dnsRetries,
+                "dnsUpstreamFailures": snapshot.dnsUpstreamFailures,
+                "dnsOverloads": snapshot.dnsOverloads,
+                "dnsCancelled": snapshot.dnsCancelled,
+                "dnsPolicyBlocks": snapshot.dnsPolicyBlocks,
+                "dnsServfails": snapshot.dnsServfails,
+                "dnsDeadlineExpired": snapshot.dnsDeadlineExpired,
+                "dnsPendingQuestions": UInt64(snapshot.dnsPendingQuestions),
+                "dnsOldestPendingMs": snapshot.dnsOldestPendingMs,
                 "bytesSent": snapshot.bytesSent,
                 "bytesReceived": snapshot.bytesReceived,
                 "udpBytesSent": snapshot.udpBytesSent,
