@@ -168,6 +168,27 @@ Expected:
 
 Put the three reports and `disconnects.log` in `test_results/round6b/`.
 
+## Round 6b findings (2026-12-04)
+
+Build `a35bde3`. Passed.
+
+**The capture was clean** (`PASS no packets to the internet outside the SSH connection`):
+- The restart at 14:03:29 fell inside the 90 s capture.
+- Tailscale was still running. Under the Strict Kill Switch none of its traffic got out, because PF stayed loaded.
+
+**The anchor kept its 17 rules in all 287 samples** taken over the 10 s around the restart.
+
+The daemon log shows the hand-over:
+- **64 ms:** "Stopping with the app still connected; keeping the kill switch for the next daemon"
+- **908 ms:** "Previous run is gone but its app is alive; keeping kill-switch protection for hand-over"
+
+The app's repair:
+- waited while the old daemon shut down
+- then logged "the replacement takes it over before starting"
+- had traffic back 4 s after the restart
+
+The run is still rebuilt rather than adopted (WARN, as expected). That is tracked in the plan.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
@@ -176,4 +197,5 @@ Put the three reports and `disconnects.log` in `test_results/round6b/`.
 | 2026-12-04 | `9446f65` | Strict PF `restart-helper` + leak | **Failed** | 119 packets left en0: the daemon released PF on SIGTERM. Fixed in `2a6bb07` |
 | 2026-12-04 | `9446f65` | Soak | Passed, N4 triggered | Outages one sample each at switches; hev's UDP table full once after an address change |
 | 2026-12-04 | `9446f65` | Cleanup ×2 | Passed | |
-| | `2a6bb07` | Strict PF `restart-helper` + leak (6b) | Not yet run | |
+| 2026-12-04 | `a35bde3` | Strict PF `restart-helper` + leak (6b) | Passed | Capture clean through the restart (14:03:29); rules loaded in all 287 samples; traffic back after 4 s |
+| 2026-12-04 | `a35bde3` | Cleanup (6b) | Passed | |

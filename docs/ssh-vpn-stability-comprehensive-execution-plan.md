@@ -10,7 +10,7 @@ This section is the current priority list. It merges a source review of `7fcf39e
 |---|---|---|
 | SSH keepalive, idle TCP | Keepalive 10 s × 3; hev read-write timeout 600 s | hev still uses one timeout for TCP and UDP (the app now ends UDP associations itself, see DNS) |
 | Recovery and failover | Local network faults (no source address, unreachable, no uplink, path changing) never count toward failover; ssh's last error line is kept. Round 5 overnight: no failover through six dark wakes | None |
-| Helper | Run-owned lifecycle, shared repair budget; cleanup after a hev crash takes 0.5 s (round 4); the helper-only repair waits for confirmed protection (PR #12, seen working in round 6); the daemon keeps PF loaded through its own restart (`2a6bb07`) | Round 6b: leak capture through `restart-helper`; a daemon restart rebuilds the run instead of adopting it |
+| Helper | Run-owned lifecycle, shared repair budget; cleanup after a hev crash takes 0.5 s (round 4); the helper-only repair waits for confirmed protection (PR #12, seen working in round 6); the daemon keeps PF loaded through its own restart (`2a6bb07`, round 6b clean) | A daemon restart rebuilds the run instead of adopting it |
 | Routes | Bulk installer (5,503 prefixes in 48 ms on the Mac); `refresh_routes` after EADDRNOTAVAIL | Keep covering network switches and Strict PF |
 | DNS | Cause of the DNS-only outages found in round 4: hev's lwIP has 1,024 UDP slots, held per DNS flow for 10 min. `1dd9c4b` ends each UDP association after 30 s; round 5 had no DNS-only outage | The table still fills for under a minute right after a network switch. PR #12 bounds forwarding and answers SERVFAIL (N2). Round 6: the table still filled once, after an address change with a 20 s outage, so N4 goes ahead |
 | hev file limit | Raised to 10,240; round 4 saw hev at 3,096 open files | None |
@@ -46,7 +46,7 @@ When forwarding fails, `dnsPending.fail` sends nothing back. Clients wait for th
 
 ### N3 — P1: Protect the helper-only repair
 
-**Implemented on PR #12 (Sprint 5).** Round 6 saw the repair wait for protection and hand it to the replacement. The same test found a gap in the daemon: on SIGTERM it released PF itself, and 119 packets left en0. `2a6bb07` keeps PF loaded through a daemon restart while the owning app is alive; round 6b repeats the leak capture.
+**Implemented on PR #12 (Sprint 5).** Round 6 saw the repair wait for protection and hand it to the replacement. The same test found a gap in the daemon: on SIGTERM it released PF itself, and 119 packets left en0. `2a6bb07` keeps PF loaded through a daemon restart while the owning app is alive. Round 6b: the leak capture through the restart was clean, and the rules stayed loaded in every sample. Done.
 - After a failed activation, the repair keeps the old helper and retries with backoff while traffic stays blocked.
 - If the old run lost ownership, the replacement's start takes protection over first.
 - A stale repair touches nothing.
