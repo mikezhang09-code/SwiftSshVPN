@@ -269,10 +269,11 @@ final class UdpgwRelayClient: @unchecked Sendable {
 
         switch transport {
         case .openSsh(let pool, _):
-            guard let socksPort = pool.nextPort() else {
+            guard let worker = pool.nextWorker() else {
                 markUnavailable(retrySeconds: 10)
                 return
             }
+            let socksPort = worker.port
             self.dialStream = Socks5Dialer.dialPosix(
                 to: "127.0.0.1",
                 port: Int(udpgwPort),
@@ -288,11 +289,11 @@ final class UdpgwRelayClient: @unchecked Sendable {
                 }
                 switch result {
                 case .success(let (connectedStream, leftover)):
-                    pool.recordDialSuccess(on: socksPort)
-                    self.flowLease = pool.beginFlow(on: socksPort)
+                    pool.recordDialSuccess(on: socksPort, generation: worker.generation)
+                    self.flowLease = pool.beginFlow(on: worker)
                     self.activatePosixStream(connectedStream, leftover: leftover, logActivation: isInitialProbe)
                 case .failure(let err):
-                    _ = pool.recordDialFailure(on: socksPort, error: err)
+                    _ = pool.recordDialFailure(on: socksPort, error: err, generation: worker.generation)
                     if isInitialProbe {
                         self.transport.log("[UDP] No udpgw relay on 127.0.0.1:\(self.udpgwPort); using DNS-only UDP (TCP fallback active)")
                     }

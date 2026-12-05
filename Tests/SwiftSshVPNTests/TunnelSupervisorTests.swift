@@ -720,6 +720,148 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertEqual(pool.activeFlowCount(on: 5801), 0)
     }
 
+    // MARK: - Worker identity and drain policy (plan N7, Sprint 10)
+
+    /// A late result for a worker that was replaced must not land on the new worker that reuses
+    /// its port.
+    func testResultsForAnOldGenerationDoNotTouchAWorkerReusingItsPort() throws {
+        let pool = OpenSshPortPool(ports: [6001])
+        let old = try XCTUnwrap(pool.nextWorker())
+        pool.replaceAll(ports: [6001])
+        let fresh = try XCTUnwrap(pool.nextWorker())
+        XCTAssertEqual(old.port, fresh.port)
+        XCTAssertNotEqual(old.generation, fresh.generation)
+
+        for _ in 0..<OpenSshPortPool.dialFailureThreshold {
+            pool.recordPostConnectStall(on: old.port, generation: old.generation)
+            pool.recordDialFailure(on: old.port, kind: .localWorkerFailure, generation: old.generation)
+        }
+        XCTAssertFalse(pool.recordDnsStall(on: old.port, generation: old.generation))
+        XCTAssertFalse(pool.isQuarantined(fresh.port), "the old worker's stalls must not quarantine the new one")
+        XCTAssertEqual(pool.workerHealth(on: fresh.port)?.failures, 0)
+
+        pool.recordPostConnectStall(on: fresh.port, generation: fresh.generation)
+        XCTAssertEqual(pool.workerHealth(on: fresh.port)?.consecutiveStalls, 1)
+        pool.recordUpstreamProgress(on: old.port, generation: old.generation)
+        XCTAssertEqual(pool.workerHealth(on: fresh.port)?.consecutiveStalls, 1, "old progress must not clear it either")
+        pool.recordUpstreamProgress(on: fresh.port, generation: fresh.generation)
+        XCTAssertEqual(pool.workerHealth(on: fresh.port)?.consecutiveStalls, 0)
+
+        let staleLease = pool.beginFlow(on: old)
+        XCTAssertEqual(pool.activeFlowCount(on: fresh.port), 0, "a lease for an old generation counts nothing")
+        XCTAssertNil(staleLease.worker)
+    }
+
+    /// Leases are taken when a dial starts, so a burst of new flows spreads over the workers
+    /// instead of all picking the one that looked idle.
+    func testDialsInProgressCountAsLoad() throws {
+        let pool = OpenSshPortPool(ports: [6101, 6102, 6103])
+        var leases: [PoolFlowLease] = []
+        var perPort: [UInt16: Int] = [:]
+        for _ in 0..<9 {
+            let worker = try XCTUnwrap(pool.nextWorker())
+            leases.append(pool.beginFlow(on: worker))
+            perPort[worker.port, default: 0] += 1
+        }
+        XCTAssertEqual(perPort, [6101: 3, 6102: 3, 6103: 3])
+        leases.forEach { $0.end() }
+        XCTAssertEqual(pool.activeFlowCount(onPorts: [6101, 6102, 6103]), 0)
+    }
+
+    func testRetiredWorkerActivityIsTrackedWhileItDrains() throws {
+        let pool = OpenSshPortPool(ports: [6201])
+        let worker = try XCTUnwrap(pool.nextWorker())
+        let lease = pool.beginFlow(on: worker)
+        let t0: UInt64 = 1_000_000_000_000
+        lease.noteUpstreamBytes(nowNs: t0)
+        XCTAssertTrue(pool.hasRecentActivity(onPorts: [6201], withinSeconds: 1, nowNs: t0 + 500_000_000))
+
+        // Retired, still carrying its flow: activity keeps counting.
+        pool.replaceAll(ports: [6211])
+        lease.noteUpstreamBytes(nowNs: t0 + 2_000_000_000)
+        XCTAssertTrue(pool.hasRecentActivity(onPorts: [6201], withinSeconds: 1, nowNs: t0 + 2_500_000_000))
+        XCTAssertFalse(pool.hasRecentActivity(onPorts: [6201], withinSeconds: 1, nowNs: t0 + 4_000_000_000),
+                       "a path that stopped delivering is no longer active")
+
+        // Notices are throttled to one per half second per flow.
+        lease.noteUpstreamBytes(nowNs: t0 + 2_100_000_000)
+        XCTAssertFalse(pool.hasRecentActivity(onPorts: [6201], withinSeconds: 0.2, nowNs: t0 + 2_250_000_000))
+
+        lease.end()
+        XCTAssertFalse(pool.hasRecentActivity(onPorts: [6201], withinSeconds: 60, nowNs: t0 + 2_300_000_000),
+                       "a drained port is forgotten")
+    }
+
+    @MainActor
+    func testRetiredWorkerWithLiveTrafficDrainsUntilItsFlowsEnd() {
+        let supervisor = TunnelSupervisor()
+        let w = FakeWorkerHandle(port: 6301)
+        let flows = LockedCounter(1)
+        let done = expectation(description: "drained")
+        let started = Date()
+        var remaining: Int?
+        supervisor.retireWorkers(
+            [w],
+            activeFlowCount: { flows.value },
+            graceSeconds: 0.2,
+            maxDrainSeconds: 5,
+            stillCarryingTraffic: { true }
+        ) { left in
+            remaining = left
+            done.fulfill()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { flows.set(0) }
+        wait(for: [done], timeout: 5)
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertGreaterThanOrEqual(elapsed, 0.7, "kept past the grace while its flow still received data")
+        XCTAssertLessThan(elapsed, 3)
+        XCTAssertEqual(remaining, 0, "the flow finished on its own")
+        XCTAssertEqual(w.stopCallCount, 1)
+    }
+
+    @MainActor
+    func testRetiredWorkerOnADeadPathClosesAtTheGrace() {
+        let supervisor = TunnelSupervisor()
+        let w = FakeWorkerHandle(port: 6401)
+        let done = expectation(description: "closed")
+        let started = Date()
+        var remaining: Int?
+        supervisor.retireWorkers(
+            [w],
+            activeFlowCount: { 2 },
+            graceSeconds: 0.2,
+            maxDrainSeconds: 5,
+            stillCarryingTraffic: { false }
+        ) { left in
+            remaining = left
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.0)
+        XCTAssertEqual(remaining, 2)
+    }
+
+    @MainActor
+    func testRetiredWorkerDrainIsBounded() {
+        let supervisor = TunnelSupervisor()
+        let w = FakeWorkerHandle(port: 6501)
+        let done = expectation(description: "closed")
+        let started = Date()
+        supervisor.retireWorkers(
+            [w],
+            activeFlowCount: { 1 },
+            graceSeconds: 0.1,
+            maxDrainSeconds: 0.6,
+            stillCarryingTraffic: { true }
+        ) { _ in done.fulfill() }
+        wait(for: [done], timeout: 5)
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertGreaterThanOrEqual(elapsed, 0.5)
+        XCTAssertLessThan(elapsed, 2)
+        XCTAssertGreaterThan(VPNManager.retiredWorkerMaxDrainSeconds, 1)
+        XCTAssertLessThanOrEqual(VPNManager.retiredWorkerMaxDrainSeconds, 30)
+    }
+
     @MainActor
     func testSupervisorAndPoolStayInStepAcrossReplacement() {
         let supervisor = TunnelSupervisor()
@@ -905,4 +1047,12 @@ final class TunnelSupervisorTests: XCTestCase {
         samples = VPNManager.updatedThroughputSamples(samples, txBytesPerSec: 0, rxBytesPerSec: 0, maxSamples: 3) ?? samples
         XCTAssertNil(VPNManager.updatedThroughputSamples(samples, txBytesPerSec: 0, rxBytesPerSec: 0, maxSamples: 3))
     }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Int
+    init(_ value: Int) { current = value }
+    var value: Int { lock.withLock { current } }
+    func set(_ value: Int) { lock.withLock { current = value } }
 }
