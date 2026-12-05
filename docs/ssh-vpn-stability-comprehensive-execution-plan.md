@@ -125,7 +125,7 @@ Existing tests encode the fixed NXDOMAIN policy and need updating.
 
 ### N9 — P1: End DNS associations once answered; pace kill-switch answers
 
-**Implemented on PR #15 (Sprint 8) ([sprint8-mac-validation.md](sprint8-mac-validation.md)); Mac round 9 pending.**
+**Implemented in Sprint 8 (PR #15, merged) ([sprint8-mac-validation.md](sprint8-mac-validation.md)); passed Mac round 9.**
 
 Round 8b's counters:
 - `dnsKillSwitchAnswers` 9,210 against `udpAssociationsWhileBlocked` 9,188, and `udpNonDnsDropped` 0. Under the kill switch, each immediate SERVFAIL was followed at once by a retry from a new port, and each retry was a new hev session, about 100 a second.
@@ -139,7 +139,7 @@ Changes:
 
 ### N6 — P2: Benchmarks that can guide tuning
 
-Planned as Sprint 9, together with removing the **Multi-Queue** switch from the profile editor. hev ignores that setting on macOS (`hev_tunnel_open` in `hev-tunnel-macos.c` never uses it), so the switch changes nothing. Keep the saved field so older profiles still load.
+**Implemented on the `sprint9/benchmarks` branch ([sprint9-benchmarks.md](sprint9-benchmarks.md)): `Scripts/benchmark.py` rewritten, Multi-Queue switch removed; first Mac run failed on certificates, script fixed; Mac runs pending.**
 
 The in-app benchmark uses the SOCKS server whenever one exists, so it never measures hev, utun or the system resolver. Its three sequential downloads can also reuse one connection, so they say nothing about the worker pool.
 
