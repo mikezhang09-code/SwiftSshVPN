@@ -877,18 +877,53 @@ final class SwiftSshVPNTests: XCTestCase {
         XCTAssertLessThan(open, 2.5)
     }
 
-    /// Round 7 on the Mac: hev held 1,696 UDP sockets at the end of a 28 s reconnect under the
-    /// kill switch. Queries are answered with SERVFAIL at once then, so associations opened
-    /// while it blocks close after `killSwitchUdpAssociationLifetime` instead.
+    /// Rounds 7 and 8 on the Mac: hev held 1,696 and then 1,894 UDP sockets while the kill
+    /// switch blocked. Queries are answered with SERVFAIL at once then, so associations opened
+    /// while it blocks close after `killSwitchUdpAssociationLifetime` (half a second) instead.
     func testUdpAssociationOpenedUnderTheKillSwitchClosesSooner() throws {
-        XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 10, killSwitchBlocking: true), 2)
+        XCTAssertEqual(Socks5Server.killSwitchUdpAssociationLifetime, 0.5)
+        XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 10, killSwitchBlocking: true), 0.5)
         XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 10, killSwitchBlocking: false), 10)
-        XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 0.4, killSwitchBlocking: true), 0.4,
+        XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 0.2, killSwitchBlocking: true), 0.2,
                        "never longer than the configured lifetime")
 
         let open = try timeUdpAssociation(lifetime: 30, killSwitchBlocking: true)
-        XCTAssertGreaterThanOrEqual(open, 1.5, "closed before its lifetime")
-        XCTAssertLessThan(open, 4.5, "an association opened under the kill switch must not live 30 s")
+        XCTAssertGreaterThanOrEqual(open, 0.3, "closed before its lifetime")
+        XCTAssertLessThan(open, 3, "an association opened under the kill switch must not live 30 s")
+    }
+
+    /// Round 8 could not tell what opened hundreds of associations a second under the kill
+    /// switch; these counters go into the support bundle.
+    func testUdpAssociationCountersTrackOpenAndPeak() {
+        let metrics = RuntimeMetricsCollector()
+        metrics.recordUdpAssociationOpened(whileBlocked: false)
+        metrics.recordUdpAssociationOpened(whileBlocked: true)
+        metrics.recordUdpAssociationOpened(whileBlocked: true)
+        metrics.recordUdpAssociationClosed()
+        metrics.recordUdpAssociationClosed()
+        metrics.recordUdpAssociationOpened(whileBlocked: false)
+        metrics.recordUdpNonDnsDropped()
+        metrics.recordDnsKillSwitchAnswer()
+        var snap = metrics.buildSnapshot(bytesSent: 0, bytesReceived: 0, workers: [])
+        XCTAssertEqual(snap.udpAssociations, 4)
+        XCTAssertEqual(snap.udpAssociationsWhileBlocked, 2)
+        XCTAssertEqual(snap.udpAssociationsOpen, 2)
+        XCTAssertEqual(snap.udpAssociationsPeak, 3)
+        XCTAssertEqual(snap.udpNonDnsDropped, 1)
+        XCTAssertEqual(snap.dnsKillSwitchAnswers, 1)
+
+        metrics.recordUdpAssociationClosed()
+        metrics.recordUdpAssociationClosed()
+        metrics.recordUdpAssociationClosed()
+        snap = metrics.buildSnapshot(bytesSent: 0, bytesReceived: 0, workers: [])
+        XCTAssertEqual(snap.udpAssociationsOpen, 0, "never below zero")
+
+        metrics.recordUdpAssociationOpened(whileBlocked: false)
+        metrics.reset()
+        snap = metrics.buildSnapshot(bytesSent: 0, bytesReceived: 0, workers: [])
+        XCTAssertEqual(snap.udpAssociations, 0)
+        XCTAssertEqual(snap.udpAssociationsOpen, 1, "a reset keeps associations that are still open")
+        XCTAssertEqual(snap.udpAssociationsPeak, 1)
     }
 
     /// Opens one UDP association the way hev does and returns how long the server kept its

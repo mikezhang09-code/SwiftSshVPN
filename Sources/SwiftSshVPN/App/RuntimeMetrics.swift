@@ -174,6 +174,16 @@ struct RuntimeMetricsSnapshot: Equatable, Sendable {
     var dnsDeadlineExpired: UInt64 = 0
     /// Replies too large for the client's UDP limit, sent truncated (TC set) so it retries over TCP.
     var dnsTruncatedReplies: UInt64 = 0
+    /// DNS queries answered SERVFAIL because the kill switch was blocking (also in dnsPolicyBlocks).
+    var dnsKillSwitchAnswers: UInt64 = 0
+    /// UDP associations hev opened, in total and while the kill switch was blocking.
+    var udpAssociations: UInt64 = 0
+    var udpAssociationsWhileBlocked: UInt64 = 0
+    /// UDP associations open at the last sample, and the most open at once since connecting.
+    var udpAssociationsOpen: Int = 0
+    var udpAssociationsPeak: Int = 0
+    /// Datagrams to a port other than 53 that were dropped (no UDP relay, or the kill switch).
+    var udpNonDnsDropped: UInt64 = 0
     /// Distinct questions waiting for an answer at the last sample.
     var dnsPendingQuestions: Int = 0
     /// How long the oldest of them had waited, in milliseconds.
@@ -210,6 +220,12 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
     private var dnsServfails: UInt64 = 0
     private var dnsDeadlineExpired: UInt64 = 0
     private var dnsTruncatedReplies: UInt64 = 0
+    private var dnsKillSwitchAnswers: UInt64 = 0
+    private var udpAssociations: UInt64 = 0
+    private var udpAssociationsWhileBlocked: UInt64 = 0
+    private var udpAssociationsOpen: Int = 0
+    private var udpAssociationsPeak: Int = 0
+    private var udpNonDnsDropped: UInt64 = 0
     private var dnsPendingQuestions: Int = 0
     private var dnsOldestPendingMs: UInt64 = 0
     private var udpBytesSent: UInt64 = 0
@@ -240,6 +256,21 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
     func recordDnsServfail() { lock.withLock { dnsServfails &+= 1 } }
     func recordDnsDeadlineExpired() { lock.withLock { dnsDeadlineExpired &+= 1 } }
     func recordDnsTruncatedReply() { lock.withLock { dnsTruncatedReplies &+= 1 } }
+    func recordDnsKillSwitchAnswer() { lock.withLock { dnsKillSwitchAnswers &+= 1 } }
+    func recordUdpNonDnsDropped() { lock.withLock { udpNonDnsDropped &+= 1 } }
+
+    func recordUdpAssociationOpened(whileBlocked: Bool) {
+        lock.withLock {
+            udpAssociations &+= 1
+            if whileBlocked { udpAssociationsWhileBlocked &+= 1 }
+            udpAssociationsOpen += 1
+            udpAssociationsPeak = max(udpAssociationsPeak, udpAssociationsOpen)
+        }
+    }
+
+    func recordUdpAssociationClosed() {
+        lock.withLock { udpAssociationsOpen = max(0, udpAssociationsOpen - 1) }
+    }
 
     func updateDnsPending(questions: Int, oldestWaitMs: UInt64) {
         lock.withLock {
@@ -286,6 +317,12 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
                 dnsServfails: dnsServfails,
                 dnsDeadlineExpired: dnsDeadlineExpired,
                 dnsTruncatedReplies: dnsTruncatedReplies,
+                dnsKillSwitchAnswers: dnsKillSwitchAnswers,
+                udpAssociations: udpAssociations,
+                udpAssociationsWhileBlocked: udpAssociationsWhileBlocked,
+                udpAssociationsOpen: udpAssociationsOpen,
+                udpAssociationsPeak: udpAssociationsPeak,
+                udpNonDnsDropped: udpNonDnsDropped,
                 dnsPendingQuestions: dnsPendingQuestions,
                 dnsOldestPendingMs: dnsOldestPendingMs,
                 bytesSent: bytesSent,
@@ -318,6 +355,11 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
             dnsServfails = 0
             dnsDeadlineExpired = 0
             dnsTruncatedReplies = 0
+            dnsKillSwitchAnswers = 0
+            udpAssociations = 0
+            udpAssociationsWhileBlocked = 0
+            udpAssociationsPeak = udpAssociationsOpen
+            udpNonDnsDropped = 0
             dnsPendingQuestions = 0
             dnsOldestPendingMs = 0
             udpBytesSent = 0
@@ -650,6 +692,12 @@ struct SupportBundleExporter {
                 "dnsServfails": snapshot.dnsServfails,
                 "dnsDeadlineExpired": snapshot.dnsDeadlineExpired,
                 "dnsTruncatedReplies": snapshot.dnsTruncatedReplies,
+                "dnsKillSwitchAnswers": snapshot.dnsKillSwitchAnswers,
+                "udpAssociations": snapshot.udpAssociations,
+                "udpAssociationsWhileBlocked": snapshot.udpAssociationsWhileBlocked,
+                "udpAssociationsOpen": UInt64(snapshot.udpAssociationsOpen),
+                "udpAssociationsPeak": UInt64(snapshot.udpAssociationsPeak),
+                "udpNonDnsDropped": snapshot.udpNonDnsDropped,
                 "dnsPendingQuestions": UInt64(snapshot.dnsPendingQuestions),
                 "dnsOldestPendingMs": snapshot.dnsOldestPendingMs,
                 "bytesSent": snapshot.bytesSent,

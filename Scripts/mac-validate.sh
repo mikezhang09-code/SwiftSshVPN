@@ -787,7 +787,9 @@ cmd_dns() {
         fail "a plain query got RRSIG records from the DNSSEC query's cache entry"
     fi
 
-    nxname="nx-check-$(date +%s)-$$.example.com"
+    # .invalid never exists (RFC 6761). Not example.com: its servers answer NOERROR with no
+    # records for names that do not exist (round 8).
+    nxname="nx-check-$(date +%s)-$$.invalid"
     nx1="$(dig @1.1.1.1 +notcp +time=5 +tries=1 A "$nxname" 2>/dev/null | grep -o 'status: [A-Z]*' | head -1)"
     nx2="$(dig @1.1.1.1 +notcp +time=5 +tries=1 A "$nxname" 2>/dev/null | grep -o 'status: [A-Z]*' | head -1)"
     check "a name that does not exist" "status: NXDOMAIN" "$nx1"

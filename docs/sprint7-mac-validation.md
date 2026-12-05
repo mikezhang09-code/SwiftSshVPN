@@ -76,8 +76,67 @@ Put these in `test_results/round8/`:
 - From the Desktop: the `dns` report, the soak `.txt`, `.csv` and `-outages.txt` files, the cleanup report, and the support bundle.
 - From `logs/` in the repository folder: `disconnects.log` and `disconnects.log.1`.
 
+## Round 8 findings
+
+A 60-minute soak on `92f18b0`, 08:16 to 09:16, then normal use until 09:34. 59 samples, 2 without traffic. The tunnel never went down, and the cleanup passed 8 of 8.
+
+**DNS changes worked.**
+- **`dns` check:** the six checks of the new behaviour passed.
+  - Truncation without EDNS, then the full answer over TCP.
+  - The whole answer with EDNS 1232.
+  - DNSSEC and plain queries kept apart in the cache, in both orders.
+- **NXDOMAIN check:** the two failures were the script's mistake, not the app's. Servers for example.com now answer NOERROR with no records for names that do not exist; 1.1.1.1 and 8.8.8.8 give the same answer directly. The check now uses `.invalid`, which never exists.
+- **Truncation in real use:** only 2 of 2,270 forwarded queries got a truncated reply. macOS's resolver accepts large replies, so the size limit costs normal browsing nothing.
+- **Cache:** 305 queries were answered from it.
+- **Build commit:** `Starting Full VPN … (build 92f18b0)` was logged at connect. All 13 disconnect snapshots and the support bundle carry the same commit.
+
+**Switches.**
+- To the hotspot: 5.8 s (09:10). A reconnect that started on home Wi-Fi finished 4 s after the switch to the hotspot (09:33).
+- To home Wi-Fi: 11.8 s and 13.9 s (09:07, 09:19). As in round 7b, home Wi-Fi itself is slow to reach the VPS.
+- After the soak, on home Wi-Fi, the liveness probes escalated 4 times in 12 minutes (09:20, 09:27, 09:28, 09:32), each costing 10 to 14 s. The same pattern appeared in rounds 7 and 7b.
+
+**hev near full once.** At 09:07:46, 2 s after the kill switch engaged for the switch to home Wi-Fi, hev held 1,894 UDP sockets (full is 2,046) and 947 TCP sockets. A minute later it held 6.
+- Engaging the kill switch closes every open association, and hev ends a session when its control connection closes. So those roughly 950 associations were all opened within those 2 s.
+- The support bundle shows `dnsPolicyBlocks` at 6,818 against 2,270 forwarded queries, with about 75 s of kill switch in all. That counter mixes kill-switch SERVFAILs with synthetic empty AAAA answers, so it cannot say which clients opened the associations.
+- One likely cause: every query is answered SERVFAIL at once under the kill switch, so clients ask again at once from a new port, and each new port is a new association. Browsers retrying QUIC are another.
+
+**Changes on `sprint7/dns-cache-correctness`:**
+- **Shorter lifetime:** an association opened while the kill switch blocks now closes after 0.5 s instead of 2 s. A SERVFAIL is sent within milliseconds, so it still arrives.
+- **New support-bundle counters,** to identify the source next round:
+  - `udpAssociations`, plus `udpAssociationsWhileBlocked`
+  - `udpAssociationsOpen` and `udpAssociationsPeak`
+  - `dnsKillSwitchAnswers` (kill-switch SERVFAILs only)
+  - `udpNonDnsDropped` (datagrams to ports other than 53, such as QUIC, that were dropped)
+- **`dns` check:** the NXDOMAIN check now uses `.invalid`.
+
+## Round 8b: what to run
+
+1. Quit SwiftSshVPN, then:
+   ```
+   git pull
+   ./build-app.sh
+   open build/SwiftSshVPN.app
+   ```
+   The build should end with the new commit. No password prompt is expected.
+2. Choose **Recommended**, click **Connect**, then:
+   ```
+   Scripts/mac-validate.sh dns
+   sudo -v
+   Scripts/mac-validate.sh soak 60
+   ```
+3. During the soak, switch between home Wi-Fi and the hotspot at least 4 times, while a browser has several tabs open.
+4. Export a support bundle before you disconnect, then click **Disconnect** and run `Scripts/mac-validate.sh cleanup`.
+
+Expected:
+- **`dns`:** every check passes, including NXDOMAIN.
+- **hev's sockets:** no sample above about 1,000 UDP sockets.
+- **The new counters:** `udpAssociationsWhileBlocked` against `dnsKillSwitchAnswers` and `udpNonDnsDropped` shows what opens associations under the kill switch.
+
+Put the files in `test_results/round8b/`, as for round 8.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
 |---|---|---|---|---|
-| | (this branch) | Round 8: DNS checks, soak, build commit | Not yet run | |
+| 2026-12-05 | `92f18b0` | DNS checks, soak, build commit (round 8) | Passed, one finding | The six checks of the new DNS behaviour passed; the NXDOMAIN check failed because example.com no longer returns NXDOMAIN (script fixed). 2 of 2,270 replies truncated. Build commit shown everywhere. hev reached 1,894 UDP 2 s into a kill-switch window. |
+| | (this branch) | Round 8b: kill-switch association lifetime 0.5 s, association counters | Not yet run | |

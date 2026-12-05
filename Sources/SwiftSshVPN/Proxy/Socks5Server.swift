@@ -276,11 +276,15 @@ final class Socks5Server: @unchecked Sendable {
         relaysNonDnsUdp ? 120 : 10
     }
 
-    /// While the kill switch blocks, every DNS query is answered with SERVFAIL as it arrives,
-    /// so an association opened then has nothing to wait for. Round 7 on the Mac: at the end
-    /// of a 28 s reconnect under the kill switch, hev held 1,696 UDP sockets, most of them
-    /// associations of DNS retries that had been answered long before.
-    static let killSwitchUdpAssociationLifetime: TimeInterval = 2
+    /// While the kill switch blocks, every DNS query is answered with SERVFAIL as it arrives and
+    /// other UDP is dropped, so an association opened then has nothing to wait for.
+    /// - Round 7: at the end of a 28 s reconnect under the kill switch, hev held 1,696 UDP
+    ///   sockets, most of them associations of DNS retries answered long before. The lifetime
+    ///   went from 10 s to 2 s.
+    /// - Round 8: 2 s after the kill switch engaged (and closed every open association), hev
+    ///   again held 1,894 UDP sockets, so new associations were arriving at hundreds a second.
+    ///   Half a second still leaves a SERVFAIL, sent within milliseconds, time to arrive.
+    static let killSwitchUdpAssociationLifetime: TimeInterval = 0.5
 
     static func udpAssociationLifetime(base: TimeInterval, killSwitchBlocking: Bool) -> TimeInterval {
         killSwitchBlocking ? min(base, killSwitchUdpAssociationLifetime) : base
@@ -427,6 +431,8 @@ final class Socks5Server: @unchecked Sendable {
                     from: clientAddr,
                     addrLen: addrLen
                 )
+            } else {
+                metricsCollector?.recordUdpNonDnsDropped()
             }
             return
         }
@@ -437,6 +443,7 @@ final class Socks5Server: @unchecked Sendable {
 
         if isKillSwitchBlocking() {
             metricsCollector?.recordDnsPolicyBlock()
+            metricsCollector?.recordDnsKillSwitchAnswer()
             sendDnsError(rcode: 2, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
             return
         }
@@ -1916,6 +1923,8 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private let onClose: (Socks5TcpConnection, Bool) -> Void
 
     private var phase: Phase = .greeting
+    /// This connection is a UDP association counted in the metrics; uncounted when it closes.
+    private var countsAsUdpAssociation = false
     private var rxBuffer: [UInt8] = []
     private var countedAsActiveTcp = false
     private var clientReadEOF = false
@@ -2069,6 +2078,9 @@ private final class Socks5TcpConnection: @unchecked Sendable {
         guard command == 1 else {
             if command == 3 {
                 phase = .udpControl
+                let blocked = isKillSwitchBlocking()
+                metricsCollector?.recordUdpAssociationOpened(whileBlocked: blocked)
+                countsAsUdpAssociation = true
                 let reply: [UInt8] = [5, 0, 0, 1, 127, 0, 0, 1, UInt8(udpRelayPort >> 8), UInt8(udpRelayPort & 255)]
                 if !clientStream.writeBytes(reply) {
                     closeOnQueue()
@@ -2078,7 +2090,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                 // `Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp:)`.
                 let lifetime = Socks5Server.udpAssociationLifetime(
                     base: udpAssociationLifetime,
-                    killSwitchBlocking: isKillSwitchBlocking()
+                    killSwitchBlocking: blocked
                 )
                 queue.asyncAfter(deadline: .now() + lifetime) { [weak self] in
                     guard let self, self.phase == .udpControl else { return }
@@ -2395,6 +2407,10 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private func closeOnQueue() {
         guard phase != .closed else { return }
         phase = .closed
+        if countsAsUdpAssociation {
+            countsAsUdpAssociation = false
+            metricsCollector?.recordUdpAssociationClosed()
+        }
         if let pool = openSshPool,
            let upPort = openSshRelayPort,
            relaySentAnyByte,
