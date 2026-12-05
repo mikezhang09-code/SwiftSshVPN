@@ -213,15 +213,18 @@ private final class ForwardConnection: @unchecked Sendable {
     }
 
     /// Dials the forward's target through a pool worker, retrying once on a different worker when
-    /// the first cannot establish the upstream connection. No flow lease is taken until the dial
-    /// succeeds, so failure paths cannot leak worker load.
+    /// the first cannot establish the upstream connection. The flow lease is taken when the dial
+    /// starts, so a dial in progress counts as load; every failure path ends it.
     private func dialThroughPool(pool: OpenSshPortPool, excluding: UInt16?, isRetry: Bool) {
         guard !closed else { return }
-        guard let upPort = pool.nextPort(excluding: excluding) else {
+        guard let worker = pool.nextWorker(excluding: excluding) else {
             transport.log("[PF -L :\(localPort)] no tunnel worker available")
             closeOnQueue()
             return
         }
+        let upPort = worker.port
+        flowLease?.end()
+        flowLease = pool.beginFlow(on: worker)
 
         dialStream = Socks5Dialer.dialPosix(
             to: remoteHost,
@@ -237,8 +240,7 @@ private final class ForwardConnection: @unchecked Sendable {
             }
             switch result {
             case .success(let (upstream, leftover)):
-                pool.recordDialSuccess(on: upPort)
-                self.flowLease = pool.beginFlow(on: upPort)
+                pool.recordDialSuccess(on: upPort, generation: worker.generation)
                 if !leftover.isEmpty {
                     self.onTraffic(0, UInt64(leftover.count))
                     guard self.clientStream.writeData(leftover) else {
@@ -251,7 +253,9 @@ private final class ForwardConnection: @unchecked Sendable {
                     client: self.clientStream,
                     upstream: upstream,
                     onBytes: { [weak self] tx, rx in
-                        self?.onTraffic(UInt64(tx), UInt64(rx))
+                        guard let self else { return }
+                        if rx > 0 { self.flowLease?.noteUpstreamBytes() }
+                        self.onTraffic(UInt64(tx), UInt64(rx))
                     },
                     onClose: { [weak self] in
                         self?.closeOnQueue()
@@ -261,7 +265,9 @@ private final class ForwardConnection: @unchecked Sendable {
                 posixRelay.start()
 
             case .failure(let err):
-                let failureKind = pool.recordDialFailure(on: upPort, error: err)
+                self.flowLease?.end()
+                self.flowLease = nil
+                let failureKind = pool.recordDialFailure(on: upPort, error: err, generation: worker.generation)
                 if !isRetry, pool.count > 1, failureKind.shouldRetryAlternateWorker {
                     self.transport.log("[PF -L :\(self.localPort)] worker :\(upPort) failed (\(err.localizedDescription)); retrying on another worker")
                     self.dialThroughPool(pool: pool, excluding: upPort, isRetry: true)

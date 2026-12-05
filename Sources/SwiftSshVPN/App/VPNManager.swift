@@ -1410,14 +1410,25 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             // they close as soon as their own streams finish even while new traffic flows.
             let retiredPorts = uniqueRetired.map(\.socksPort)
             let pool = self.openSshPool
+            let drainStarted = Date()
             self.supervisor.retireWorkers(
                 uniqueRetired,
                 activeFlowCount: { pool?.activeFlowCount(onPorts: retiredPorts) ?? 0 },
-                graceSeconds: graceSeconds
-            ) { [weak self] remaining in
-                if remaining > 0 {
-                    self?.metricsCollector.addFlowsClosedOnRefresh(UInt64(remaining))
+                graceSeconds: graceSeconds,
+                maxDrainSeconds: Self.retiredWorkerMaxDrainSeconds,
+                stillCarryingTraffic: {
+                    pool?.hasRecentActivity(onPorts: retiredPorts, withinSeconds: Self.retiredWorkerActivityWindowSeconds) ?? false
                 }
+            ) { [weak self] remaining in
+                guard let self else { return }
+                let seconds = Date().timeIntervalSince(drainStarted)
+                if remaining > 0 {
+                    self.metricsCollector.addFlowsClosedOnRefresh(UInt64(remaining))
+                }
+                if seconds > graceSeconds + 0.5 {
+                    self.appendLog(String(format: "[ssh] retired workers drained for %.1f s while their flows still received data (%d flow(s) left)", seconds, remaining))
+                }
+                self.recordEvent(category: .pool, eventName: "pool_retired_drained", reasonCode: reason, detail: String(format: "seconds=%.1f remaining=%d", seconds, remaining))
             }
             self.recordEvent(category: .pool, eventName: "pool_refresh_swapped", reasonCode: reason, detail: "fresh=\(installed.accepted.count) retired=\(uniqueRetired.count)")
             if ownsEpisode { self.endRecoveryEpisode("refreshed") }
@@ -1433,6 +1444,17 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// started in that time held one of hev's slots, which filled the table once. The
     /// retries end before the liveness probes would escalate anyway.
     nonisolated static let freshWorkerRetryDelays: [TimeInterval] = [2, 3, 4]
+
+    /// The longest a retired worker is kept for flows that still receive data after a pool
+    /// refresh (plan N7). Before Sprint 10 every retired worker was closed after 0.4 s (1.5 s
+    /// after sleep), cutting downloads that were working, as when a refresh follows a failed
+    /// probe while the old path still carries traffic. A worker whose path died receives nothing
+    /// and is still closed after the grace.
+    nonisolated static let retiredWorkerMaxDrainSeconds: TimeInterval = 15
+
+    /// A retired worker counts as still carrying traffic if one of its flows received bytes
+    /// this recently. Each flow reports at most twice a second.
+    nonisolated static let retiredWorkerActivityWindowSeconds: TimeInterval = 1.0
 
     /// The delay before retry number `retry + 1`, or nil when the failure is not a local
     /// network fault or the retries are used up.
@@ -1547,8 +1569,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     self.recordStalePoolProbe()
                     return
                 }
-                guard let workerPort = pool.nextPort() else { break }
-                let workerGeneration = pool.generation(of: workerPort)
+                guard let worker = pool.nextWorker() else { break }
+                let workerPort = worker.port
+                let workerGeneration: UInt64? = worker.generation
                 do {
                     let (conn, _) = try await Socks5Dialer.openStream(
                         to: host,

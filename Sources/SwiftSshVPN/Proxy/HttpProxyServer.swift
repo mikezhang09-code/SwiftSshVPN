@@ -414,10 +414,14 @@ private final class HttpProxyConnection: @unchecked Sendable {
         initialPayload: Data,
         excluding: UInt16? = nil
     ) {
-        guard phase == .dialing, !isKillSwitchBlocking(), let upPort = pool.nextPort(excluding: excluding) else {
+        guard phase == .dialing, !isKillSwitchBlocking(), let worker = pool.nextWorker(excluding: excluding) else {
             sendHttpErrorAndClose("503 Service Unavailable")
             return
         }
+        let upPort = worker.port
+        // The lease counts the dial in progress as load on this worker.
+        flowLease?.end()
+        flowLease = pool.beginFlow(on: worker)
 
         dialStream = Socks5Dialer.dialPosix(
             to: host,
@@ -436,8 +440,7 @@ private final class HttpProxyConnection: @unchecked Sendable {
             switch result {
             case .success(let (upstream, upstreamLeftover)):
                 self.phase = .relaying
-                pool.recordDialSuccess(on: upPort)
-                self.flowLease = pool.beginFlow(on: upPort)
+                pool.recordDialSuccess(on: upPort, generation: worker.generation)
 
                 if isConnect {
                     let ok = Data("HTTP/1.1 200 Connection Established\r\nProxy-Agent: SwiftSshVPN\r\n\r\n".utf8)
@@ -468,7 +471,9 @@ private final class HttpProxyConnection: @unchecked Sendable {
                     client: self.clientStream,
                     upstream: upstream,
                     onBytes: { [weak self] sent, received in
-                        self?.onTraffic(UInt64(sent), UInt64(received))
+                        guard let self else { return }
+                        if received > 0 { self.flowLease?.noteUpstreamBytes() }
+                        self.onTraffic(UInt64(sent), UInt64(received))
                     },
                     onClose: { [weak self] in
                         self?.closeOnQueue()
@@ -478,7 +483,9 @@ private final class HttpProxyConnection: @unchecked Sendable {
                 posixRelay.start()
 
             case .failure(let err):
-                let failureKind = pool.recordDialFailure(on: upPort, error: err)
+                self.flowLease?.end()
+                self.flowLease = nil
+                let failureKind = pool.recordDialFailure(on: upPort, error: err, generation: worker.generation)
                 if attempt == 0 && pool.count > 1 && failureKind.shouldRetryAlternateWorker {
                     self.dialOpenSshPool(
                         host: host,
