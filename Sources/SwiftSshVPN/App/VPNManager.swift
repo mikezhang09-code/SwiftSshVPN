@@ -404,7 +404,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         bytesReceived = 0
         activeConnections = 0
         recordEvent(category: .control, eventName: "connect_start", reasonCode: "user_connect", detail: "\(profile.proxyMode.rawValue) \(profile.hostname):\(profile.port)")
-        appendLog("Starting \(profile.proxyMode.rawValue) for \(profile.username)@\(profile.hostname):\(profile.port)")
+        appendLog("Starting \(profile.proxyMode.rawValue) for \(profile.username)@\(profile.hostname):\(profile.port) (build \(BuildInfo.commit))")
 
         if let direct = directOpenSshCandidate(for: profile) {
             Task { @MainActor in

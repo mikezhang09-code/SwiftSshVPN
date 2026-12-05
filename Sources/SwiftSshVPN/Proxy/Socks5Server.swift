@@ -88,7 +88,7 @@ final class Socks5Server: @unchecked Sendable {
     private let lock = NSLock()
     private let ipv6Capability = IPv6CapabilityTracker()
     private let dnsServers: [String]
-    private let dnsCache = DnsResponseCache(defaultTtlSeconds: 300)
+    private let dnsCache = DnsResponseCache()
     private let dnsPending: DnsPendingQueries
     private let dnsQueryDeadline: TimeInterval
     private let resolverHealth: DnsResolverHealthTracker
@@ -276,11 +276,15 @@ final class Socks5Server: @unchecked Sendable {
         relaysNonDnsUdp ? 120 : 10
     }
 
-    /// While the kill switch blocks, every DNS query is answered with SERVFAIL as it arrives,
-    /// so an association opened then has nothing to wait for. Round 7 on the Mac: at the end
-    /// of a 28 s reconnect under the kill switch, hev held 1,696 UDP sockets, most of them
-    /// associations of DNS retries that had been answered long before.
-    static let killSwitchUdpAssociationLifetime: TimeInterval = 2
+    /// While the kill switch blocks, every DNS query is answered with SERVFAIL as it arrives and
+    /// other UDP is dropped, so an association opened then has nothing to wait for.
+    /// - Round 7: at the end of a 28 s reconnect under the kill switch, hev held 1,696 UDP
+    ///   sockets, most of them associations of DNS retries answered long before. The lifetime
+    ///   went from 10 s to 2 s.
+    /// - Round 8: 2 s after the kill switch engaged (and closed every open association), hev
+    ///   again held 1,894 UDP sockets, so new associations were arriving at hundreds a second.
+    ///   Half a second still leaves a SERVFAIL, sent within milliseconds, time to arrive.
+    static let killSwitchUdpAssociationLifetime: TimeInterval = 0.5
 
     static func udpAssociationLifetime(base: TimeInterval, killSwitchBlocking: Bool) -> TimeInterval {
         killSwitchBlocking ? min(base, killSwitchUdpAssociationLifetime) : base
@@ -427,6 +431,8 @@ final class Socks5Server: @unchecked Sendable {
                     from: clientAddr,
                     addrLen: addrLen
                 )
+            } else {
+                metricsCollector?.recordUdpNonDnsDropped()
             }
             return
         }
@@ -437,6 +443,7 @@ final class Socks5Server: @unchecked Sendable {
 
         if isKillSwitchBlocking() {
             metricsCollector?.recordDnsPolicyBlock()
+            metricsCollector?.recordDnsKillSwitchAnswer()
             sendDnsError(rcode: 2, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
             return
         }
@@ -449,10 +456,7 @@ final class Socks5Server: @unchecked Sendable {
 
         if let cached = dnsCache.lookup(query: dnsQuery) {
             metricsCollector?.recordDnsQuery(cacheHit: true)
-            var datagram = Data(capacity: header.count + cached.count)
-            datagram.append(header)
-            datagram.append(cached)
-            sendUdpDatagram(datagram, to: clientAddr, addrLen: addrLen)
+            sendDnsReply(cached, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
             return
         }
 
@@ -473,10 +477,7 @@ final class Socks5Server: @unchecked Sendable {
                 reply[0] = dnsQuery[0]
                 reply[1] = dnsQuery[1]
             }
-            var datagram = Data(capacity: header.count + reply.count)
-            datagram.append(header)
-            datagram.append(reply)
-            self.sendUdpDatagram(datagram, to: clientAddr, addrLen: addrLen)
+            self.sendDnsReply(reply, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
         }
 
         switch joined {
@@ -501,6 +502,19 @@ final class Socks5Server: @unchecked Sendable {
         case .invalid:
             return
         }
+    }
+
+    /// Sends an upstream answer to one client, truncated to the client's UDP limit.
+    private func sendDnsReply(_ reply: Data, for query: Data, header: Data, to addr: sockaddr_storage, addrLen: socklen_t) {
+        let fitted = DnsResponseCache.fittedForUdp(reply, query: query)
+        if fitted.truncated {
+            metricsCollector?.recordDnsTruncatedReply()
+            logTrace("[DNS] reply of \(reply.count)B is over the client's \(DnsResponseCache.udpPayloadLimit(forQuery: query))B limit; sent truncated so it asks again over TCP")
+        }
+        var datagram = Data(capacity: header.count + fitted.reply.count)
+        datagram.append(header)
+        datagram.append(fitted.reply)
+        sendUdpDatagram(datagram, to: addr, addrLen: addrLen)
     }
 
     /// Answers `query` with an empty reply carrying `rcode` (2 = SERVFAIL, 0 = no records).
@@ -1360,6 +1374,16 @@ private final class DnsTcpConnection: @unchecked Sendable {
 
 // MARK: - DNS Cache & Coalescing
 
+/// Caches upstream answers for the UDP DNS forwarder.
+///
+/// How long an answer is kept follows the answer itself (RFC 1035, RFC 2308):
+/// - a positive answer for its smallest record TTL, up to `maxPositiveTtl`; TTL 0 is not cached
+/// - a negative answer (NXDOMAIN, or NOERROR with no records) for the SOA's negative TTL, up to
+///   `maxNegativeTtl`, or `negativeTtlWithoutSoa` when it carries no SOA
+/// - nothing else (SERVFAIL, REFUSED, truncated replies)
+///
+/// Entries are keyed by `cacheKey(from:)`: the question plus the query flags and EDNS options
+/// that change the answer, so a DNSSEC (DO) query never gets a reply meant for a plain one.
 final class DnsResponseCache: @unchecked Sendable {
     private struct Entry {
         let response: Data
@@ -1368,17 +1392,22 @@ final class DnsResponseCache: @unchecked Sendable {
         var lastAccess: Date
     }
 
-    private let defaultTtl: TimeInterval
+    static let maxPositiveTtl: TimeInterval = 3600
+    static let maxNegativeTtl: TimeInterval = 300
+    static let negativeTtlWithoutSoa: TimeInterval = 5
+    /// The UDP reply limit for a client that does not use EDNS (RFC 1035 4.2.1).
+    static let classicUdpPayloadLimit = 512
+
     private let maxEntries = 2048
     private let lock = NSLock()
     private var entries: [Data: Entry] = [:]
 
-    init(defaultTtlSeconds: TimeInterval) {
-        self.defaultTtl = defaultTtlSeconds
-    }
+    init() {}
+
+    var count: Int { lock.withLock { entries.count } }
 
     func lookup(query: Data, now: Date = Date()) -> Data? {
-        guard let key = DnsResponseCache.questionKey(from: query), query.count >= 2 else { return nil }
+        guard let key = DnsResponseCache.cacheKey(from: query), query.count >= 2 else { return nil }
         let hit = lock.withLock { () -> (Data, Date)? in
             guard var entry = entries[key] else { return nil }
             if entry.expiresAt <= now {
@@ -1398,17 +1427,9 @@ final class DnsResponseCache: @unchecked Sendable {
     }
 
     func store(query: Data, response: Data, now: Date = Date()) {
-        let rcode = response.count >= 12 ? Int(response[3] & 0x0f) : 0xff
-        guard rcode == 0 || rcode == 3, let key = DnsResponseCache.questionKey(from: query) else { return }
-
-        let ttl: TimeInterval
-        if rcode == 3 {
-            ttl = 15
-        } else if let parsedTtl = DnsResponseCache.minimumAnswerTTL(from: response) {
-            ttl = max(5, min(3600, TimeInterval(parsedTtl)))
-        } else {
-            ttl = defaultTtl
-        }
+        guard let key = DnsResponseCache.cacheKey(from: query),
+              let ttl = DnsResponseCache.cacheLifetime(for: response),
+              ttl > 0 else { return }
 
         lock.withLock {
             if entries.count >= maxEntries {
@@ -1470,6 +1491,177 @@ final class DnsResponseCache: @unchecked Sendable {
             offset = nextRR
         }
         return out
+    }
+
+    /// How long `response` may be cached, or nil when it must not be.
+    static func cacheLifetime(for response: Data) -> TimeInterval? {
+        guard response.count >= 12 else { return nil }
+        // TC: the upstream reply is incomplete.
+        if response[2] & 0x02 != 0 { return nil }
+        let rcode = response[3] & 0x0f
+        let anCount = Int(response[6]) << 8 | Int(response[7])
+        switch rcode {
+        case 0 where anCount > 0:
+            guard let ttl = minimumAnswerTTL(from: response) else { return nil }
+            return min(maxPositiveTtl, TimeInterval(ttl))
+        case 0, 3:
+            guard let ttl = negativeTTL(from: response) else { return negativeTtlWithoutSoa }
+            return min(maxNegativeTtl, TimeInterval(ttl))
+        default:
+            return nil
+        }
+    }
+
+    /// RFC 2181 8: a TTL with the top bit set is treated as zero.
+    private static func sanitizedTTL(_ ttl: UInt32) -> UInt32 {
+        ttl & 0x8000_0000 != 0 ? 0 : ttl
+    }
+
+    /// The negative-caching TTL of a negative answer (RFC 2308 5): the smaller of the SOA
+    /// record's TTL and its MINIMUM field. Nil when the authority section has no readable SOA.
+    static func negativeTTL(from response: Data) -> UInt32? {
+        guard response.count >= 12 else { return nil }
+        let qdCount = Int(response[4]) << 8 | Int(response[5])
+        let anCount = Int(response[6]) << 8 | Int(response[7])
+        let nsCount = Int(response[8]) << 8 | Int(response[9])
+        guard nsCount > 0 else { return nil }
+        var offset = 12
+        for _ in 0..<qdCount {
+            guard let next = skipDnsName(in: response, startingAt: offset), next + 4 <= response.count else {
+                return nil
+            }
+            offset = next + 4
+        }
+        for index in 0..<min(anCount + nsCount, 64) {
+            guard let nameEnd = skipDnsName(in: response, startingAt: offset), nameEnd + 10 <= response.count else {
+                return nil
+            }
+            let rrType = UInt16(response[nameEnd]) << 8 | UInt16(response[nameEnd + 1])
+            let rdLength = Int(response[nameEnd + 8]) << 8 | Int(response[nameEnd + 9])
+            let rdStart = nameEnd + 10
+            let nextRR = rdStart + rdLength
+            guard nextRR <= response.count else { return nil }
+            if index >= anCount, rrType == 6 {
+                let rrTtl = readUInt32(response, at: nameEnd + 4)
+                guard let mnameEnd = skipDnsName(in: response, startingAt: rdStart),
+                      let rnameEnd = skipDnsName(in: response, startingAt: mnameEnd),
+                      rnameEnd + 20 <= nextRR else { return nil }
+                let minimum = readUInt32(response, at: rnameEnd + 16)
+                return sanitizedTTL(min(rrTtl, minimum))
+            }
+            offset = nextRR
+        }
+        return nil
+    }
+
+    private static func readUInt32(_ data: Data, at index: Int) -> UInt32 {
+        UInt32(data[index]) << 24 | UInt32(data[index + 1]) << 16 | UInt32(data[index + 2]) << 8 | UInt32(data[index + 3])
+    }
+
+    /// A query's EDNS(0) OPT record (RFC 6891).
+    struct Edns: Equatable {
+        /// The largest UDP reply the client accepts.
+        let udpPayloadSize: Int
+        /// The DNSSEC OK bit: the client wants signatures in the reply.
+        let dnssecOK: Bool
+        /// The record's options (client subnet, cookie, padding, ...), as sent.
+        let options: Data
+        /// The whole OPT record, as sent.
+        let record: Data
+    }
+
+    /// The OPT record in the additional section of `packet`, or nil when it has none.
+    static func edns(from packet: Data) -> Edns? {
+        guard packet.count >= 12 else { return nil }
+        let qdCount = Int(packet[4]) << 8 | Int(packet[5])
+        let anCount = Int(packet[6]) << 8 | Int(packet[7])
+        let nsCount = Int(packet[8]) << 8 | Int(packet[9])
+        let arCount = Int(packet[10]) << 8 | Int(packet[11])
+        guard arCount > 0 else { return nil }
+        var offset = 12
+        for _ in 0..<qdCount {
+            guard let next = skipDnsName(in: packet, startingAt: offset), next + 4 <= packet.count else {
+                return nil
+            }
+            offset = next + 4
+        }
+        let total = anCount + nsCount + arCount
+        guard total <= 256 else { return nil }
+        for index in 0..<total {
+            guard let nameEnd = skipDnsName(in: packet, startingAt: offset), nameEnd + 10 <= packet.count else {
+                return nil
+            }
+            let rrType = UInt16(packet[nameEnd]) << 8 | UInt16(packet[nameEnd + 1])
+            let rdLength = Int(packet[nameEnd + 8]) << 8 | Int(packet[nameEnd + 9])
+            let nextRR = nameEnd + 10 + rdLength
+            guard nextRR <= packet.count else { return nil }
+            if index >= anCount + nsCount, rrType == 41 {
+                return Edns(
+                    // CLASS carries the UDP payload size.
+                    udpPayloadSize: Int(packet[nameEnd + 2]) << 8 | Int(packet[nameEnd + 3]),
+                    // TTL carries extended RCODE, version, then flags; DO is the top flag bit.
+                    dnssecOK: packet[nameEnd + 6] & 0x80 != 0,
+                    options: Data(packet[(nameEnd + 10)..<nextRR]),
+                    record: Data(packet[offset..<nextRR])
+                )
+            }
+            offset = nextRR
+        }
+        return nil
+    }
+
+    /// The key for caching and coalescing: the question (`questionKey`) plus everything in the
+    /// query that changes the answer. That is the RD, AD and CD flags, whether EDNS is used, the
+    /// DO bit and the EDNS options (a client subnet or cookie makes a reply specific to the
+    /// asker). The transaction ID and the UDP size are left out: the size only decides
+    /// truncation, which `fittedForUdp` applies per client.
+    static func cacheKey(from query: Data) -> Data? {
+        guard var key = questionKey(from: query) else { return nil }
+        key.append(query[2] & 0x01)          // RD
+        key.append(query[3] & 0x30)          // AD, CD
+        if let edns = edns(from: query) {
+            key.append(edns.dnssecOK ? 0x03 : 0x01)
+            key.append(edns.options)
+        } else {
+            key.append(0x00)
+        }
+        return key
+    }
+
+    /// The largest UDP reply `query`'s sender accepts: its EDNS size, never below 512, or 512
+    /// without EDNS.
+    static func udpPayloadLimit(forQuery query: Data) -> Int {
+        guard let edns = edns(from: query) else { return classicUdpPayloadLimit }
+        return max(classicUdpPayloadLimit, edns.udpPayloadSize)
+    }
+
+    /// `reply` as it may be sent over UDP to the sender of `query`. A reply over the sender's
+    /// limit becomes its header and question with TC set (plus the reply's OPT record when that
+    /// still fits), which tells the client to ask again over TCP (RFC 1035 4.2.1, RFC 6891 7).
+    static func fittedForUdp(_ reply: Data, query: Data) -> (reply: Data, truncated: Bool) {
+        let limit = udpPayloadLimit(forQuery: query)
+        guard reply.count > limit else { return (reply, false) }
+
+        if reply.count >= 12,
+           Int(reply[4]) << 8 | Int(reply[5]) == 1,
+           let qnameEnd = skipDnsName(in: reply, startingAt: 12),
+           qnameEnd + 4 <= reply.count {
+            var out = Data(reply[0..<12])
+            out[2] |= 0x02                      // TC
+            out[6] = 0; out[7] = 0               // ANCOUNT
+            out[8] = 0; out[9] = 0               // NSCOUNT
+            out[10] = 0; out[11] = 0             // ARCOUNT
+            out.append(reply[12..<(qnameEnd + 4)])
+            if let opt = edns(from: reply)?.record, out.count + opt.count <= limit {
+                out.append(opt)
+                out[11] = 1
+            }
+            return (out, true)
+        }
+        // An oversized reply we cannot read: an empty truncated answer to the query.
+        guard var out = buildErrorResponse(from: query, rcode: 0) else { return (Data(), true) }
+        out[2] |= 0x02
+        return (out, true)
     }
 
     /// Extracts an ASCII-lowercased DNS question key (QNAME + QTYPE + QCLASS).
@@ -1571,7 +1763,8 @@ final class DnsResponseCache: @unchecked Sendable {
             let rdLength = Int(response[nameEnd + 8]) << 8 | Int(response[nameEnd + 9])
             let nextRR = nameEnd + 10 + rdLength
             guard nextRR <= response.count else { break }
-            minTtl = minTtl.map { min($0, ttl) } ?? ttl
+            let usable = sanitizedTTL(ttl)
+            minTtl = minTtl.map { min($0, usable) } ?? usable
             offset = nextRR
         }
         return minTtl
@@ -1622,7 +1815,7 @@ final class DnsPendingQueries: @unchecked Sendable {
     }
 
     func join(query: Data, onResolved: @escaping (Data?) -> Void) -> JoinResult {
-        guard let key = DnsResponseCache.questionKey(from: query) else { return .invalid }
+        guard let key = DnsResponseCache.cacheKey(from: query) else { return .invalid }
         return lock.withLock {
             if var entry = pending[key] {
                 guard entry.waiters.count < maxWaitersPerQuestion else { return .overloaded }
@@ -1640,7 +1833,7 @@ final class DnsPendingQueries: @unchecked Sendable {
 
     /// Hands an answer to everyone waiting on its question, whichever forward produced it.
     func resolve(query: Data, response: Data) {
-        guard let key = DnsResponseCache.questionKey(from: query) else { return }
+        guard let key = DnsResponseCache.cacheKey(from: query) else { return }
         let callbacks = lock.withLock { pending.removeValue(forKey: key)?.waiters ?? [] }
         for cb in callbacks {
             cb(response)
@@ -1651,7 +1844,7 @@ final class DnsPendingQueries: @unchecked Sendable {
     /// zero when the question was already answered or belongs to a newer forward.
     @discardableResult
     func fail(query: Data, token: UInt64) -> Int {
-        guard let key = DnsResponseCache.questionKey(from: query) else { return 0 }
+        guard let key = DnsResponseCache.cacheKey(from: query) else { return 0 }
         let callbacks: [(Data?) -> Void] = lock.withLock {
             guard let entry = pending[key], entry.token == token else { return [] }
             pending.removeValue(forKey: key)
@@ -1730,6 +1923,8 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private let onClose: (Socks5TcpConnection, Bool) -> Void
 
     private var phase: Phase = .greeting
+    /// This connection is a UDP association counted in the metrics; uncounted when it closes.
+    private var countsAsUdpAssociation = false
     private var rxBuffer: [UInt8] = []
     private var countedAsActiveTcp = false
     private var clientReadEOF = false
@@ -1883,6 +2078,9 @@ private final class Socks5TcpConnection: @unchecked Sendable {
         guard command == 1 else {
             if command == 3 {
                 phase = .udpControl
+                let blocked = isKillSwitchBlocking()
+                metricsCollector?.recordUdpAssociationOpened(whileBlocked: blocked)
+                countsAsUdpAssociation = true
                 let reply: [UInt8] = [5, 0, 0, 1, 127, 0, 0, 1, UInt8(udpRelayPort >> 8), UInt8(udpRelayPort & 255)]
                 if !clientStream.writeBytes(reply) {
                     closeOnQueue()
@@ -1892,7 +2090,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                 // `Socks5Server.defaultUdpAssociationLifetime(relaysNonDnsUdp:)`.
                 let lifetime = Socks5Server.udpAssociationLifetime(
                     base: udpAssociationLifetime,
-                    killSwitchBlocking: isKillSwitchBlocking()
+                    killSwitchBlocking: blocked
                 )
                 queue.asyncAfter(deadline: .now() + lifetime) { [weak self] in
                     guard let self, self.phase == .udpControl else { return }
@@ -2209,6 +2407,10 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private func closeOnQueue() {
         guard phase != .closed else { return }
         phase = .closed
+        if countsAsUdpAssociation {
+            countsAsUdpAssociation = false
+            metricsCollector?.recordUdpAssociationClosed()
+        }
         if let pool = openSshPool,
            let upPort = openSshRelayPort,
            relaySentAnyByte,

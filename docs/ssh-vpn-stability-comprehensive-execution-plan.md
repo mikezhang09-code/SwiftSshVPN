@@ -99,6 +99,18 @@ Only if DNS-only outages return:
 
 ### N5 — P2: DNS cache correctness
 
+**Implemented on PR #14 (Sprint 7) ([sprint7-mac-validation.md](sprint7-mac-validation.md)). Round 8: the DNS changes worked, and only 2 of 2,270 replies needed truncation. hev reached 1,894 UDP sockets 2 s into a kill-switch window, so associations opened under the kill switch now close after 0.5 s, and new counters record what opens them.**
+
+**Round 8b: N5 done; the counters found a DNS retry loop.**
+- Under the kill switch, each immediate SERVFAIL is followed at once by a retry from a new port, and each retry is a new hev session. That came to 9,188 associations for 9,210 SERVFAILs, about 100 a second.
+- `udpAssociationsPeak` reached 865 (about 1,730 of hev's 2,046 UDP sockets).
+- Next: end each association once its answer is sent, using a relay port per association (see N4), or stop answering at once under the kill switch.
+- TTL 0 is not cached. Negative answers use the SOA's negative TTL, capped at 5 min, or 5 s without an SOA.
+- The cache and coalescing key includes RD, AD, CD, EDNS presence, DO and the EDNS options.
+- Replies over the client's UDP size are sent truncated with TC set, and counted as `dnsTruncatedReplies`.
+
+The review findings that led to it:
+
 `DnsResponseCache.store`:
 - raises a zero TTL to 5 s
 - keeps NXDOMAIN for a fixed 15 s
