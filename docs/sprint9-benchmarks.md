@@ -29,7 +29,7 @@ Sprint 9 implements N6 of the [execution plan](ssh-vpn-stability-comprehensive-e
 
 ## What to run
 
-The default target is Cloudflare's speed test (`https://speed.cloudflare.com/__down?bytes=25000000`). Do not use the VPS's own address as the target: Full VPN routes it outside the tunnel. If Cloudflare answers `429`, it is rate-limiting; wait a few minutes, or pass `--url` with another large download that sends a `Content-Length`.
+The default target is a 100 MB file on Vultr's Seoul looking-glass server, in the same data centre as the VPS, so the numbers measure the tunnel rather than the internet beyond the VPS. Bench1's first runs used Cloudflare's speed test, which answered `429` (rate-limited) to 32 parallel flows. Do not use the VPS's own address as the target: Full VPN routes it outside the tunnel. For a VPS elsewhere, pass `--url` with a large download near it that sends a `Content-Length`. If the first request gets `429`, the script waits 60 s and tries again, twice at most.
 
 1. Build and open the app from this branch:
    ```
@@ -59,11 +59,13 @@ If a command prints `FAIL  the first request failed`, follow the hint it prints.
 - **1, 2 and 4 workers.** This is the first setting to tune. Tune the TCP buffer and MTU only after it.
 - **Time to first byte at 32 flows.** It shows queueing in the app or the workers.
 
-## Bench1, first attempt
+## Bench1, first attempts
 
 The first attempt ran all 12 reports, on two hotspots with 1, 2 and 4 workers. Every request failed with `CERTIFICATE_VERIFY_FAILED`: the Python that ran the script had no CA certificates. No throughput was measured. The script now finds macOS's certificates itself, and stops after the first failed request instead of running every load.
 
-The reports did show one thing. The app averaged about 30% CPU in every run, even with a single flow making about two failed TLS handshakes a second. That is far more than that load explains. Sprint 11's `mac-validate.sh idle` should show whether the app costs this much while idle.
+The second attempt measured 1 worker on hotspot 2: 29 Mbps with 1 flow and 84 Mbps with 8. Cloudflare then answered `429` to most of the 32 flows, and the `socks` run that followed stopped at its first request for the same reason. The default target is now Vultr's Seoul file.
+
+The reports did show one thing. The app averaged about 30% CPU in every run: with a single flow making about two failed TLS handshakes a second, and also at 84 Mbps. A cost that does not follow the load is most likely not the data path. Sprint 11's `mac-validate.sh idle` should show whether the app costs this much while idle.
 
 ## Results
 

@@ -171,17 +171,76 @@ private final class DnsRelayClient {
     }
 
     private let fd: Int32
-    private let relayPort: UInt16
+    private let socksPort: UInt16
+    private var relayPort: UInt16 = 0
+    private var controlFd: Int32 = -1
     private let startedAt = Date()
 
-    init(relayPort: UInt16) {
-        self.relayPort = relayPort
+    /// Opens a UDP association on the SOCKS server at `socksPort`, as hev does, and keeps its
+    /// control connection open.
+    init(socksPort: UInt16) throws {
+        self.socksPort = socksPort
         fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
         var tv = timeval(tv_sec: 0, tv_usec: 100_000)
         Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        try associate()
     }
 
-    deinit { Darwin.close(fd) }
+    deinit {
+        Darwin.close(fd)
+        if controlFd >= 0 { Darwin.close(controlFd) }
+    }
+
+    /// Opens a new association, as hev does for a datagram after the last one ended.
+    func associate() throws {
+        if controlFd >= 0 { Darwin.close(controlFd) }
+        let ctrl = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        controlFd = ctrl
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = socksPort.bigEndian
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(ctrl, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else {
+            throw NSError(domain: "DnsRelayClient", code: 0, userInfo: [NSLocalizedDescriptionKey: "connect failed"])
+        }
+        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        Darwin.setsockopt(ctrl, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let greeting: [UInt8] = [0x05, 0x01, 0x00]
+        _ = Darwin.send(ctrl, greeting, greeting.count, 0)
+        var method = [UInt8](repeating: 0, count: 2)
+        guard Darwin.recv(ctrl, &method, 2, MSG_WAITALL) == 2, method == [0x05, 0x00] else {
+            throw NSError(domain: "DnsRelayClient", code: 1, userInfo: [NSLocalizedDescriptionKey: "SOCKS greeting failed"])
+        }
+        // hev's request names no address (0.0.0.0:0).
+        let request: [UInt8] = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+        _ = Darwin.send(ctrl, request, request.count, 0)
+        var reply = [UInt8](repeating: 0, count: 10)
+        guard Darwin.recv(ctrl, &reply, reply.count, MSG_WAITALL) == 10, reply[1] == 0x00 else {
+            throw NSError(domain: "DnsRelayClient", code: 2, userInfo: [NSLocalizedDescriptionKey: "UDP ASSOCIATE failed"])
+        }
+        relayPort = UInt16(reply[8]) << 8 | UInt16(reply[9])
+    }
+
+    /// Seconds until the server closed the association's control connection, or nil if it was
+    /// still open after `timeout`.
+    func controlClosed(within timeout: TimeInterval) -> TimeInterval? {
+        let start = Date()
+        var buf = [UInt8](repeating: 0, count: 16)
+        while Date().timeIntervalSince(start) < timeout {
+            var pfd = pollfd(fd: controlFd, events: Int16(POLLIN), revents: 0)
+            guard Darwin.poll(&pfd, 1, 50) > 0 else { continue }
+            if Darwin.recv(controlFd, &buf, buf.count, 0) <= 0 {
+                return Date().timeIntervalSince(start)
+            }
+        }
+        return nil
+    }
 
     static func query(txid: UInt16, name: String) -> Data {
         var packet = Data([UInt8(txid >> 8), UInt8(txid & 0xff), 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -245,53 +304,25 @@ final class DnsForwarderLimitTests: XCTestCase {
         return UInt16(bigEndian: bound.sin_port)
     }
 
-    /// Asks the server for a UDP association, as hev does, and returns the relay port it names.
-    private func udpRelayPort(socksPort: UInt16) throws -> UInt16 {
-        let ctrl = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-        defer { Darwin.close(ctrl) }
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        addr.sin_port = socksPort.bigEndian
-        let connected = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.connect(ctrl, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        XCTAssertEqual(connected, 0)
-        var tv = timeval(tv_sec: 3, tv_usec: 0)
-        Darwin.setsockopt(ctrl, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        let greeting: [UInt8] = [0x05, 0x01, 0x00]
-        _ = Darwin.send(ctrl, greeting, greeting.count, 0)
-        var method = [UInt8](repeating: 0, count: 2)
-        guard Darwin.recv(ctrl, &method, 2, MSG_WAITALL) == 2, method == [0x05, 0x00] else {
-            throw NSError(domain: "DnsForwarderLimitTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "SOCKS greeting failed"])
-        }
-        // hev's request names no address (0.0.0.0:0).
-        let request: [UInt8] = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
-        _ = Darwin.send(ctrl, request, request.count, 0)
-        var reply = [UInt8](repeating: 0, count: 10)
-        guard Darwin.recv(ctrl, &reply, reply.count, MSG_WAITALL) == 10, reply[1] == 0x00 else {
-            throw NSError(domain: "DnsForwarderLimitTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "UDP ASSOCIATE failed"])
-        }
-        return UInt16(reply[8]) << 8 | UInt16(reply[9])
-    }
-
+    /// `linger` nil keeps each association for its lifetime, so a test can send many queries
+    /// on one; the default is what the app uses.
     private func makeServer(
         workerPort: UInt16,
         deadline: TimeInterval,
-        pending: DnsPendingQueries = DnsPendingQueries()
+        pending: DnsPendingQueries = DnsPendingQueries(),
+        linger: TimeInterval? = nil,
+        metrics: RuntimeMetricsCollector? = nil
     ) throws -> (Socks5Server, DnsRelayClient) {
         let server = Socks5Server(
             port: try freeLoopbackPort(),
             transport: .openSsh(pool: OpenSshPortPool(ports: [workerPort]), log: { _ in }),
             dnsQueryDeadline: deadline,
-            dnsPending: pending
+            dnsPending: pending,
+            dnsAssociationLinger: linger,
+            metricsCollector: metrics
         )
         try server.start()
-        let relay = try udpRelayPort(socksPort: server.port)
-        return (server, DnsRelayClient(relayPort: relay))
+        return (server, try DnsRelayClient(socksPort: server.port))
     }
 
     // MARK: - Pending-question limits
@@ -432,10 +463,83 @@ final class DnsForwarderLimitTests: XCTestCase {
         XCTAssertEqual(replies.first?.rcode, 2)
         XCTAssertLessThan(replies.first?.after ?? 99, 2.0, "well before the 5 s deadline")
 
-        // While blocking, new queries are refused by policy without reaching the resolver.
+        // Engaging the kill switch ended the association; hev opens a new one for the next
+        // query. While blocking, queries are refused by policy without reaching the resolver,
+        // after `killSwitchDnsAnswerDelay`.
+        try client.associate()
+        let sentAt = Date()
         client.send(txid: 0x5556, name: "blocked.example")
-        let blocked = client.receive(count: 1, timeout: 1)
+        let blocked = client.receive(count: 1, timeout: 3)
         XCTAssertEqual(blocked.first?.rcode, 2)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(sentAt), Socks5Server.killSwitchDnsAnswerDelay - 0.1)
+        XCTAssertEqual(upstream.queryCount, 1)
+    }
+
+    // MARK: - Association lifecycle (round 8b)
+
+    /// Round 8b: hev opens one association per DNS query, and the server kept each for 10 s.
+    /// Each association now has its own relay socket and ends once its answer is out.
+    func testAssociationEndsOnceItsDnsAnswerIsSent() throws {
+        let upstream = try FakeSocksDnsUpstream(mode: .answer(after: 0.05))
+        defer { upstream.close() }
+        let metrics = RuntimeMetricsCollector()
+        let (server, client) = try makeServer(
+            workerPort: upstream.port,
+            deadline: 3,
+            linger: Socks5Server.defaultDnsAssociationLinger,
+            metrics: metrics
+        )
+        defer { server.stop() }
+
+        client.send(txid: 0x6001, name: "one.example")
+        let replies = client.receive(count: 1, timeout: 2)
+        XCTAssertEqual(replies.first?.txid, 0x6001)
+        XCTAssertEqual(replies.first?.rcode, 0)
+        XCTAssertEqual(replies.first?.answers, 1)
+
+        let closedAfter = client.controlClosed(within: 3)
+        XCTAssertNotNil(closedAfter, "the association must end once its answer is out, not after 10 s")
+        XCTAssertLessThan(closedAfter ?? 99, 1.5)
+        let snap = metrics.buildSnapshot(bytesSent: 0, bytesReceived: 0, workers: [])
+        XCTAssertEqual(snap.udpAssociationsEndedAfterAnswer, 1)
+        XCTAssertEqual(snap.udpAssociationsOpen, 0)
+    }
+
+    /// A second query on the same flow soon after the first (an AAAA after its A) keeps the
+    /// association open until it is answered too.
+    func testQueryDuringTheLingerKeepsTheAssociationOpen() throws {
+        let upstream = try FakeSocksDnsUpstream(mode: .answer(after: 0.05))
+        defer { upstream.close() }
+        let (server, client) = try makeServer(workerPort: upstream.port, deadline: 3, linger: 0.5)
+        defer { server.stop() }
+
+        client.send(txid: 0x6101, name: "a.example")
+        XCTAssertEqual(client.receive(count: 1, timeout: 2).first?.txid, 0x6101)
+        client.send(txid: 0x6102, name: "b.example")
+        let second = client.receive(count: 1, timeout: 2)
+        XCTAssertEqual(second.first?.txid, 0x6102, "the association was still open for the second query")
+        XCTAssertEqual(second.first?.answers, 1)
+        XCTAssertNotNil(client.controlClosed(within: 3), "and ends after the last answer")
+    }
+
+    /// Round 8b: answered SERVFAIL at once under the kill switch, clients asked again at once,
+    /// about 100 times a second. The answer now waits, and a query whose wait outlasts the
+    /// kill switch is forwarded instead.
+    func testKillSwitchAnswerWaitsAndIsForwardedIfTheKillSwitchLifts() throws {
+        let upstream = try FakeSocksDnsUpstream(mode: .answer(after: 0.05))
+        defer { upstream.close() }
+        let (server, client) = try makeServer(workerPort: upstream.port, deadline: 3)
+        defer { server.stop() }
+        server.setKillSwitchBlocking(true)
+        try client.associate()
+
+        client.send(txid: 0x6201, name: "lifted.example")
+        Thread.sleep(forTimeInterval: 0.1)
+        server.setKillSwitchBlocking(false)
+        let replies = client.receive(count: 1, timeout: 3)
+        XCTAssertEqual(replies.first?.txid, 0x6201)
+        XCTAssertEqual(replies.first?.rcode, 0, "forwarded once the kill switch lifted")
+        XCTAssertEqual(replies.first?.answers, 1)
         XCTAssertEqual(upstream.queryCount, 1)
     }
 }

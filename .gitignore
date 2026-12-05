@@ -11,3 +11,7 @@ logs/
 
 # Raw Mac validation output (addresses, paths)
 test_results/
+
+# Python bytecode
+__pycache__/
+*.pyc

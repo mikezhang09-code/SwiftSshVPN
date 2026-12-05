@@ -36,7 +36,11 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-DEFAULT_URL = "https://speed.cloudflare.com/__down?bytes=25000000"
+# Vultr's Seoul looking-glass file: plain nginx in the same data centre as the VPS, so it
+# measures the tunnel rather than the internet, and it does not rate-limit parallel downloads.
+# Cloudflare's speed test answered 429 to 32 parallel flows (bench1). Pass --url for a target
+# near another VPS.
+DEFAULT_URL = "https://sel-kor-ping.vultr.com/vultr.com.100MB.bin"
 USER_AGENT = "swiftsshvpn-benchmark/2"
 
 # CA bundles to try when Python's own store is empty, as with python.org's macOS installer
@@ -477,6 +481,7 @@ def print_row(r, out=sys.stderr):
 def preflight(path, port, target, timeout):
     """One request before the runs. Returns None when it worked, else a message."""
     retried = False
+    rate_limit_waits = 0
     while True:
         try:
             download_once(path, port, target, time.perf_counter() + 3.0, timeout, lambda _n: None)
@@ -497,6 +502,13 @@ def preflight(path, port, target, timeout):
                     return f"{type(e).__name__}: {e}\n      {CERT_HINT}"
                 continue
             return f"{type(e).__name__}: {e}\n      {CERT_HINT}"
+        except ProtocolError as e:
+            if "429" in str(e) and rate_limit_waits < 2:
+                rate_limit_waits += 1
+                print(f"WAIT  the target answered 429 (rate-limiting); trying again in 60 s", file=sys.stderr)
+                time.sleep(60)
+                continue
+            return f"{type(e).__name__}: {e}"
         except Exception as e:
             return f"{type(e).__name__}: {e}"
 
