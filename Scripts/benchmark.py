@@ -437,11 +437,19 @@ def run_load(path, proxy_port, target, flows, duration, timeout, sampler=None):
 
     def watch():
         last = 0
-        while not timeline_stop.wait(1.0):
+        mark = time.perf_counter()
+        while True:
+            stopped = timeline_stop.wait(1.0)
             with counters.lock:
                 now = counters.bytes
-            timeline.append(round((now - last) * 8.0 / 1_000_000.0, 1))
-            last = now
+            t = time.perf_counter()
+            # The last, partial second counts at its own length, and is kept when it is the
+            # only one (a run shorter than a second).
+            if not stopped or now > last or not timeline:
+                timeline.append(round((now - last) * 8.0 / max(0.001, t - mark) / 1_000_000.0, 1))
+            last, mark = now, t
+            if stopped:
+                return
 
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
