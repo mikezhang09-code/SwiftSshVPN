@@ -67,8 +67,58 @@ The second attempt measured 1 worker on hotspot 2: 29 Mbps with 1 flow and 84 Mb
 
 The reports did show one thing. The app averaged about 30% CPU in every run: with a single flow making about two failed TLS handshakes a second, and also at 84 Mbps. A cost that does not follow the load is most likely not the data path. Sprint 11's `mac-validate.sh idle` should show whether the app costs this much while idle.
 
+## Bench1 findings
+
+The third attempt ran all 12 reports against Vultr's Seoul file, on two hotspots with 1, 2 and 4 workers, on build `263124f`. Every request succeeded except 16 timeouts in one run. The runs downloaded about 4.9 GB in all.
+
+**Mbps, `vpn` path (1 / 8 / 32 flows):**
+
+| Workers | Hotspot 1 | Hotspot 2 |
+|---|---|---|
+| 1 | 92 / 180 / 232 | 70 / 92 / 98 |
+| 2 | 107 / 12 / 4 | 60 / 90 / 67 |
+| 4 | 10 / 54 / 7 | 14 / 8 / 12 |
+
+**Mbps, `socks` path (1 / 8 / 32 flows):**
+
+| Workers | Hotspot 1 | Hotspot 2 |
+|---|---|---|
+| 1 | 42 / 59 / 71 | 58 / 105 / 102 |
+| 2 | 38 / 5 / 6 | 41 / 20 / 18 |
+| 4 | 45 / 44 / 10 | 49 / 21 / 4 |
+
+**What the numbers show.**
+- **One worker was the fastest every time.** It reached 232 Mbps (32 flows, hotspot 1). With 1 worker, more flows helped, as they should.
+- **With 2 or 4 workers, throughput often collapsed** to 4 to 20 Mbps. In those runs the ssh workers and hev used about 1% CPU, so nothing on the Mac was the limit: data was not arriving.
+- **hev is not the limit.** Its CPU stayed under 16% at 232 Mbps. `vpn` and `socks` gave similar numbers when the network was steady (hotspot 2, 1 worker).
+- **The app used about 30% CPU in every run,** from about 4 Mbps to 232 Mbps. That cost does not follow the load, so it is probably not the data path.
+
+**Why it is not yet a verdict on workers.** Each hotspot ran 1 worker first, then 2, then 4, so the worker count moved together with time and with how much had been downloaded. Two readings fit:
+- **The pool:** something in the app slows down with more than one worker.
+- **The network:** the carrier or the border throttles SSH connections after sustained heavy traffic, and later runs paid for the earlier ones. Fresh connections often started fast (2 workers, 1 flow: 107 Mbps) and then fell in the 8- and 32-flow runs, which fits this reading. So does hotspot 2's 1-worker run, fast again on another network.
+
+**Script changes for the next run.** Each run now records its start time (`started_at`) and its Mbps for every second (`mbps_per_second`), so a collapse mid-run is visible.
+
+## Bench1b: what to run
+
+To separate the two readings, run the worker counts out of order, on one hotspot, with fewer bytes (about 1 GB in all at 100 Mbps):
+
+1. `git pull`. No rebuild is needed.
+2. For 4, then 1, then 4 workers again: disconnect, set the workers, connect, wait 20 s, then run
+   ```
+   Scripts/benchmark.py --path vpn --flows 8 --duration 30 --warmup 0 --label "hotspot, 4 workers, first" --json ~/Desktop/bench1b-w4-first.json
+   ```
+   with the label and file name changed to `1 worker` / `w1`, then `4 workers, second` / `w4-second`.
+3. Wait at least 5 minutes between the runs, without other heavy downloads.
+4. Put the three files in `test_results/bench1b/`.
+
+Reading:
+- **4 workers slow both times and 1 worker fast:** the pool has a problem with more than one worker. That is app work, and the default of 2 workers should change.
+- **Fast at first and slower in each later run, whatever the worker count:** the network throttles sustained SSH traffic. Workers are not the issue.
+- **All three fast:** bench1's slow runs came from the network at that time.
+
 ## Results
 
 | Date | Build | Network | Workers | vpn 1 / 8 / 32 flows (Mbps) | socks 1 / 8 / 32 flows (Mbps) | Notes |
 |---|---|---|---|---|---|---|
-| | (this branch) | | | Not yet run | | |
+| 2026-12-05 | `263124f` | Hotspots 1 and 2 | 1 / 2 / 4 | 1 worker: 92 / 180 / 232 and 70 / 92 / 98 | 1 worker: 42 / 59 / 71 and 58 / 105 / 102 | More workers were slower, often 4 to 20 Mbps with idle ssh and hev; order confounded with time (bench1b). App about 30% CPU at any load. |

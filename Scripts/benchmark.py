@@ -428,8 +428,23 @@ def run_load(path, proxy_port, target, flows, duration, timeout, sampler=None):
     counters = LoadCounters()
     deadline = time.perf_counter() + duration
     start = time.perf_counter()
+    started_at = time.strftime("%H:%M:%S")
     if sampler:
         sampler.start()
+    # Mbps in each second of the run, to tell a steady rate from one that collapses midway.
+    timeline = []
+    timeline_stop = threading.Event()
+
+    def watch():
+        last = 0
+        while not timeline_stop.wait(1.0):
+            with counters.lock:
+                now = counters.bytes
+            timeline.append(round((now - last) * 8.0 / 1_000_000.0, 1))
+            last = now
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
     threads = [
         threading.Thread(target=flow_loop, args=(path, proxy_port, target, deadline, timeout, counters), daemon=True)
         for _ in range(flows)
@@ -439,6 +454,8 @@ def run_load(path, proxy_port, target, flows, duration, timeout, sampler=None):
     for t in threads:
         t.join(duration + timeout + 5)
     elapsed = max(0.001, time.perf_counter() - start)
+    timeline_stop.set()
+    watcher.join(2)
     if sampler:
         sampler.stop_event.set()
         sampler.join(15)
@@ -446,6 +463,7 @@ def run_load(path, proxy_port, target, flows, duration, timeout, sampler=None):
     result = {
         "path": path,
         "flows": flows,
+        "started_at": started_at,
         "seconds": round(elapsed, 2),
         "mbps": round(counters.bytes * 8.0 / elapsed / 1_000_000.0, 2),
         "bytes": counters.bytes,
@@ -455,6 +473,7 @@ def run_load(path, proxy_port, target, flows, duration, timeout, sampler=None):
         "first_errors": sorted(set(errors))[:3],
         "ttfb_p50_ms": round(percentile(counters.ttfb_ms, 50), 1) if counters.ttfb_ms else None,
         "ttfb_p95_ms": round(percentile(counters.ttfb_ms, 95), 1) if counters.ttfb_ms else None,
+        "mbps_per_second": timeline,
     }
     if sampler:
         result["processes"] = sampler.summary()
@@ -725,6 +744,7 @@ def self_test():
                 check(r["errors"] == 0, f"{path} with {flows} flow(s): no errors")
                 check(r["complete_downloads"] >= flows, f"{path} with {flows} flow(s): whole bodies arrived")
                 check(r["bytes"] >= 200000 * r["complete_downloads"], f"{path} with {flows} flow(s): byte count matches")
+                check(len(r["mbps_per_second"]) >= 1, f"{path} with {flows} flow(s): a per-second rate is recorded")
         # A body shorter than Content-Length must count as an error, not as throughput.
         r = run_load("socks", socks.port, Target(f"http://127.0.0.1:{short.port}/__down?bytes=100000"), 1, 0.5, 5.0)
         check(r["errors"] > 0 and r["complete_downloads"] == 0, "a short body is an error")
