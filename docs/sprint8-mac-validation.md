@@ -76,8 +76,38 @@ Put these in `test_results/round9/`:
 - From the Desktop: the `dns` report, the soak `.txt`, `.csv` and `-outages.txt` files, the cleanup report, and the support bundle.
 - From `logs/` in the repository folder: `disconnects.log` and `disconnects.log.1`.
 
+## Round 9 findings
+
+The app ran on `5f286a0` from 13:43 to 21:12 (local time). The Mac was asleep for most of the afternoon and woke on its own about every 15 minutes, so the support bundle's counters cover more than the soak. The 60-minute soak ran from 20:04 to 21:05: 47 samples on the hotspot and 10 on home Wi-Fi.
+
+**DNS check:** 8 of 8 passed. The size checks also passed, with the retry added after round 8b.
+
+**Associations now end after their answer.**
+
+| Counter | Round 8b | Round 9 |
+|---|---|---|
+| `udpAssociations` | 13,639 | 35,196 |
+| `udpAssociationsEndedAfterAnswer` | (new) | 33,583 (95%) |
+| `udpAssociationsPeak` | 865 | 562 |
+| `dnsKillSwitchAnswers` | 9,210 in about 89 s of kill switch | 22,407 in about 8,200 s |
+| `udpNonDnsDropped` | 0 | 0 |
+
+- **Ended after answer:** 95% of associations closed shortly after their answer was sent, instead of waiting for hev to drop them.
+- **hev's sockets stayed low:** at most 66 UDP sockets in any soak sample. Round 8 had 1,894 and round 8b 142.
+- **Kill-switch answers:** round 8b had about 100 a second. Round 9's 8,200 s of kill switch include long stretches while the Mac slept, so the rate (about 3 a second) is lower than what an awake Mac would see. It is still far below the retry loop round 8b found.
+- **Peak:** it fell from 865 to 562 associations, about 1,100 hev sockets out of 2,046. The bundle does not say when it happened. The likely case is a pool that has stopped carrying traffic without being detected yet: each query then waits up to the 5 s DNS deadline, and its association stays open that long.
+
+**Switches.**
+- To the hotspot: 3.7 to 8.1 s (5 switches). The switch from one hotspot to the other (20:52) took 8.1 s.
+- To home Wi-Fi: 14 to 73 s, and each was followed within a minute by the liveness probes failing and a reconnect.
+- All 10 home Wi-Fi samples failed, including HTTPS straight to 1.1.1.1 with the workers up; all 47 hotspot samples passed. At that hour, home Wi-Fi was not carrying traffic to the VPS. Tests outside the app found the same: about 380 ms and heavy loss to the VPS on home Wi-Fi, against 120 ms on the hotspot.
+
+**Cleanup:** 8 of 8 passed, and the internet was reachable 3 s after disconnecting.
+
+**Conclusion.** N9 works: associations end once answered, hev's UDP table stayed small, and the kill-switch retry loop is gone. The remaining peak comes from queries waiting on a broken pool, not from the kill switch. To keep it in sight, Sprint 11 can record when the peak happened.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
 |---|---|---|---|---|
-| | (this branch) | Round 9: DNS check, soak, association counters | Not yet run | |
+| 2026-12-05 | `5f286a0` | Round 9: DNS check, soak, association counters | Passed | DNS 8 of 8. 95% of associations ended after their answer; peak 562 (865 in round 8b); hev at most 66 UDP sockets. Hotspot switches 3.7 to 8.1 s; home Wi-Fi did not carry traffic to the VPS that evening. Cleanup 8 of 8. |
