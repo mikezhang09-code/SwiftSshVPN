@@ -110,6 +110,10 @@ final class Socks5Server: @unchecked Sendable {
     private let blockIPv6Dns: Bool
     private let metricsCollector: RuntimeMetricsCollector?
     private var udpgwClient: UdpgwRelayClient?
+    private let dnsAssociationLinger: TimeInterval?
+    /// Open association relays by hev's address, so udpgw replies leave from the socket hev
+    /// connected to. Only touched on `udpQueue`.
+    private var relaysByPeer: [Data: UdpAssociationRelay] = [:]
 
     private var onStatsUpdate: ((Int, UInt64, UInt64) -> Void)?
     private var activeTcpCount: Int = 0
@@ -176,6 +180,7 @@ final class Socks5Server: @unchecked Sendable {
         dnsQueryDeadline: TimeInterval = Socks5Server.defaultDnsQueryDeadline,
         dnsPending: DnsPendingQueries = DnsPendingQueries(),
         blockIPv6Dns: Bool = false,
+        dnsAssociationLinger: TimeInterval? = Socks5Server.defaultDnsAssociationLinger,
         metricsCollector: RuntimeMetricsCollector? = nil,
         onStatsUpdate: ((Int, UInt64, UInt64) -> Void)? = nil
     ) {
@@ -192,6 +197,7 @@ final class Socks5Server: @unchecked Sendable {
         self.dnsQueryDeadline = dnsQueryDeadline
         self.dnsPending = dnsPending
         self.blockIPv6Dns = blockIPv6Dns
+        self.dnsAssociationLinger = dnsAssociationLinger
         self.metricsCollector = metricsCollector
         self.onStatsUpdate = onStatsUpdate
         self.udpQueue.setSpecific(key: udpQueueKey, value: 1)
@@ -276,15 +282,31 @@ final class Socks5Server: @unchecked Sendable {
         relaysNonDnsUdp ? 120 : 10
     }
 
-    /// While the kill switch blocks, every DNS query is answered with SERVFAIL as it arrives and
-    /// other UDP is dropped, so an association opened then has nothing to wait for.
+    /// While the kill switch blocks, every DNS query is answered with SERVFAIL after
+    /// `killSwitchDnsAnswerDelay` and other UDP is dropped, so an association opened then has
+    /// nothing to wait for past that answer.
     /// - Round 7: at the end of a 28 s reconnect under the kill switch, hev held 1,696 UDP
     ///   sockets, most of them associations of DNS retries answered long before. The lifetime
     ///   went from 10 s to 2 s.
     /// - Round 8: 2 s after the kill switch engaged (and closed every open association), hev
-    ///   again held 1,894 UDP sockets, so new associations were arriving at hundreds a second.
-    ///   Half a second still leaves a SERVFAIL, sent within milliseconds, time to arrive.
-    static let killSwitchUdpAssociationLifetime: TimeInterval = 0.5
+    ///   again held 1,894 UDP sockets. The lifetime went to 0.5 s.
+    /// - Sprint 8: the SERVFAIL now waits `killSwitchDnsAnswerDelay`, so the lifetime leaves it
+    ///   half a second more. The association normally ends sooner, once that answer is sent.
+    static let killSwitchUdpAssociationLifetime: TimeInterval = 1.0
+
+    /// How long a DNS query that arrives while the kill switch blocks waits before its SERVFAIL.
+    /// Round 8b: answered at once, clients asked again at once from a new port, about 100
+    /// queries a second, each a new hev session (9,188 associations for 9,210 SERVFAILs). The
+    /// wait slows that loop to one query per asker per half second. If the kill switch lifts
+    /// during the wait, the query is forwarded instead.
+    static let killSwitchDnsAnswerDelay: TimeInterval = 0.5
+
+    /// How long an association stays open after every DNS query on it has been answered. hev
+    /// opens one association per DNS flow and the server used to keep each for its whole
+    /// lifetime (10 s); ending it once its answers are out frees hev's socket and lwIP slot at
+    /// once. The pause catches a second query sent on the same flow, such as an AAAA query
+    /// right after its A query. `nil` keeps associations for their lifetime.
+    static let defaultDnsAssociationLinger: TimeInterval = 0.25
 
     static func udpAssociationLifetime(base: TimeInterval, killSwitchBlocking: Bool) -> TimeInterval {
         killSwitchBlocking ? min(base, killSwitchUdpAssociationLifetime) : base
@@ -296,47 +318,13 @@ final class Socks5Server: @unchecked Sendable {
     /// switch those retries filled hev's UDP table.
     static let defaultDnsQueryDeadline: TimeInterval = 5
 
+    /// The shared relay socket. Each association normally gets its own socket
+    /// (`openUdpAssociationRelay`); this one serves associations whose socket could not be
+    /// made, and replies that arrive after their association closed.
     private func startUdpRelay() throws {
-        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
-        guard fd >= 0 else {
-            throw NSError(domain: "Socks5Server", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to create UDP relay socket"])
-        }
-        _ = Darwin.fcntl(fd, F_SETFL, Darwin.fcntl(fd, F_GETFL) | O_NONBLOCK)
-
-        var buf: Int32 = 262_144
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, socklen_t(MemoryLayout<Int32>.size))
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, socklen_t(MemoryLayout<Int32>.size))
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        addr.sin_port = 0
-
-        let bindResult = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bindResult == 0 else {
-            Darwin.close(fd)
-            throw NSError(domain: "Socks5Server", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to bind UDP relay socket"])
-        }
-
-        var boundAddr = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.getsockname(fd, $0, &len)
-            }
-        }
-        guard nameRes == 0 else {
-            Darwin.close(fd)
-            throw NSError(domain: "Socks5Server", code: 4, userInfo: [NSLocalizedDescriptionKey: "getsockname failed on UDP relay"])
-        }
-
+        let (fd, port) = try Self.makeLoopbackUdpSocket(bufferSize: 262_144)
         self.udpFd = fd
-        self.udpPort = UInt16(bigEndian: boundAddr.sin_port)
+        self.udpPort = port
 
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: udpQueue)
         source.setEventHandler { [weak self] in
@@ -357,7 +345,7 @@ final class Socks5Server: @unchecked Sendable {
                     self?.udpTrafficShard.add(sent: sent, received: received)
                 },
                 onUdpReply: { [weak self] datagram, addr, addrLen in
-                    self?.sendUdpDatagram(datagram, to: addr, addrLen: addrLen)
+                    self?.sendUdpDatagram(datagram, to: UdpClient(addr: addr, addrLen: addrLen, relay: nil))
                 }
             )
             self.udpgwClient = client
@@ -365,25 +353,145 @@ final class Socks5Server: @unchecked Sendable {
         }
     }
 
-    private func drainUdpSocket() {
+    /// Reads every waiting datagram from the shared relay socket (`relay == nil`) or from one
+    /// association's socket.
+    private func drainUdpSocket(relay: UdpAssociationRelay? = nil) {
         var buffer = [UInt8](repeating: 0, count: 4096)
-        while udpFd >= 0 {
+        while true {
+            let fd: Int32
+            if let relay {
+                guard !relay.closed else { break }
+                fd = relay.fd
+            } else {
+                fd = udpFd
+            }
+            guard fd >= 0 else { break }
             var srcAddr = sockaddr_storage()
             var srcLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let n = withUnsafeMutablePointer(to: &srcAddr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.recvfrom(udpFd, &buffer, buffer.count, 0, $0, &srcLen)
+                    Darwin.recvfrom(fd, &buffer, buffer.count, 0, $0, &srcLen)
                 }
             }
             if n <= 0 {
                 if n < 0 && errno == EINTR { continue }
                 break
             }
-            handleUdpDatagram(buffer[0..<n], from: srcAddr, addrLen: srcLen)
+            if let relay {
+                relay.activity &+= 1
+                if relay.peer == nil {
+                    let key = Self.peerKey(srcAddr, srcLen)
+                    relay.peer = key
+                    relaysByPeer[key] = relay
+                }
+            }
+            handleUdpDatagram(buffer[0..<n], from: UdpClient(addr: srcAddr, addrLen: srcLen, relay: relay))
         }
     }
 
-    private func handleUdpDatagram(_ b: ArraySlice<UInt8>, from clientAddr: sockaddr_storage, addrLen: socklen_t) {
+    // MARK: - Association relays
+
+    /// Opens the relay socket for a new UDP association, or returns nil if it cannot be made;
+    /// the association then uses the shared relay port, as before Sprint 8.
+    fileprivate func openUdpAssociationRelay(onAnswered: @escaping () -> Void) -> UdpAssociationRelay? {
+        guard let (fd, port) = try? Self.makeLoopbackUdpSocket(bufferSize: 65_536) else { return nil }
+        let relay = UdpAssociationRelay(fd: fd, port: port, onAnswered: onAnswered)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: udpQueue)
+        source.setEventHandler { [weak self, weak relay] in
+            guard let self, let relay else { return }
+            self.drainUdpSocket(relay: relay)
+        }
+        source.setCancelHandler {
+            Darwin.close(fd)
+        }
+        relay.source = source
+        source.resume()
+        return relay
+    }
+
+    fileprivate func closeUdpAssociationRelay(_ relay: UdpAssociationRelay) {
+        udpQueue.async { [weak self] in
+            guard !relay.closed else { return }
+            relay.closed = true
+            relay.onAnswered = nil
+            if let peer = relay.peer, let self, self.relaysByPeer[peer] === relay {
+                self.relaysByPeer.removeValue(forKey: peer)
+            }
+            relay.source?.cancel()
+            relay.source = nil
+        }
+    }
+
+    /// Called on `udpQueue` once a DNS query that arrived on `relay` has had its answer sent
+    /// (or will get none). Ends the association after `dnsAssociationLinger` if nothing else
+    /// arrived on it by then.
+    private func dnsQueryFinished(on relay: UdpAssociationRelay) {
+        guard !relay.closed else { return }
+        relay.unansweredDnsQueries = max(0, relay.unansweredDnsQueries - 1)
+        guard let linger = dnsAssociationLinger,
+              relay.unansweredDnsQueries == 0,
+              !relay.carriesOtherUdp else { return }
+        let mark = relay.activity
+        udpQueue.asyncAfter(deadline: .now() + linger) { [weak self, weak relay] in
+            guard let self, let relay,
+                  !relay.closed,
+                  relay.activity == mark,
+                  relay.unansweredDnsQueries == 0,
+                  !relay.carriesOtherUdp,
+                  let end = relay.onAnswered else { return }
+            relay.onAnswered = nil
+            self.metricsCollector?.recordUdpAssociationEndedAfterAnswer()
+            end()
+        }
+    }
+
+    static func peerKey(_ addr: sockaddr_storage, _ len: socklen_t) -> Data {
+        var copy = addr
+        return withUnsafeBytes(of: &copy) { Data($0.prefix(Int(len))) }
+    }
+
+    /// A UDP socket bound to an ephemeral port on 127.0.0.1, non-blocking.
+    static func makeLoopbackUdpSocket(bufferSize: Int32) throws -> (fd: Int32, port: UInt16) {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "Socks5Server", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to create UDP relay socket"])
+        }
+        _ = Darwin.fcntl(fd, F_SETFL, Darwin.fcntl(fd, F_GETFL) | O_NONBLOCK)
+        var buf = bufferSize
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        let bindResult = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            Darwin.close(fd)
+            throw NSError(domain: "Socks5Server", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to bind UDP relay socket"])
+        }
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        guard nameRes == 0 else {
+            Darwin.close(fd)
+            throw NSError(domain: "Socks5Server", code: 4, userInfo: [NSLocalizedDescriptionKey: "getsockname failed on UDP relay"])
+        }
+        return (fd, UInt16(bigEndian: boundAddr.sin_port))
+    }
+
+    private func handleUdpDatagram(_ b: ArraySlice<UInt8>, from client: UdpClient) {
+        let clientAddr = client.addr
+        let addrLen = client.addrLen
         let base = b.startIndex
         guard b.count >= 10, b[base] == 0, b[base + 1] == 0, b[base + 2] == 0 else { return }
 
@@ -424,6 +532,7 @@ final class Socks5Server: @unchecked Sendable {
                headerEnd < b.endIndex,
                let udpgwAddr,
                let udpgwClient {
+                client.relay?.carriesOtherUdp = true
                 udpgwClient.forward(
                     address: udpgwAddr,
                     dstPort: UInt16(dstPort),
@@ -440,23 +549,37 @@ final class Socks5Server: @unchecked Sendable {
 
         let header = Data(b[base..<headerEnd])
         let dnsQuery = Data(b[headerEnd..<b.endIndex])
+        // Every path below sends this query exactly one answer, or calls `dnsQueryFinished`.
+        client.relay?.unansweredDnsQueries += 1
 
         if isKillSwitchBlocking() {
-            metricsCollector?.recordDnsPolicyBlock()
-            metricsCollector?.recordDnsKillSwitchAnswer()
-            sendDnsError(rcode: 2, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
+            // See `killSwitchDnsAnswerDelay`.
+            udpQueue.asyncAfter(deadline: .now() + Self.killSwitchDnsAnswerDelay) { [weak self] in
+                guard let self else { return }
+                if self.isKillSwitchBlocking() {
+                    self.metricsCollector?.recordDnsPolicyBlock()
+                    self.metricsCollector?.recordDnsKillSwitchAnswer()
+                    self.sendDnsError(rcode: 2, for: dnsQuery, header: header, to: client)
+                } else {
+                    self.answerDnsQuery(dnsQuery, header: header, dstHost: dstHost, client: client)
+                }
+            }
             return
         }
+        answerDnsQuery(dnsQuery, header: header, dstHost: dstHost, client: client)
+    }
 
+    /// Answers one DNS query from the cache or the resolver, outside the kill switch.
+    private func answerDnsQuery(_ dnsQuery: Data, header: Data, dstHost: String, client: UdpClient) {
         if blockIPv6Dns, DnsResponseCache.questionType(from: dnsQuery) == 28 {
             metricsCollector?.recordDnsPolicyBlock()
-            sendDnsError(rcode: 0, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
+            sendDnsError(rcode: 0, for: dnsQuery, header: header, to: client)
             return
         }
 
         if let cached = dnsCache.lookup(query: dnsQuery) {
             metricsCollector?.recordDnsQuery(cacheHit: true)
-            sendDnsReply(cached, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
+            sendDnsReply(cached, for: dnsQuery, header: header, to: client)
             return
         }
 
@@ -470,14 +593,14 @@ final class Socks5Server: @unchecked Sendable {
                 // No answer within the deadline: say so, so the client does not wait out its
                 // own timeout and retry from a new port.
                 self.metricsCollector?.recordDnsServfail()
-                self.sendDnsError(rcode: 2, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
+                self.sendDnsError(rcode: 2, for: dnsQuery, header: header, to: client)
                 return
             }
             if reply.count >= 2 && dnsQuery.count >= 2 {
                 reply[0] = dnsQuery[0]
                 reply[1] = dnsQuery[1]
             }
-            self.sendDnsReply(reply, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
+            self.sendDnsReply(reply, for: dnsQuery, header: header, to: client)
         }
 
         switch joined {
@@ -498,14 +621,15 @@ final class Socks5Server: @unchecked Sendable {
         case .overloaded:
             metricsCollector?.recordDnsOverload()
             metricsCollector?.recordDnsServfail()
-            sendDnsError(rcode: 2, for: dnsQuery, header: header, to: clientAddr, addrLen: addrLen)
+            sendDnsError(rcode: 2, for: dnsQuery, header: header, to: client)
         case .invalid:
+            if let relay = client.relay { dnsQueryFinished(on: relay) }
             return
         }
     }
 
     /// Sends an upstream answer to one client, truncated to the client's UDP limit.
-    private func sendDnsReply(_ reply: Data, for query: Data, header: Data, to addr: sockaddr_storage, addrLen: socklen_t) {
+    private func sendDnsReply(_ reply: Data, for query: Data, header: Data, to client: UdpClient) {
         let fitted = DnsResponseCache.fittedForUdp(reply, query: query)
         if fitted.truncated {
             metricsCollector?.recordDnsTruncatedReply()
@@ -514,16 +638,21 @@ final class Socks5Server: @unchecked Sendable {
         var datagram = Data(capacity: header.count + fitted.reply.count)
         datagram.append(header)
         datagram.append(fitted.reply)
-        sendUdpDatagram(datagram, to: addr, addrLen: addrLen)
+        sendUdpDatagram(datagram, to: client, answersDnsQuery: true)
     }
 
     /// Answers `query` with an empty reply carrying `rcode` (2 = SERVFAIL, 0 = no records).
-    private func sendDnsError(rcode: UInt8, for query: Data, header: Data, to addr: sockaddr_storage, addrLen: socklen_t) {
-        guard let body = DnsResponseCache.buildErrorResponse(from: query, rcode: rcode) else { return }
+    private func sendDnsError(rcode: UInt8, for query: Data, header: Data, to client: UdpClient) {
+        guard let body = DnsResponseCache.buildErrorResponse(from: query, rcode: rcode) else {
+            if let relay = client.relay {
+                udpQueue.async { [weak self] in self?.dnsQueryFinished(on: relay) }
+            }
+            return
+        }
         var datagram = Data(capacity: header.count + body.count)
         datagram.append(header)
         datagram.append(body)
-        sendUdpDatagram(datagram, to: addr, addrLen: addrLen)
+        sendUdpDatagram(datagram, to: client, answersDnsQuery: true)
     }
 
     static func resolvePublicDnsHost(_ host: String, fallbackPrimary: String = "1.1.1.1") -> String {
@@ -651,17 +780,30 @@ final class Socks5Server: @unchecked Sendable {
         dnsPending.resolve(query: query, response: response)
     }
 
-    private func sendUdpDatagram(_ data: Data, to addr: sockaddr_storage, addrLen: socklen_t) {
+    /// Sends a datagram to hev from the socket of the client's association (hev's socket is
+    /// connected to it and drops anything else). Once the association has closed, it goes out
+    /// on the shared socket, as before Sprint 8.
+    private func sendUdpDatagram(_ data: Data, to client: UdpClient, answersDnsQuery: Bool = false) {
         let sendBlock: () -> Void = { [weak self] in
-            guard let self, self.udpFd >= 0 else { return }
-            var copy = addr
+            guard let self else { return }
+            var fd = self.udpFd
+            if let relay = client.relay ?? self.relaysByPeer[Self.peerKey(client.addr, client.addrLen)],
+               !relay.closed {
+                fd = relay.fd
+            }
+            guard fd >= 0 else { return }
+            var copy = client.addr
+            let addrLen = client.addrLen
             data.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 withUnsafePointer(to: &copy) {
                     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        _ = Darwin.sendto(self.udpFd, base, data.count, 0, $0, addrLen)
+                        _ = Darwin.sendto(fd, base, data.count, 0, $0, addrLen)
                     }
                 }
+            }
+            if answersDnsQuery, let relay = client.relay {
+                self.dnsQueryFinished(on: relay)
             }
         }
 
@@ -698,6 +840,14 @@ final class Socks5Server: @unchecked Sendable {
                 queue: workerQueue,
                 ipv6Capability: ipv6Capability,
                 isKillSwitchBlocking: { [weak self] in self?.isKillSwitchBlocking() ?? true },
+                openUdpRelay: { [weak self] onAnswered in self?.openUdpAssociationRelay(onAnswered: onAnswered) },
+                closeUdpRelay: { [weak self] relay in
+                    if let self {
+                        self.closeUdpAssociationRelay(relay)
+                    } else {
+                        relay.source?.cancel()
+                    }
+                },
                 onTrace: { [weak self] message in self?.logTrace(message) },
                 onErrorLog: { [weak self] message in self?.logError(message) },
                 metricsCollector: metricsCollector,
@@ -1915,6 +2065,8 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private let queue: DispatchQueue
     private let ipv6Capability: IPv6CapabilityTracker
     private let isKillSwitchBlocking: () -> Bool
+    private let openUdpRelay: (@escaping () -> Void) -> UdpAssociationRelay?
+    private let closeUdpRelay: (UdpAssociationRelay) -> Void
     private let onTrace: (String) -> Void
     private let onErrorLog: (String) -> Void
     private let metricsCollector: RuntimeMetricsCollector?
@@ -1925,6 +2077,8 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private var phase: Phase = .greeting
     /// This connection is a UDP association counted in the metrics; uncounted when it closes.
     private var countsAsUdpAssociation = false
+    /// This association's own relay socket, if it has one.
+    private var udpRelay: UdpAssociationRelay?
     private var rxBuffer: [UInt8] = []
     private var countedAsActiveTcp = false
     private var clientReadEOF = false
@@ -1952,6 +2106,8 @@ private final class Socks5TcpConnection: @unchecked Sendable {
         queue: DispatchQueue,
         ipv6Capability: IPv6CapabilityTracker,
         isKillSwitchBlocking: @escaping () -> Bool,
+        openUdpRelay: @escaping (@escaping () -> Void) -> UdpAssociationRelay? = { _ in nil },
+        closeUdpRelay: @escaping (UdpAssociationRelay) -> Void = { _ in },
         onTrace: @escaping (String) -> Void,
         onErrorLog: @escaping (String) -> Void,
         metricsCollector: RuntimeMetricsCollector?,
@@ -1967,6 +2123,8 @@ private final class Socks5TcpConnection: @unchecked Sendable {
         self.queue = queue
         self.ipv6Capability = ipv6Capability
         self.isKillSwitchBlocking = isKillSwitchBlocking
+        self.openUdpRelay = openUdpRelay
+        self.closeUdpRelay = closeUdpRelay
         self.onTrace = onTrace
         self.onErrorLog = onErrorLog
         self.metricsCollector = metricsCollector
@@ -2081,7 +2239,12 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                 let blocked = isKillSwitchBlocking()
                 metricsCollector?.recordUdpAssociationOpened(whileBlocked: blocked)
                 countsAsUdpAssociation = true
-                let reply: [UInt8] = [5, 0, 0, 1, 127, 0, 0, 1, UInt8(udpRelayPort >> 8), UInt8(udpRelayPort & 255)]
+                // Its own socket, so the server knows which datagrams are this association's
+                // and can end it once its DNS answers are out.
+                let relay = openUdpRelay { [weak self] in self?.close() }
+                udpRelay = relay
+                let relayPort = relay?.port ?? udpRelayPort
+                let reply: [UInt8] = [5, 0, 0, 1, 127, 0, 0, 1, UInt8(relayPort >> 8), UInt8(relayPort & 255)]
                 if !clientStream.writeBytes(reply) {
                     closeOnQueue()
                     return
@@ -2411,6 +2574,10 @@ private final class Socks5TcpConnection: @unchecked Sendable {
             countsAsUdpAssociation = false
             metricsCollector?.recordUdpAssociationClosed()
         }
+        if let udpRelay {
+            self.udpRelay = nil
+            closeUdpRelay(udpRelay)
+        }
         if let pool = openSshPool,
            let upPort = openSshRelayPort,
            relaySentAnyByte,
@@ -2479,5 +2646,39 @@ struct LogRateLimiter {
         }
         used += 1
         return (true, carried)
+    }
+}
+
+/// Where a datagram came from on the UDP relay, and so where its reply goes.
+private struct UdpClient {
+    let addr: sockaddr_storage
+    let addrLen: socklen_t
+    /// The association's own socket, or nil for the shared one.
+    let relay: UdpAssociationRelay?
+}
+
+/// The UDP relay socket of one SOCKS association. hev connects each UDP session's socket to
+/// the port named in the ASSOCIATE reply, so one socket per association tells the server which
+/// association a datagram belongs to. Its mutable state is only touched on the server's UDP
+/// queue.
+final class UdpAssociationRelay: @unchecked Sendable {
+    let fd: Int32
+    let port: UInt16
+    fileprivate var source: DispatchSourceRead?
+    /// hev's address for this association, learned from its first datagram.
+    fileprivate var peer: Data?
+    fileprivate var unansweredDnsQueries = 0
+    /// Set once a datagram other than DNS was relayed; such an association keeps its lifetime.
+    fileprivate var carriesOtherUdp = false
+    /// Counts datagrams received, so a pending close can tell that more arrived.
+    fileprivate var activity: UInt64 = 0
+    fileprivate var closed = false
+    /// Ends the association: closes its control connection.
+    fileprivate var onAnswered: (() -> Void)?
+
+    fileprivate init(fd: Int32, port: UInt16, onAnswered: @escaping () -> Void) {
+        self.fd = fd
+        self.port = port
+        self.onAnswered = onAnswered
     }
 }
