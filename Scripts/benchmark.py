@@ -39,6 +39,52 @@ from urllib.parse import urlsplit
 DEFAULT_URL = "https://speed.cloudflare.com/__down?bytes=25000000"
 USER_AGENT = "swiftsshvpn-benchmark/2"
 
+# CA bundles to try when Python's own store is empty, as with python.org's macOS installer
+# before "Install Certificates.command" is run. macOS keeps a PEM bundle at /etc/ssl/cert.pem.
+SYSTEM_CA_BUNDLES = ["/etc/ssl/cert.pem", "/private/etc/ssl/cert.pem"]
+
+_tls = {"context": None, "verify": True, "ca_source": None}
+
+
+def tls_context():
+    """One TLS context for every request. Loads a CA bundle when Python's default store is empty."""
+    if _tls["context"] is not None:
+        return _tls["context"]
+    ctx = ssl.create_default_context()
+    if not _tls["verify"]:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        _tls["ca_source"] = "not verified (--insecure)"
+    elif ctx.cert_store_stats().get("x509_ca", 0) > 0:
+        _tls["ca_source"] = "python default"
+    else:
+        # Certificates in a CA directory load lazily and count as 0 here, so adding a bundle
+        # is harmless when the default store is fine after all.
+        candidates = []
+        try:
+            import certifi  # optional
+            candidates.append(certifi.where())
+        except Exception:
+            pass
+        candidates += SYSTEM_CA_BUNDLES
+        _tls["ca_source"] = "python default (no certificates counted)"
+        for path in candidates:
+            try:
+                ctx.load_verify_locations(cafile=path)
+                _tls["ca_source"] = path
+                break
+            except Exception:
+                continue
+    _tls["context"] = ctx
+    return ctx
+
+
+CERT_HINT = (
+    "Python could not verify the HTTPS certificate. Either run \"Install Certificates.command\" "
+    "in /Applications/Python 3.x/, or `pip install certifi` for the python3 you use, or add "
+    "--insecure (it skips verification and does not change the throughput)."
+)
+
 
 # ------------------------------------------------------------------------------------------
 # Framing
@@ -159,8 +205,7 @@ def open_connection(path, proxy_port, target, timeout):
             raise
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     if target.tls:
-        ctx = ssl.create_default_context()
-        sock = ctx.wrap_socket(sock, server_hostname=target.host)
+        sock = tls_context().wrap_socket(sock, server_hostname=target.host)
     return sock
 
 
@@ -429,10 +474,42 @@ def print_row(r, out=sys.stderr):
         print(f"      error: {e}", file=out)
 
 
+def preflight(path, port, target, timeout):
+    """One request before the runs. Returns None when it worked, else a message."""
+    retried = False
+    while True:
+        try:
+            download_once(path, port, target, time.perf_counter() + 3.0, timeout, lambda _n: None)
+            return None
+        except ssl.SSLCertVerificationError as e:
+            # Python's store may hold certificates but not the right root (a stale bundle, or
+            # SSL_CERT_FILE pointing elsewhere): add macOS's bundle once and try again.
+            if not retried and _tls["context"] is not None:
+                retried = True
+                for bundle in SYSTEM_CA_BUNDLES:
+                    try:
+                        _tls["context"].load_verify_locations(cafile=bundle)
+                        _tls["ca_source"] = f"{_tls['ca_source']} + {bundle}"
+                        break
+                    except Exception:
+                        continue
+                else:
+                    return f"{type(e).__name__}: {e}\n      {CERT_HINT}"
+                continue
+            return f"{type(e).__name__}: {e}\n      {CERT_HINT}"
+        except Exception as e:
+            return f"{type(e).__name__}: {e}"
+
+
 def live(args):
     target = Target(args.url)
     port = args.proxy_port or {"socks": 1088, "http": 1089}.get(args.path)
+    _tls["verify"] = not args.insecure
     env = environment(args.label)
+    if target.tls:
+        tls_context()
+        env["tls_ca"] = _tls["ca_source"]
+    env["python"] = sys.executable
     print(
         f"build {env['build'] or 'unknown'} · hev {env['hev_sha256'] or 'unknown'} · "
         f"ssh workers {env['ssh_workers']} · via {env['interface'] or 'unknown'} · {args.path} path · {target.host}",
@@ -440,6 +517,12 @@ def live(args):
     )
     if args.path == "vpn" and env["interface"] and not env["interface"].startswith("utun"):
         print(f"WARN  1.1.1.1 routes via {env['interface']}, not a tunnel: is Full VPN connected?", file=sys.stderr)
+    problem = preflight(args.path, port, target, args.timeout)
+    if problem:
+        print(f"FAIL  the first request failed, so no runs were made:\n      {problem}", file=sys.stderr)
+        return 2
+    if target.tls:
+        env["tls_ca"] = _tls["ca_source"]
     if args.warmup > 0:
         run_load(args.path, port, target, 1, args.warmup, args.timeout)
     results = []
@@ -639,6 +722,13 @@ def self_test():
         dead.close()
         r = run_load("socks", socks.port, Target(f"http://127.0.0.1:{dead_port}/"), 1, 0.3, 2.0)
         check(r["errors"] > 0 and r["bytes"] == 0, "an unreachable target is an error")
+        # The live run stops before any run when its first request fails.
+        problem = preflight("socks", socks.port, Target(f"http://127.0.0.1:{dead_port}/"), 2.0)
+        check(problem is not None, "a failing first request stops the benchmark")
+        check(preflight("socks", socks.port, Target(url), 5.0) is None, "a working first request passes")
+        _tls["context"] = None
+        tls_context()
+        check(_tls["ca_source"] is not None, f"a CA source is chosen ({_tls['ca_source']})")
         check(classify("/Applications/SwiftSshVPN.app/Contents/MacOS/SwiftSshVPN") == "app", "the app process is recognised")
         check(classify("/usr/bin/ssh -N -D 127.0.0.1:52098 -o X=1 root@host") == "ssh", "an ssh worker is recognised")
         check(classify("/usr/bin/ssh root@host") is None, "an interactive ssh is not a worker")
@@ -664,6 +754,8 @@ def main():
     p.add_argument("--timeout", type=float, default=15.0, help="connect and read timeout per request")
     p.add_argument("--label", default="", help="free text recorded with the results, such as the network")
     p.add_argument("--json", help="write the report here instead of stdout")
+    p.add_argument("--insecure", action="store_true",
+                   help="skip HTTPS certificate checks (when Python has no CA certificates)")
     p.add_argument("--sudo-lsof", action="store_true", help="count hev's open files with sudo -n lsof")
     args = p.parse_args()
     if args.self_test:

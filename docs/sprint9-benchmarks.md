@@ -18,6 +18,11 @@ Sprint 9 implements N6 of the [execution plan](ssh-vpn-stability-comprehensive-e
   - Every SOCKS reply address type is parsed.
   - A body shorter than its `Content-Length` counts as an error, not as throughput.
   - The old script also sampled its own process instead of the app's.
+- **Certificates and a first request.**
+  - If Python's own certificate store is empty, the script loads certifi's bundle when installed, else macOS's `/etc/ssl/cert.pem`. If the first request still fails certificate checks, it adds macOS's bundle and tries once more.
+  - The script makes one request before the runs. If that fails, it prints why and stops, without writing a report.
+  - `--insecure` skips certificate checks; it does not change the throughput.
+  - The report records the Python used and where its certificates came from (`python`, `tls_ca`).
 - **Self-test:** `--self-test` runs every path against loopback mocks that send their replies one byte at a time. CI now runs it.
 
 **Multi-Queue switch.** It is no longer shown under **HEV utun Tuning**. hev ignores the setting on macOS: `hev_tunnel_open` in `hev-tunnel-macos.c` never reads it. The saved field stays, so existing profiles load unchanged.
@@ -45,12 +50,20 @@ The default target is Cloudflare's speed test (`https://speed.cloudflare.com/__d
 
 Put the JSON files in `test_results/bench1/`.
 
+If a command prints `FAIL  the first request failed`, follow the hint it prints. For a certificate error, adding `--insecure` is enough.
+
 ## How to read it
 
 - **`vpn` against `socks` with the same worker count.** The gap is the cost of utun and hev. A small gap means hev's single thread is not the limit.
 - **1 against 8 against 32 flows.** If Mbps stops rising while ssh's CPU is near 100% per worker, more workers should help. If it stops rising while hev's CPU is near 100%, hev's single thread is the limit (MiniMax's review point).
 - **1, 2 and 4 workers.** This is the first setting to tune. Tune the TCP buffer and MTU only after it.
 - **Time to first byte at 32 flows.** It shows queueing in the app or the workers.
+
+## Bench1, first attempt
+
+The first attempt ran all 12 reports, on two hotspots with 1, 2 and 4 workers. Every request failed with `CERTIFICATE_VERIFY_FAILED`: the Python that ran the script had no CA certificates. No throughput was measured. The script now finds macOS's certificates itself, and stops after the first failed request instead of running every load.
+
+The reports did show one thing. The app averaged about 30% CPU in every run, even with a single flow making about two failed TLS handshakes a second. That is far more than that load explains. Sprint 11's `mac-validate.sh idle` should show whether the app costs this much while idle.
 
 ## Results
 
