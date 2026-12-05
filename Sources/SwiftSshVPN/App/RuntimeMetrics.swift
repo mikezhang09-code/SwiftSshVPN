@@ -184,6 +184,9 @@ struct RuntimeMetricsSnapshot: Equatable, Sendable {
     var udpAssociationsPeak: Int = 0
     /// Datagrams to a port other than 53 that were dropped (no UDP relay, or the kill switch).
     var udpNonDnsDropped: UInt64 = 0
+    /// Associations the server ended once every DNS query on them had its answer, instead of
+    /// waiting out their lifetime.
+    var udpAssociationsEndedAfterAnswer: UInt64 = 0
     /// Distinct questions waiting for an answer at the last sample.
     var dnsPendingQuestions: Int = 0
     /// How long the oldest of them had waited, in milliseconds.
@@ -226,6 +229,7 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
     private var udpAssociationsOpen: Int = 0
     private var udpAssociationsPeak: Int = 0
     private var udpNonDnsDropped: UInt64 = 0
+    private var udpAssociationsEndedAfterAnswer: UInt64 = 0
     private var dnsPendingQuestions: Int = 0
     private var dnsOldestPendingMs: UInt64 = 0
     private var udpBytesSent: UInt64 = 0
@@ -258,6 +262,7 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
     func recordDnsTruncatedReply() { lock.withLock { dnsTruncatedReplies &+= 1 } }
     func recordDnsKillSwitchAnswer() { lock.withLock { dnsKillSwitchAnswers &+= 1 } }
     func recordUdpNonDnsDropped() { lock.withLock { udpNonDnsDropped &+= 1 } }
+    func recordUdpAssociationEndedAfterAnswer() { lock.withLock { udpAssociationsEndedAfterAnswer &+= 1 } }
 
     func recordUdpAssociationOpened(whileBlocked: Bool) {
         lock.withLock {
@@ -323,6 +328,7 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
                 udpAssociationsOpen: udpAssociationsOpen,
                 udpAssociationsPeak: udpAssociationsPeak,
                 udpNonDnsDropped: udpNonDnsDropped,
+                udpAssociationsEndedAfterAnswer: udpAssociationsEndedAfterAnswer,
                 dnsPendingQuestions: dnsPendingQuestions,
                 dnsOldestPendingMs: dnsOldestPendingMs,
                 bytesSent: bytesSent,
@@ -360,6 +366,7 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
             udpAssociationsWhileBlocked = 0
             udpAssociationsPeak = udpAssociationsOpen
             udpNonDnsDropped = 0
+            udpAssociationsEndedAfterAnswer = 0
             dnsPendingQuestions = 0
             dnsOldestPendingMs = 0
             udpBytesSent = 0
@@ -698,6 +705,7 @@ struct SupportBundleExporter {
                 "udpAssociationsOpen": UInt64(snapshot.udpAssociationsOpen),
                 "udpAssociationsPeak": UInt64(snapshot.udpAssociationsPeak),
                 "udpNonDnsDropped": snapshot.udpNonDnsDropped,
+                "udpAssociationsEndedAfterAnswer": snapshot.udpAssociationsEndedAfterAnswer,
                 "dnsPendingQuestions": UInt64(snapshot.dnsPendingQuestions),
                 "dnsOldestPendingMs": snapshot.dnsOldestPendingMs,
                 "bytesSent": snapshot.bytesSent,
