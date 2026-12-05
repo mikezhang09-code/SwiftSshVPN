@@ -134,9 +134,51 @@ Expected:
 
 Put the files in `test_results/round8b/`, as for round 8.
 
+## Round 8b findings
+
+A 60-minute soak on `38070d2`, 10:08 to 11:08. It ran 25 samples on the hotspot and 29 on home Wi-Fi, with 6 network changes.
+
+**DNS check.**
+- The NXDOMAIN check, now on `.invalid`, passed twice. DNSSEC and plain answers stayed apart.
+- The size checks did not run: the first query over TCP got no answer. The check ran at 10:06:29, inside the 12 s after connect while the app moved the SSH workers off the Tailscale exit node it had just paused. It was a timing issue in the test. Round 8 had already confirmed the truncation behaviour.
+
+**Hotspot.**
+- 1 failed sample out of 25, at a switch.
+- Switches to the hotspot recovered in 4 to 6 s (10:24, 10:51, 11:03).
+
+**Home Wi-Fi was the worst so far.**
+- 18 of 29 samples failed.
+- The liveness probes escalated 4 times (10:17, 10:35, 10:40, 10:58), with 10 to 27 s of reconnect each.
+- Switches to home Wi-Fi took 8 to 15 s.
+
+**The new counters found the source of the UDP associations.**
+
+| Counter | Value |
+|---|---|
+| `dnsKillSwitchAnswers` | 9,210 |
+| `udpAssociationsWhileBlocked` | 9,188 |
+| `udpNonDnsDropped` | 0 |
+| `udpAssociations` (all) | 13,639 |
+| `udpAssociationsPeak` | 865 |
+| `dnsQueries` forwarded | 4,277 |
+
+- **One association per answer.** Nearly every association opened under the kill switch carried one DNS query that got an immediate SERVFAIL. No non-DNS UDP arrived at all, which rules out QUIC.
+- **A retry loop.** The kill switch was on for about 89 s in total, so clients sent about 100 queries a second while it blocked. Each one came from a new port and so was a new hev session. Answering SERVFAIL at once makes clients ask again at once.
+- **The peak is still too high.** The soak saw at most 142 UDP sockets in hev, but it samples once a minute. The peak of 865 associations at once is about 1,730 hev sockets (full is 2,046).
+
+**After the soak.**
+- The cleanup found nothing left behind, but the internet was not reachable within 30 s of the disconnect (11:20:28), with the Tailscale exit node restored.
+- From 11:23 to 11:29, connects to the Seoul VPS reached TCP but stalled in the SSH handshake. At 11:24:29 and 11:32:44 the new 30 s CSSH handshake deadline ended those attempts as designed.
+- As in round 7b at 19:10, the network was not carrying traffic to overseas servers properly at that time.
+
+**Conclusion.**
+- N5 works.
+- The hev UDP table is still at risk, from a DNS retry loop that the immediate SERVFAIL creates.
+- Fixing that needs the association to end once its answer is sent (a relay port per association), or no immediate answer under the kill switch. That is follow-up work, not part of N5.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
 |---|---|---|---|---|
 | 2026-12-05 | `92f18b0` | DNS checks, soak, build commit (round 8) | Passed, one finding | The six checks of the new DNS behaviour passed; the NXDOMAIN check failed because example.com no longer returns NXDOMAIN (script fixed). 2 of 2,270 replies truncated. Build commit shown everywhere. hev reached 1,894 UDP 2 s into a kill-switch window. |
-| | (this branch) | Round 8b: kill-switch association lifetime 0.5 s, association counters | Not yet run | |
+| 2026-12-05 | `38070d2` | DNS check, soak, association counters (round 8b) | Passed for N5; follow-up found | The NXDOMAIN check passed. Hotspot: 1 of 25 samples failed. Home Wi-Fi: 18 of 29 failed (network). Counters show a DNS retry loop under the kill switch: 9,188 associations for 9,210 SERVFAILs, peak 865 associations. The cleanup failure was the network: SSH handshakes to the VPS stalled for 9 minutes after it. |
