@@ -1,313 +1,675 @@
 #!/usr/bin/env python3
 """
-Local and live-proxy benchmark harness for SwiftSshVPN (Workstream 1 Step 2).
+Throughput benchmark for SwiftSshVPN (execution plan N6).
 
-Supports benchmarking SOCKS5/HTTP CONNECT throughput, concurrent short/long flows,
-DNS resolution latency, and process CPU/RSS across worker pool sizes 1, 2, and 4
-without requiring a remote VPS in CI (`--self-test` runs against local loopback
-mock SOCKS5 upstream workers and a local TCP target).
+Measures one path at a time, with N parallel flows that each download repeatedly for a fixed
+time from one HTTP(S) target:
+
+  vpn    plain connections, routed by the system: utun, hev, the app's SOCKS server, ssh
+  socks  through the app's SOCKS5 port (skips utun and hev)
+  http   through the app's HTTP CONNECT port
+
+While the load runs, it samples CPU, memory and open files of the app, its ssh workers and hev,
+and records the build commit, hev's hash and the number of ssh workers.
+
+Examples (on the Mac, VPN connected):
+
+  Scripts/benchmark.py --path vpn --flows 1,8,32 --label hotspot
+  Scripts/benchmark.py --path socks --flows 1,8,32 --label hotspot
+  Scripts/benchmark.py --self-test        # loopback mocks only; runs in CI
+
+The default target is Cloudflare's speed test endpoint. Do not point the vpn path at the VPS's
+own address: the app routes it outside the tunnel.
 """
 
 import argparse
-import csv
-import io
 import json
 import os
-import selectors
+import re
+import shutil
 import socket
+import ssl
 import statistics
 import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urlsplit
+
+DEFAULT_URL = "https://speed.cloudflare.com/__down?bytes=25000000"
+USER_AGENT = "swiftsshvpn-benchmark/2"
 
 
-def percentile(sorted_values, pct):
-    if not sorted_values:
-        return 0.0
-    idx = (len(sorted_values) - 1) * (pct / 100.0)
+# ------------------------------------------------------------------------------------------
+# Framing
+
+
+class ProtocolError(Exception):
+    pass
+
+
+def recv_exact(sock, n):
+    """Reads exactly n bytes, however the peer splits them."""
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ProtocolError(f"connection closed after {len(buf)} of {n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def socks5_connect(sock, host, port):
+    """RFC 1928 CONNECT without authentication. Reads the reply by its address type."""
+    sock.sendall(b"\x05\x01\x00")
+    ver, method = recv_exact(sock, 2)
+    if ver != 5 or method != 0:
+        raise ProtocolError(f"SOCKS5 greeting rejected (version {ver}, method {method})")
+    try:
+        addr = socket.inet_pton(socket.AF_INET, host)
+        req = b"\x05\x01\x00\x01" + addr
+    except OSError:
+        try:
+            addr = socket.inet_pton(socket.AF_INET6, host)
+            req = b"\x05\x01\x00\x04" + addr
+        except OSError:
+            name = host.encode("idna")
+            if len(name) > 255:
+                raise ProtocolError("host name too long for SOCKS5")
+            req = b"\x05\x01\x00\x03" + bytes([len(name)]) + name
+    sock.sendall(req + port.to_bytes(2, "big"))
+    ver, rep, _rsv, atyp = recv_exact(sock, 4)
+    if ver != 5:
+        raise ProtocolError(f"SOCKS5 reply version {ver}")
+    if atyp == 1:
+        recv_exact(sock, 4)
+    elif atyp == 4:
+        recv_exact(sock, 16)
+    elif atyp == 3:
+        recv_exact(sock, recv_exact(sock, 1)[0])
+    else:
+        raise ProtocolError(f"SOCKS5 reply address type {atyp}")
+    recv_exact(sock, 2)
+    if rep != 0:
+        raise ProtocolError(f"SOCKS5 CONNECT failed with code {rep}")
+
+
+def read_http_head(sock, limit=65536):
+    """Reads an HTTP response head. Returns (status, headers, bytes already read past it)."""
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        if len(buf) > limit:
+            raise ProtocolError("HTTP header too long")
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise ProtocolError("connection closed in the HTTP header")
+        buf.extend(chunk)
+    head, rest = bytes(buf).split(b"\r\n\r\n", 1)
+    lines = head.decode("iso-8859-1").split("\r\n")
+    m = re.match(r"HTTP/\d\.\d (\d{3})", lines[0])
+    if not m:
+        raise ProtocolError(f"bad HTTP status line {lines[0]!r}")
+    headers = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return int(m.group(1)), headers, rest
+
+
+def http_connect(sock, host, port):
+    target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    sock.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+    status, _headers, rest = read_http_head(sock)
+    if status != 200:
+        raise ProtocolError(f"HTTP CONNECT failed with status {status}")
+    if rest:
+        raise ProtocolError("HTTP CONNECT proxy sent data before the tunnel was used")
+
+
+# ------------------------------------------------------------------------------------------
+# Flows
+
+
+class Target:
+    def __init__(self, url):
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https"):
+            raise ValueError("the target URL must be http or https")
+        self.url = url
+        self.tls = parts.scheme == "https"
+        self.host = parts.hostname
+        self.port = parts.port or (443 if self.tls else 80)
+        self.request_path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+
+
+def open_connection(path, proxy_port, target, timeout):
+    """A connected socket to the target over the chosen path, TLS-wrapped if needed."""
+    if path == "vpn":
+        sock = socket.create_connection((target.host, target.port), timeout=timeout)
+    else:
+        sock = socket.create_connection(("127.0.0.1", proxy_port), timeout=timeout)
+        try:
+            if path == "socks":
+                socks5_connect(sock, target.host, target.port)
+            else:
+                http_connect(sock, target.host, target.port)
+        except Exception:
+            sock.close()
+            raise
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if target.tls:
+        ctx = ssl.create_default_context()
+        sock = ctx.wrap_socket(sock, server_hostname=target.host)
+    return sock
+
+
+def download_once(path, proxy_port, target, deadline, timeout, on_bytes):
+    """
+    One GET on a new connection. Counts body bytes through on_bytes as they arrive.
+    Returns (time to first body byte in ms or None, body bytes, complete). Stops early at
+    the deadline. A body shorter than Content-Length before the deadline is an error.
+    """
+    t0 = time.perf_counter()
+    sock = open_connection(path, proxy_port, target, timeout)
+    try:
+        sock.sendall(
+            (
+                f"GET {target.request_path} HTTP/1.1\r\nHost: {target.host}\r\n"
+                f"User-Agent: {USER_AGENT}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            ).encode()
+        )
+        status, headers, rest = read_http_head(sock)
+        if status == 429:
+            raise ProtocolError("HTTP status 429: the target is rate-limiting; wait, or use --url with another server")
+        if status != 200:
+            raise ProtocolError(f"HTTP status {status}")
+        if "content-length" not in headers:
+            raise ProtocolError("no Content-Length, so a short body could not be detected")
+        expected = int(headers["content-length"])
+        got = 0
+        ttfb = None
+        if rest:
+            ttfb = (time.perf_counter() - t0) * 1000.0
+            got += len(rest)
+            on_bytes(len(rest))
+        while got < expected:
+            if time.perf_counter() >= deadline:
+                return ttfb, got, False
+            chunk = sock.recv(min(262144, expected - got))
+            if not chunk:
+                raise ProtocolError(f"body ended after {got} of {expected} bytes")
+            if ttfb is None:
+                ttfb = (time.perf_counter() - t0) * 1000.0
+            got += len(chunk)
+            on_bytes(len(chunk))
+        return ttfb, got, True
+    finally:
+        sock.close()
+
+
+class LoadCounters:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.bytes = 0
+        self.requests = 0
+        self.complete = 0
+        self.errors = []
+        self.ttfb_ms = []
+
+    def add_bytes(self, n):
+        with self.lock:
+            self.bytes += n
+
+
+def flow_loop(path, proxy_port, target, deadline, timeout, counters):
+    while time.perf_counter() < deadline:
+        try:
+            ttfb, _got, complete = download_once(path, proxy_port, target, deadline, timeout, counters.add_bytes)
+            with counters.lock:
+                counters.requests += 1
+                counters.complete += 1 if complete else 0
+                if ttfb is not None:
+                    counters.ttfb_ms.append(ttfb)
+        except Exception as e:  # noqa: BLE001 - every failure is counted and reported
+            with counters.lock:
+                counters.requests += 1
+                counters.errors.append(f"{type(e).__name__}: {e}")
+            # A failing path should not spin, and a rate-limiting target needs a real pause.
+            time.sleep(5.0 if "429" in str(e) else 0.2)
+
+
+def percentile(values, pct):
+    if not values:
+        return None
+    s = sorted(values)
+    idx = (len(s) - 1) * (pct / 100.0)
     lo = int(idx)
-    hi = min(lo + 1, len(sorted_values) - 1)
-    frac = idx - lo
-    return sorted_values[lo] * (1.0 - frac) + sorted_values[hi] * frac
+    hi = min(lo + 1, len(s) - 1)
+    return s[lo] + (s[hi] - s[lo]) * (idx - lo)
 
 
-def read_process_usage(pids):
-    if not pids:
-        return {"cpu_percent": 0.0, "rss_kb": 0}
+# ------------------------------------------------------------------------------------------
+# Process sampling (macOS; degrades to nothing elsewhere)
+
+
+def list_processes():
     try:
         out = subprocess.check_output(
-            ["ps", "-o", "%cpu=,rss=", "-p", ",".join(str(p) for p in pids)],
-            text=True,
-            stderr=subprocess.DEVNULL,
+            ["ps", "-A", "-o", "pid=,%cpu=,rss=,args="], text=True, stderr=subprocess.DEVNULL
         )
     except Exception:
-        return {"cpu_percent": 0.0, "rss_kb": 0}
-    cpu = 0.0
-    rss = 0
-    for line in out.strip().splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
+        return []
+    procs = []
+    for line in out.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            procs.append((int(parts[0]), float(parts[1]), int(parts[2]), parts[3]))
+        except ValueError:
+            continue
+    return procs
+
+
+def classify(args):
+    exe = args.split(" ", 1)[0]
+    if exe.endswith("/hev-socks5-tunnel") or exe == "hev-socks5-tunnel":
+        return "hev"
+    if exe.endswith("/Contents/MacOS/SwiftSshVPN"):
+        return "app"
+    if os.path.basename(exe) == "ssh" and re.search(r"(^| )-D ?127\.0\.0\.1:\d+", args):
+        return "ssh"
+    return None
+
+
+def open_files(pid, use_sudo):
+    if not shutil.which("lsof"):
+        return None
+    cmd = (["sudo", "-n"] if use_sudo else []) + ["lsof", "-nP", "-p", str(pid)]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return None
+    lines = out.strip().splitlines()
+    return max(0, len(lines) - 1) if lines else None
+
+
+class Sampler(threading.Thread):
+    """Samples the app, ssh workers and hev once a second; open files every 5 s."""
+
+    def __init__(self, sudo_lsof):
+        super().__init__(daemon=True)
+        self.sudo_lsof = sudo_lsof
+        self.stop_event = threading.Event()
+        self.samples = {g: {"cpu": [], "rss_kb": [], "fds": [], "count": []} for g in ("app", "ssh", "hev")}
+
+    def run(self):
+        tick = 0
+        while not self.stop_event.is_set():
+            groups = {"app": [], "ssh": [], "hev": []}
+            for pid, cpu, rss, args in list_processes():
+                g = classify(args)
+                if g:
+                    groups[g].append((pid, cpu, rss))
+            for g, members in groups.items():
+                s = self.samples[g]
+                s["count"].append(len(members))
+                if not members:
+                    continue
+                s["cpu"].append(sum(m[1] for m in members))
+                s["rss_kb"].append(sum(m[2] for m in members))
+                if tick % 5 == 0:
+                    fds = [open_files(m[0], self.sudo_lsof and g == "hev") for m in members]
+                    if all(f is not None for f in fds):
+                        s["fds"].append(sum(fds))
+            tick += 1
+            self.stop_event.wait(1.0)
+
+    def summary(self):
+        out = {}
+        for g, s in self.samples.items():
+            out[g] = {
+                "processes": max(s["count"]) if s["count"] else 0,
+                "cpu_avg_percent": round(statistics.mean(s["cpu"]), 1) if s["cpu"] else None,
+                "cpu_max_percent": round(max(s["cpu"]), 1) if s["cpu"] else None,
+                "rss_max_mb": round(max(s["rss_kb"]) / 1024.0, 1) if s["rss_kb"] else None,
+                "open_files_max": max(s["fds"]) if s["fds"] else None,
+            }
+        return out
+
+
+def environment(label):
+    """Build commit, hev hash, ssh worker count and uplink interface."""
+    env = {"label": label, "build": None, "hev_sha256": None, "ssh_workers": 0, "interface": None}
+    for _pid, _cpu, _rss, args in list_processes():
+        g = classify(args)
+        exe = args.split(" ", 1)[0]
+        if g == "app" and env["build"] is None:
+            plist = os.path.join(os.path.dirname(os.path.dirname(exe)), "Info.plist")
             try:
-                cpu += float(parts[0])
-                rss += int(parts[1])
-            except ValueError:
+                env["build"] = subprocess.check_output(
+                    ["plutil", "-extract", "SwiftSshVPNGitCommit", "raw", "-o", "-", plist],
+                    text=True, stderr=subprocess.DEVNULL,
+                ).strip()
+            except Exception:
                 pass
-    return {"cpu_percent": round(cpu, 2), "rss_kb": rss}
-
-
-class LocalEchoTarget:
-    """High-speed loopback TCP target supporting fixed-byte download/upload tests."""
-
-    def __init__(self, payload_bytes=65536):
-        self.payload = b"X" * payload_bytes
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(512)
-        self.port = self.sock.getsockname()[1]
-        self._stop = False
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
-
-    def _serve(self):
-        while not self._stop:
+        elif g == "hev" and env["hev_sha256"] is None:
             try:
-                conn, _ = self.sock.accept()
+                out = subprocess.check_output(["shasum", "-a", "256", exe], text=True, stderr=subprocess.DEVNULL)
+                env["hev_sha256"] = out.split()[0][:16]
+            except Exception:
+                pass
+        elif g == "ssh":
+            env["ssh_workers"] += 1
+    try:
+        out = subprocess.check_output(["route", "-n", "get", "1.1.1.1"], text=True, stderr=subprocess.DEVNULL)
+        m = re.search(r"interface:\s*(\S+)", out)
+        env["interface"] = m.group(1) if m else None
+    except Exception:
+        pass
+    return env
+
+
+# ------------------------------------------------------------------------------------------
+# Runs
+
+
+def run_load(path, proxy_port, target, flows, duration, timeout, sampler=None):
+    counters = LoadCounters()
+    deadline = time.perf_counter() + duration
+    start = time.perf_counter()
+    if sampler:
+        sampler.start()
+    threads = [
+        threading.Thread(target=flow_loop, args=(path, proxy_port, target, deadline, timeout, counters), daemon=True)
+        for _ in range(flows)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(duration + timeout + 5)
+    elapsed = max(0.001, time.perf_counter() - start)
+    if sampler:
+        sampler.stop_event.set()
+        sampler.join(15)
+    errors = counters.errors
+    result = {
+        "path": path,
+        "flows": flows,
+        "seconds": round(elapsed, 2),
+        "mbps": round(counters.bytes * 8.0 / elapsed / 1_000_000.0, 2),
+        "bytes": counters.bytes,
+        "requests": counters.requests,
+        "complete_downloads": counters.complete,
+        "errors": len(errors),
+        "first_errors": sorted(set(errors))[:3],
+        "ttfb_p50_ms": round(percentile(counters.ttfb_ms, 50), 1) if counters.ttfb_ms else None,
+        "ttfb_p95_ms": round(percentile(counters.ttfb_ms, 95), 1) if counters.ttfb_ms else None,
+    }
+    if sampler:
+        result["processes"] = sampler.summary()
+    return result
+
+
+def print_row(r, out=sys.stderr):
+    procs = r.get("processes", {})
+
+    def cpu(g):
+        v = procs.get(g, {}).get("cpu_avg_percent")
+        return "-" if v is None else f"{v:.0f}%"
+
+    print(
+        f"{r['path']:5} {r['flows']:3} flows  {r['mbps']:8.2f} Mbps  "
+        f"ttfb p50 {r['ttfb_p50_ms'] or '-'} ms p95 {r['ttfb_p95_ms'] or '-'} ms  "
+        f"errors {r['errors']}/{r['requests']}  cpu app {cpu('app')} ssh {cpu('ssh')} hev {cpu('hev')}",
+        file=out,
+    )
+    for e in r["first_errors"]:
+        print(f"      error: {e}", file=out)
+
+
+def live(args):
+    target = Target(args.url)
+    port = args.proxy_port or {"socks": 1088, "http": 1089}.get(args.path)
+    env = environment(args.label)
+    print(
+        f"build {env['build'] or 'unknown'} · hev {env['hev_sha256'] or 'unknown'} · "
+        f"ssh workers {env['ssh_workers']} · via {env['interface'] or 'unknown'} · {args.path} path · {target.host}",
+        file=sys.stderr,
+    )
+    if args.path == "vpn" and env["interface"] and not env["interface"].startswith("utun"):
+        print(f"WARN  1.1.1.1 routes via {env['interface']}, not a tunnel: is Full VPN connected?", file=sys.stderr)
+    if args.warmup > 0:
+        run_load(args.path, port, target, 1, args.warmup, args.timeout)
+    results = []
+    for flows in [int(x) for x in args.flows.split(",") if x.strip()]:
+        r = run_load(args.path, port, target, flows, args.duration, args.timeout, Sampler(args.sudo_lsof))
+        print_row(r)
+        results.append(r)
+        if args.pause > 0:
+            time.sleep(args.pause)
+    report = {"environment": env, "target": target.url, "duration": args.duration, "results": results}
+    text = json.dumps(report, indent=2)
+    if args.json:
+        with open(args.json, "w") as f:
+            f.write(text + "\n")
+        print(f"Saved {args.json}", file=sys.stderr)
+    else:
+        print(text)
+    return 0 if all(r["bytes"] > 0 for r in results) else 1
+
+
+# ------------------------------------------------------------------------------------------
+# Self-test: loopback mocks that split every reply, so the framing is exercised
+
+
+def _serve_forever(listener, handler):
+    def loop():
+        while True:
+            try:
+                conn, _ = listener.accept()
             except OSError:
-                break
-            t = threading.Thread(target=self._handle, args=(conn,), daemon=True)
-            t.start()
+                return
+            threading.Thread(target=handler, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def _listener():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 0))
+    s.listen(256)
+    return s
+
+
+def _send_split(conn, data):
+    """Sends data one byte at a time, as a slow or segmenting peer might."""
+    for b in data:
+        conn.sendall(bytes([b]))
+        time.sleep(0.001)
+
+
+class MockHttpTarget:
+    """Serves GET /__down?bytes=N with Content-Length; short=True sends half the body."""
+
+    def __init__(self, short=False):
+        self.short = short
+        self.sock = _listener()
+        self.port = self.sock.getsockname()[1]
+        _serve_forever(self.sock, self._handle)
 
     def _handle(self, conn):
         try:
-            conn.sendall(self.payload)
-            conn.shutdown(socket.SHUT_WR)
-            while conn.recv(65536):
-                pass
+            conn.settimeout(10)
+            req = b""
+            while b"\r\n\r\n" not in req:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                req += chunk
+            m = re.search(rb"bytes=(\d+)", req)
+            n = int(m.group(1)) if m else 65536
+            conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n".encode())
+            body = b"x" * (n // 2 if self.short else n)
+            conn.sendall(body)
         except OSError:
             pass
         finally:
             conn.close()
 
     def close(self):
-        self._stop = True
+        self.sock.close()
+
+
+def _pipe(a, b):
+    def one(src, dst):
         try:
-            self.sock.close()
-        except OSError:
-            pass
-
-
-class MockSocks5Worker:
-    """Minimal RFC 1928 SOCKS5 CONNECT forwarder simulating one OpenSSH -D worker."""
-
-    def __init__(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen(256)
-        self.port = self.sock.getsockname()[1]
-        self._stop = False
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
-
-    def _serve(self):
-        while not self._stop:
-            try:
-                cli, _ = self.sock.accept()
-            except OSError:
-                break
-            threading.Thread(target=self._handle_client, args=(cli,), daemon=True).start()
-
-    def _handle_client(self, cli):
-        up = None
-        try:
-            hdr = cli.recv(2)
-            if len(hdr) < 2 or hdr[0] != 5:
-                return
-            methods = hdr[1]
-            cli.recv(methods)
-            cli.sendall(b"\x05\x00")
-            req = cli.recv(4)
-            if len(req) < 4 or req[1] != 1:
-                return
-            atyp = req[3]
-            if atyp == 1:
-                host = socket.inet_ntoa(cli.recv(4))
-            elif atyp == 3:
-                ln = cli.recv(1)[0]
-                host = cli.recv(ln).decode("utf-8")
-            elif atyp == 4:
-                host = socket.inet_ntop(socket.AF_INET6, cli.recv(16))
-            else:
-                return
-            port = int.from_bytes(cli.recv(2), "big")
-            up = socket.create_connection((host, port), timeout=5.0)
-            cli.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
-
-            sel = selectors.DefaultSelector()
-            sel.register(cli, selectors.EVENT_READ, up)
-            sel.register(up, selectors.EVENT_READ, cli)
             while True:
-                events = sel.select(timeout=5.0)
-                if not events:
+                d = src.recv(65536)
+                if not d:
                     break
-                for key, _ in events:
-                    src = key.fileobj
-                    dst = key.data
-                    data = src.recv(65536)
-                    if not data:
-                        sel.close()
-                        return
-                    dst.sendall(data)
+                dst.sendall(d)
         except OSError:
             pass
         finally:
-            if up:
+            for s in (src, dst):
                 try:
-                    up.close()
+                    s.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-            try:
-                cli.close()
-            except OSError:
-                pass
+
+    t = threading.Thread(target=one, args=(b, a), daemon=True)
+    t.start()
+    one(a, b)
+    t.join(5)
+    a.close()
+    b.close()
+
+
+class MockSocks5Proxy:
+    """SOCKS5 CONNECT proxy whose replies name a domain (ATYP 3) and arrive one byte at a time."""
+
+    def __init__(self):
+        self.sock = _listener()
+        self.port = self.sock.getsockname()[1]
+        _serve_forever(self.sock, self._handle)
+
+    def _handle(self, cli):
+        try:
+            cli.settimeout(10)
+            ver, nmethods = recv_exact(cli, 2)
+            recv_exact(cli, nmethods)
+            _send_split(cli, b"\x05\x00")
+            _ver, cmd, _rsv, atyp = recv_exact(cli, 4)
+            if atyp == 1:
+                host = socket.inet_ntoa(recv_exact(cli, 4))
+            elif atyp == 3:
+                host = recv_exact(cli, recv_exact(cli, 1)[0]).decode()
+            else:
+                host = socket.inet_ntop(socket.AF_INET6, recv_exact(cli, 16))
+            port = int.from_bytes(recv_exact(cli, 2), "big")
+            up = socket.create_connection((host, port), timeout=5)
+            bound = b"proxy.invalid"
+            _send_split(cli, b"\x05\x00\x00\x03" + bytes([len(bound)]) + bound + b"\x04\x38")
+            cli.settimeout(None)
+            _pipe(cli, up)
+        except (OSError, ProtocolError):
+            cli.close()
 
     def close(self):
-        self._stop = True
+        self.sock.close()
+
+
+class MockHttpConnectProxy:
+    def __init__(self):
+        self.sock = _listener()
+        self.port = self.sock.getsockname()[1]
+        _serve_forever(self.sock, self._handle)
+
+    def _handle(self, cli):
         try:
-            self.sock.close()
-        except OSError:
-            pass
+            cli.settimeout(10)
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = cli.recv(1)
+                if not chunk:
+                    return
+                head += chunk
+            m = re.match(rb"CONNECT ([^:\s]+):(\d+) ", head)
+            up = socket.create_connection((m.group(1).decode(), int(m.group(2))), timeout=5)
+            _send_split(cli, b"HTTP/1.1 200 Connection established\r\n\r\n")
+            cli.settimeout(None)
+            _pipe(cli, up)
+        except (OSError, AttributeError):
+            cli.close()
+
+    def close(self):
+        self.sock.close()
 
 
-def run_single_socks_flow(proxy_port, target_host, target_port, timeout=10.0):
-    t0 = time.perf_counter()
-    s = socket.create_connection(("127.0.0.1", proxy_port), timeout=timeout)
+def self_test():
+    failures = []
+
+    def check(cond, message):
+        print(("PASS  " if cond else "FAIL  ") + message, file=sys.stderr)
+        if not cond:
+            failures.append(message)
+
+    target = MockHttpTarget()
+    socks = MockSocks5Proxy()
+    connect = MockHttpConnectProxy()
+    short = MockHttpTarget(short=True)
     try:
-        s.sendall(b"\x05\x01\x00")
-        if s.recv(2) != b"\x05\x00":
-            raise RuntimeError("SOCKS5 greeting rejected")
-        host_bytes = target_host.encode("utf-8")
-        req = b"\x05\x01\x00\x03" + bytes([len(host_bytes)]) + host_bytes + target_port.to_bytes(2, "big")
-        s.sendall(req)
-        rep = s.recv(10)
-        if len(rep) < 2 or rep[1] != 0:
-            raise RuntimeError(f"SOCKS5 connect failed: {rep!r}")
-        setup_ms = (time.perf_counter() - t0) * 1000.0
-
-        total = 0
-        while True:
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-        return setup_ms, total
+        url = f"http://127.0.0.1:{target.port}/__down?bytes=200000"
+        for path, port in (("vpn", None), ("socks", socks.port), ("http", connect.port)):
+            for flows in (1, 4):
+                r = run_load(path, port, Target(url), flows, 1.0, 5.0)
+                print_row(r)
+                check(r["errors"] == 0, f"{path} with {flows} flow(s): no errors")
+                check(r["complete_downloads"] >= flows, f"{path} with {flows} flow(s): whole bodies arrived")
+                check(r["bytes"] >= 200000 * r["complete_downloads"], f"{path} with {flows} flow(s): byte count matches")
+        # A body shorter than Content-Length must count as an error, not as throughput.
+        r = run_load("socks", socks.port, Target(f"http://127.0.0.1:{short.port}/__down?bytes=100000"), 1, 0.5, 5.0)
+        check(r["errors"] > 0 and r["complete_downloads"] == 0, "a short body is an error")
+        # A refused CONNECT is reported, with the proxy's code.
+        dead = _listener()
+        dead_port = dead.getsockname()[1]
+        dead.close()
+        r = run_load("socks", socks.port, Target(f"http://127.0.0.1:{dead_port}/"), 1, 0.3, 2.0)
+        check(r["errors"] > 0 and r["bytes"] == 0, "an unreachable target is an error")
+        check(classify("/Applications/SwiftSshVPN.app/Contents/MacOS/SwiftSshVPN") == "app", "the app process is recognised")
+        check(classify("/usr/bin/ssh -N -D 127.0.0.1:52098 -o X=1 root@host") == "ssh", "an ssh worker is recognised")
+        check(classify("/usr/bin/ssh root@host") is None, "an interactive ssh is not a worker")
+        check(classify("/Applications/SwiftSshVPN.app/Contents/Resources/hev-socks5-tunnel /tmp/c.yml") == "hev", "hev is recognised")
     finally:
-        s.close()
-
-
-def benchmark_pool(socks_ports, target_host, target_port, concurrency, total_flows, pids_to_sample):
-    start = time.perf_counter()
-    latencies = []
-    total_bytes = 0
-    errors = 0
-
-    with ThreadPoolExecutor(max_workers=concurrency) as ex:
-        futures = [
-            ex.submit(
-                run_single_socks_flow,
-                socks_ports[i % len(socks_ports)],
-                target_host,
-                target_port,
-            )
-            for i in range(total_flows)
-        ]
-        for fut in as_completed(futures):
-            try:
-                setup_ms, nbytes = fut.result()
-                latencies.append(setup_ms)
-                total_bytes += nbytes
-            except Exception:
-                errors += 1
-
-    elapsed = max(0.001, time.perf_counter() - start)
-    latencies.sort()
-    usage = read_process_usage(pids_to_sample)
-    return {
-        "pool_size": len(socks_ports),
-        "flows_requested": total_flows,
-        "concurrency": concurrency,
-        "errors": errors,
-        "error_rate": round(errors / max(1, total_flows), 4),
-        "total_bytes": total_bytes,
-        "elapsed_seconds": round(elapsed, 4),
-        "throughput_mbps": round((total_bytes * 8.0) / (elapsed * 1_000_000.0), 2),
-        "setup_p50_ms": round(percentile(latencies, 50), 2),
-        "setup_p95_ms": round(percentile(latencies, 95), 2),
-        "cpu_percent": usage["cpu_percent"],
-        "rss_kb": usage["rss_kb"],
-    }
+        for s in (target, socks, connect, short):
+            s.close()
+    print(f"Result: {'FAILED' if failures else 'all checks passed'}", file=sys.stderr)
+    return 1 if failures else 0
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SwiftSshVPN local/live SOCKS5 benchmark harness")
-    parser.add_argument("--self-test", action="store_true", help="Run loopback benchmark with mock workers (no VPS required)")
-    parser.add_argument("--socks-port", type=int, help="Live local SOCKS5 port (when not using --self-test)")
-    parser.add_argument("--target-host", default="127.0.0.1")
-    parser.add_argument("--target-port", type=int, default=80)
-    parser.add_argument("--pool-sizes", default="1,2,4", help="Comma-separated pool sizes (self-test mode)")
-    parser.add_argument("--concurrency", type=int, default=10)
-    parser.add_argument("--flows", type=int, default=40)
-    parser.add_argument("--payload-bytes", type=int, default=65536)
-    parser.add_argument("--format", choices=["json", "csv"], default="json")
-    args = parser.parse_args()
-
-    results = []
+    p = argparse.ArgumentParser(description="SwiftSshVPN throughput benchmark (plan N6)")
+    p.add_argument("--self-test", action="store_true", help="loopback mocks only; no VPN needed")
+    p.add_argument("--path", choices=["vpn", "socks", "http"], default="vpn",
+                   help="vpn: system routing through utun and hev; socks/http: the app's proxy ports")
+    p.add_argument("--proxy-port", type=int, help="SOCKS (default 1088) or HTTP (default 1089) port")
+    p.add_argument("--url", default=DEFAULT_URL, help="HTTP(S) URL that returns a body with Content-Length")
+    p.add_argument("--flows", default="1,8,32", help="comma-separated parallel flow counts, one run each")
+    p.add_argument("--duration", type=float, default=20.0, help="seconds per run")
+    p.add_argument("--warmup", type=float, default=3.0, help="seconds of one flow before the first run")
+    p.add_argument("--pause", type=float, default=3.0, help="seconds between runs")
+    p.add_argument("--timeout", type=float, default=15.0, help="connect and read timeout per request")
+    p.add_argument("--label", default="", help="free text recorded with the results, such as the network")
+    p.add_argument("--json", help="write the report here instead of stdout")
+    p.add_argument("--sudo-lsof", action="store_true", help="count hev's open files with sudo -n lsof")
+    args = p.parse_args()
     if args.self_test:
-        target = LocalEchoTarget(payload_bytes=args.payload_bytes)
-        try:
-            sizes = [int(x.strip()) for x in args.pool_sizes.split(",") if x.strip()]
-            for size in sizes:
-                workers = [MockSocks5Worker() for _ in range(size)]
-                try:
-                    res = benchmark_pool(
-                        socks_ports=[w.port for w in workers],
-                        target_host="127.0.0.1",
-                        target_port=target.port,
-                        concurrency=args.concurrency,
-                        total_flows=args.flows,
-                        pids_to_sample=[os.getpid()],
-                    )
-                    results.append(res)
-                finally:
-                    for w in workers:
-                        w.close()
-        finally:
-            target.close()
-    else:
-        if not args.socks_port:
-            parser.error("--socks-port is required unless --self-test is set")
-        res = benchmark_pool(
-            socks_ports=[args.socks_port],
-            target_host=args.target_host,
-            target_port=args.target_port,
-            concurrency=args.concurrency,
-            total_flows=args.flows,
-            pids_to_sample=[os.getpid()],
-        )
-        results.append(res)
-
-    if args.format == "json":
-        print(json.dumps({"results": results}, indent=2))
-    else:
-        buf = io.StringIO()
-        writer = csv.DictWriter(buf, fieldnames=list(results[0].keys()))
-        writer.writeheader()
-        writer.writerows(results)
-        sys.stdout.write(buf.getvalue())
+        return self_test()
+    return live(args)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

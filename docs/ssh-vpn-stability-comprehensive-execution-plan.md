@@ -127,6 +127,8 @@ Existing tests encode the fixed NXDOMAIN policy and need updating.
 
 ### N6 — P2: Benchmarks that can guide tuning
 
+**Implemented on the `sprint9/benchmarks` branch ([sprint9-benchmarks.md](sprint9-benchmarks.md)): `Scripts/benchmark.py` rewritten, Multi-Queue switch removed; Mac runs pending.**
+
 The in-app benchmark uses the SOCKS server whenever one exists, so it never measures hev, utun or the system resolver. Its three sequential downloads can also reuse one connection, so they say nothing about the worker pool.
 
 `Scripts/benchmark.py` has framing bugs. It reads SOCKS replies with single `recv` calls and a fixed reply size, so a split reply can count reply bytes as payload. It rejects a fragmented greeting, accepts an empty transfer as success, and samples its own process's CPU and memory instead of the app's, ssh's and hev's.
