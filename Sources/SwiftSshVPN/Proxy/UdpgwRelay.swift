@@ -147,7 +147,14 @@ final class UdpgwRelayClient: @unchecked Sendable {
     private let queue: DispatchQueue
     private let onTraffic: (UInt64, UInt64) -> Void
     private let onUdpReply: (Data, sockaddr_storage, socklen_t) -> Void
+    private let onQueueFullDrop: () -> Void
 
+    /// The most bytes of udpgw frames that may wait to be written to the worker (or in flight
+    /// on the libssh channel). UDP may be dropped, and a stalled worker otherwise lets this
+    /// queue grow without bound (plan N8). One second of a busy video call is about 300 KB.
+    static let maxQueuedFrameBytes = 1 << 20
+
+    private var libsshBytesInFlight = 0
     private var state: ProbeState = .probing
     private var dialStream: PosixStream?
     private var stream: PosixStream?
@@ -172,13 +179,20 @@ final class UdpgwRelayClient: @unchecked Sendable {
         udpgwPort: UInt16,
         queue: DispatchQueue,
         onTraffic: @escaping (UInt64, UInt64) -> Void,
-        onUdpReply: @escaping (Data, sockaddr_storage, socklen_t) -> Void
+        onUdpReply: @escaping (Data, sockaddr_storage, socklen_t) -> Void,
+        onQueueFullDrop: @escaping () -> Void = {}
     ) {
         self.transport = transport
         self.udpgwPort = udpgwPort
         self.queue = queue
         self.onTraffic = onTraffic
         self.onUdpReply = onUdpReply
+        self.onQueueFullDrop = onQueueFullDrop
+    }
+
+    /// Whether a frame of `frameBytes` may be queued when `queuedBytes` already wait.
+    static func admitsFrame(frameBytes: Int, queuedBytes: Int, limit: Int = maxQueuedFrameBytes) -> Bool {
+        queuedBytes + frameBytes <= limit
     }
 
     func startProbe() {
@@ -258,8 +272,8 @@ final class UdpgwRelayClient: @unchecked Sendable {
             payload: payload
         )
         guard !frame.isEmpty else { return }
+        guard sendRawFrame(frame) else { return }
         onTraffic(UInt64(payload.count), 0)
-        sendRawFrame(frame)
     }
 
     // MARK: - Connection Lifecycle (all on `queue`)
@@ -408,24 +422,44 @@ final class UdpgwRelayClient: @unchecked Sendable {
         }
     }
 
-    private func sendRawFrame(_ frame: Data) {
+    /// Queues one frame for the worker. Returns false when it was dropped because too many
+    /// bytes already wait (`maxQueuedFrameBytes`), or when there is no connection.
+    @discardableResult
+    private func sendRawFrame(_ frame: Data) -> Bool {
         if let stream {
+            guard Self.admitsFrame(frameBytes: frame.count, queuedBytes: stream.pendingOutboundCount) else {
+                onQueueFullDrop()
+                return false
+            }
             if !stream.writeData(frame) {
                 handleConnectionDropped()
+                return false
             }
-            return
+            return true
         }
         if let libsshChannel {
+            guard Self.admitsFrame(frameBytes: frame.count, queuedBytes: libsshBytesInFlight) else {
+                onQueueFullDrop()
+                return false
+            }
+            libsshBytesInFlight += frame.count
+            let size = frame.count
             Task { [weak self] in
                 await libsshChannel.send(frame) { sent in
-                    if sent != frame.count {
-                        self?.queue.async {
-                            self?.handleConnectionDropped()
+                    self?.queue.async {
+                        // A send on a channel that was already replaced says nothing about the
+                        // current one.
+                        guard let self, self.libsshChannel === libsshChannel else { return }
+                        self.libsshBytesInFlight = max(0, self.libsshBytesInFlight - size)
+                        if sent != size {
+                            self.handleConnectionDropped()
                         }
                     }
                 }
             }
+            return true
         }
+        return false
     }
 
     private func startKeepaliveTimer() {
@@ -471,6 +505,7 @@ final class UdpgwRelayClient: @unchecked Sendable {
             let owningSession = libsshChannelSession
             libsshChannel = nil
             libsshChannelSession = nil
+            libsshBytesInFlight = 0
             Task {
                 await ch.close()
                 owningSession?.unregister(channel: ch)

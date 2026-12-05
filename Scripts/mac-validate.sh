@@ -15,6 +15,8 @@
 #                                             replies too large for the client and keeps DNSSEC
 #                                             and plain answers apart in its cache
 #   Scripts/mac-validate.sh cleanup           after Disconnect: everything the VPN changed is gone
+#   Scripts/mac-validate.sh idle [secs]       Mac idle (VPN connected or not): CPU and wakeups of
+#                                             the app, helper, hev and ssh, from powermetrics
 #
 # Each run prints PASS/FAIL/WARN/INFO lines and saves a copy on the Desktop. Commands that need
 # root ask for your password once through sudo. Written for macOS's bash 3.2.
@@ -805,6 +807,90 @@ cmd_dns() {
     summary
 }
 
+# Idle cost of the VPN's processes (plan N8), from one powermetrics sample of every process.
+# Run it once connected and once disconnected, with the Mac idle, and compare. "Exited processes"
+# counts every short-lived process on the Mac, including the helper's `sleep` (4 a second) and its
+# network checks (every 2 s), so the difference between the two runs is the helper's share.
+cmd_idle() {
+    local secs="${1:-60}" plist helper_pids
+    case "$secs" in ''|*[!0-9]*) fail "idle takes a whole number of seconds"; return ;; esac
+    sudo -v || { fail "powermetrics needs root"; return; }
+    plist="$(mktemp -t swiftsshvpn-idle)"
+    helper_pids="$(pgrep -f 'vpn-helper\.sh' 2>/dev/null | tr '\n' ',' | sed 's/,$//')"
+    if [ -n "$(our_utun)" ]; then info "VPN connected"; else info "VPN not connected"; fi
+    info "sampling every process for $secs s; leave the Mac idle"
+    if ! sudo /usr/bin/powermetrics --samplers tasks -i "$((secs * 1000))" -n 1 -f plist > "$plist" 2>/dev/null; then
+        fail "powermetrics failed"
+        rm -f "$plist"
+        return
+    fi
+    if python3 - "$plist" "$helper_pids" <<'PY'
+import plistlib, sys
+raw = open(sys.argv[1], "rb").read().split(b"\0")
+helper_pids = {int(p) for p in sys.argv[2].split(",") if p.strip()}
+doc = None
+for chunk in raw:
+    chunk = chunk.strip()
+    if chunk:
+        try:
+            doc = plistlib.loads(chunk)
+            break
+        except Exception:
+            pass
+if not isinstance(doc, dict) or not isinstance(doc.get("tasks"), list):
+    print("INFO  powermetrics gave no task list")
+    sys.exit(1)
+
+def num(task, *keys):
+    for k in keys:
+        v = task.get(k)
+        if isinstance(v, (int, float)):
+            return float(v)
+    return 0.0
+
+def group(task):
+    name = str(task.get("name", ""))
+    pid = task.get("pid")
+    if pid in helper_pids:
+        return "helper script (vpn-helper.sh)"
+    if name == "SwiftSshVPN":
+        return "app"
+    if name.startswith("com.swiftsshvpn") or name.startswith("SwiftSshVPNHelp"):
+        return "helper daemon"
+    if name.startswith("hev-socks5"):
+        return "hev"
+    if name == "ssh":
+        return "ssh (all ssh processes)"
+    if name == "DEAD_TASKS" or (isinstance(pid, int) and pid < 0):
+        return "exited processes (whole Mac)"
+    return None
+
+totals = {}
+all_cpu = 0.0
+for t in doc["tasks"]:
+    cpu = num(t, "cputime_ms_per_s")
+    wakeups = num(t, "intr_wakeups_per_s") + num(t, "idle_wakeups_per_s")
+    all_cpu += cpu
+    g = group(t)
+    if g:
+        c = totals.setdefault(g, [0.0, 0.0, 0])
+        c[0] += cpu
+        c[1] += wakeups
+        c[2] += 1
+for g in ["app", "helper daemon", "helper script (vpn-helper.sh)", "hev", "ssh (all ssh processes)", "exited processes (whole Mac)"]:
+    cpu, wakeups, n = totals.get(g, [0.0, 0.0, 0])
+    print(f"INFO  {g:31} {cpu:7.2f} ms CPU/s  {wakeups:7.1f} wakeups/s  ({n} task(s))")
+print(f"INFO  {'all processes':31} {all_cpu:7.2f} ms CPU/s")
+PY
+    then
+        pass "powermetrics sample of $secs s"
+    else
+        fail "could not read powermetrics' output"
+    fi
+    rm -f "$plist"
+    summary
+}
+
 cmd_cleanup() {
     need_sudo
     local vps utun_left
@@ -862,9 +948,9 @@ cmd_cleanup() {
 CMD="${1:-}"
 [ $# -gt 0 ] && shift
 case "$CMD" in
-    routes|leak|fault|soak|dns|cleanup) ;;
+    routes|leak|fault|soak|dns|cleanup|idle) ;;
     *)
-        sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
         exit 1
         ;;
 esac

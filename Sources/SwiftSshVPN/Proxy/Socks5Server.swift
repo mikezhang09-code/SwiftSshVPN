@@ -346,6 +346,9 @@ final class Socks5Server: @unchecked Sendable {
                 },
                 onUdpReply: { [weak self] datagram, addr, addrLen in
                     self?.sendUdpDatagram(datagram, to: UdpClient(addr: addr, addrLen: addrLen, relay: nil))
+                },
+                onQueueFullDrop: { [weak self] in
+                    self?.metricsCollector?.recordUdpRelayQueueDrop()
                 }
             )
             self.udpgwClient = client
@@ -353,10 +356,15 @@ final class Socks5Server: @unchecked Sendable {
         }
     }
 
+    /// Receive buffer for the UDP relay, sized for the largest UDP payload, and reused (only
+    /// touched on `udpQueue`, where every relay socket is read). It was 4,096 bytes and
+    /// allocated on every drain, and a larger datagram was cut short without notice (plan N8).
+    private var udpReceiveBuffer = [UInt8](repeating: 0, count: Socks5Server.udpReceiveBufferSize)
+    static let udpReceiveBufferSize = 65_536
+
     /// Reads every waiting datagram from the shared relay socket (`relay == nil`) or from one
     /// association's socket.
     private func drainUdpSocket(relay: UdpAssociationRelay? = nil) {
-        var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
             let fd: Int32
             if let relay {
@@ -366,26 +374,51 @@ final class Socks5Server: @unchecked Sendable {
                 fd = udpFd
             }
             guard fd >= 0 else { break }
-            var srcAddr = sockaddr_storage()
-            var srcLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
-            let n = withUnsafeMutablePointer(to: &srcAddr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.recvfrom(fd, &buffer, buffer.count, 0, $0, &srcLen)
-                }
-            }
-            if n <= 0 {
-                if n < 0 && errno == EINTR { continue }
-                break
-            }
+            guard let datagram = Self.receiveDatagram(fd: fd, into: &udpReceiveBuffer) else { break }
             if let relay {
                 relay.activity &+= 1
                 if relay.peer == nil {
-                    let key = Self.peerKey(srcAddr, srcLen)
+                    let key = Self.peerKey(datagram.addr, datagram.addrLen)
                     relay.peer = key
                     relaysByPeer[key] = relay
                 }
             }
-            handleUdpDatagram(buffer[0..<n], from: UdpClient(addr: srcAddr, addrLen: srcLen, relay: relay))
+            if datagram.truncated {
+                metricsCollector?.recordUdpTruncatedDatagram()
+                logError("[UDP] dropped a datagram larger than \(udpReceiveBuffer.count) bytes")
+                continue
+            }
+            handleUdpDatagram(
+                udpReceiveBuffer[0..<datagram.length],
+                from: UdpClient(addr: datagram.addr, addrLen: datagram.addrLen, relay: relay)
+            )
+        }
+    }
+
+    /// Reads one datagram from `fd` into `buffer`. Nil when nothing is waiting or on error.
+    /// `truncated` is set when the datagram did not fit (`MSG_TRUNC`).
+    static func receiveDatagram(
+        fd: Int32,
+        into buffer: inout [UInt8]
+    ) -> (length: Int, addr: sockaddr_storage, addrLen: socklen_t, truncated: Bool)? {
+        var srcAddr = sockaddr_storage()
+        while true {
+            var msg = msghdr()
+            let n: Int = buffer.withUnsafeMutableBytes { raw in
+                var iov = iovec(iov_base: raw.baseAddress, iov_len: raw.count)
+                return withUnsafeMutablePointer(to: &srcAddr) { addrPtr in
+                    withUnsafeMutablePointer(to: &iov) { iovPtr in
+                        msg.msg_name = UnsafeMutableRawPointer(addrPtr)
+                        msg.msg_namelen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                        msg.msg_iov = iovPtr
+                        msg.msg_iovlen = 1
+                        return Darwin.recvmsg(fd, &msg, 0)
+                    }
+                }
+            }
+            if n < 0 && errno == EINTR { continue }
+            guard n >= 0 else { return nil }
+            return (n, srcAddr, msg.msg_namelen, (msg.msg_flags & MSG_TRUNC) != 0)
         }
     }
 
@@ -2237,7 +2270,9 @@ private final class Socks5TcpConnection: @unchecked Sendable {
             if command == 3 {
                 phase = .udpControl
                 let blocked = isKillSwitchBlocking()
-                metricsCollector?.recordUdpAssociationOpened(whileBlocked: blocked)
+                if let peak = metricsCollector?.recordUdpAssociationOpened(whileBlocked: blocked) {
+                    transport.log("[UDP] \(peak) associations open at once, a new peak (kill switch \(blocked ? "blocking" : "off"))")
+                }
                 countsAsUdpAssociation = true
                 // Its own socket, so the server knows which datagrams are this association's
                 // and can end it once its DNS answers are out.

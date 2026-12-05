@@ -176,12 +176,19 @@ struct RuntimeMetricsSnapshot: Equatable, Sendable {
     var dnsTruncatedReplies: UInt64 = 0
     /// DNS queries answered SERVFAIL because the kill switch was blocking (also in dnsPolicyBlocks).
     var dnsKillSwitchAnswers: UInt64 = 0
+    /// udpgw frames dropped because too many bytes already waited for the worker.
+    var udpRelayQueueDrops: UInt64 = 0
+    /// Datagrams from hev larger than the relay's receive buffer, dropped.
+    var udpTruncatedDatagrams: UInt64 = 0
     /// UDP associations hev opened, in total and while the kill switch was blocking.
     var udpAssociations: UInt64 = 0
     var udpAssociationsWhileBlocked: UInt64 = 0
     /// UDP associations open at the last sample, and the most open at once since connecting.
     var udpAssociationsOpen: Int = 0
     var udpAssociationsPeak: Int = 0
+    /// When that peak was reached, and whether the kill switch was blocking then.
+    var udpAssociationsPeakAt: Date?
+    var udpAssociationsPeakWhileBlocked = false
     /// Datagrams to a port other than 53 that were dropped (no UDP relay, or the kill switch).
     var udpNonDnsDropped: UInt64 = 0
     /// Associations the server ended once every DNS query on them had its answer, instead of
@@ -224,10 +231,14 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
     private var dnsDeadlineExpired: UInt64 = 0
     private var dnsTruncatedReplies: UInt64 = 0
     private var dnsKillSwitchAnswers: UInt64 = 0
+    private var udpRelayQueueDrops: UInt64 = 0
+    private var udpTruncatedDatagrams: UInt64 = 0
     private var udpAssociations: UInt64 = 0
     private var udpAssociationsWhileBlocked: UInt64 = 0
     private var udpAssociationsOpen: Int = 0
     private var udpAssociationsPeak: Int = 0
+    private var udpAssociationsPeakAt: Date?
+    private var udpAssociationsPeakWhileBlocked = false
     private var udpNonDnsDropped: UInt64 = 0
     private var udpAssociationsEndedAfterAnswer: UInt64 = 0
     private var dnsPendingQuestions: Int = 0
@@ -264,12 +275,25 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
     func recordUdpNonDnsDropped() { lock.withLock { udpNonDnsDropped &+= 1 } }
     func recordUdpAssociationEndedAfterAnswer() { lock.withLock { udpAssociationsEndedAfterAnswer &+= 1 } }
 
-    func recordUdpAssociationOpened(whileBlocked: Bool) {
+    func recordUdpRelayQueueDrop() { lock.withLock { udpRelayQueueDrops &+= 1 } }
+    func recordUdpTruncatedDatagram() { lock.withLock { udpTruncatedDatagrams &+= 1 } }
+
+    /// A new peak is worth a log line each time it reaches another multiple of this.
+    static let udpAssociationsPeakLogStep = 100
+
+    /// Returns the number open when this association sets a new peak that is a multiple of
+    /// `udpAssociationsPeakLogStep`, so the caller can log when it happened; nil otherwise.
+    @discardableResult
+    func recordUdpAssociationOpened(whileBlocked: Bool, now: Date = Date()) -> Int? {
         lock.withLock {
             udpAssociations &+= 1
             if whileBlocked { udpAssociationsWhileBlocked &+= 1 }
             udpAssociationsOpen += 1
-            udpAssociationsPeak = max(udpAssociationsPeak, udpAssociationsOpen)
+            guard udpAssociationsOpen > udpAssociationsPeak else { return nil }
+            udpAssociationsPeak = udpAssociationsOpen
+            udpAssociationsPeakAt = now
+            udpAssociationsPeakWhileBlocked = whileBlocked
+            return udpAssociationsPeak % Self.udpAssociationsPeakLogStep == 0 ? udpAssociationsPeak : nil
         }
     }
 
@@ -323,10 +347,14 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
                 dnsDeadlineExpired: dnsDeadlineExpired,
                 dnsTruncatedReplies: dnsTruncatedReplies,
                 dnsKillSwitchAnswers: dnsKillSwitchAnswers,
+                udpRelayQueueDrops: udpRelayQueueDrops,
+                udpTruncatedDatagrams: udpTruncatedDatagrams,
                 udpAssociations: udpAssociations,
                 udpAssociationsWhileBlocked: udpAssociationsWhileBlocked,
                 udpAssociationsOpen: udpAssociationsOpen,
                 udpAssociationsPeak: udpAssociationsPeak,
+                udpAssociationsPeakAt: udpAssociationsPeakAt,
+                udpAssociationsPeakWhileBlocked: udpAssociationsPeakWhileBlocked,
                 udpNonDnsDropped: udpNonDnsDropped,
                 udpAssociationsEndedAfterAnswer: udpAssociationsEndedAfterAnswer,
                 dnsPendingQuestions: dnsPendingQuestions,
@@ -362,9 +390,13 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
             dnsDeadlineExpired = 0
             dnsTruncatedReplies = 0
             dnsKillSwitchAnswers = 0
+            udpRelayQueueDrops = 0
+            udpTruncatedDatagrams = 0
             udpAssociations = 0
             udpAssociationsWhileBlocked = 0
             udpAssociationsPeak = udpAssociationsOpen
+            udpAssociationsPeakAt = nil
+            udpAssociationsPeakWhileBlocked = false
             udpNonDnsDropped = 0
             udpAssociationsEndedAfterAnswer = 0
             dnsPendingQuestions = 0
@@ -700,10 +732,14 @@ struct SupportBundleExporter {
                 "dnsDeadlineExpired": snapshot.dnsDeadlineExpired,
                 "dnsTruncatedReplies": snapshot.dnsTruncatedReplies,
                 "dnsKillSwitchAnswers": snapshot.dnsKillSwitchAnswers,
+                "udpRelayQueueDrops": snapshot.udpRelayQueueDrops,
+                "udpTruncatedDatagrams": snapshot.udpTruncatedDatagrams,
                 "udpAssociations": snapshot.udpAssociations,
                 "udpAssociationsWhileBlocked": snapshot.udpAssociationsWhileBlocked,
                 "udpAssociationsOpen": UInt64(snapshot.udpAssociationsOpen),
                 "udpAssociationsPeak": UInt64(snapshot.udpAssociationsPeak),
+                "udpAssociationsPeakAtUnix": UInt64(max(0, snapshot.udpAssociationsPeakAt?.timeIntervalSince1970 ?? 0)),
+                "udpAssociationsPeakWhileBlocked": snapshot.udpAssociationsPeakWhileBlocked ? 1 : 0,
                 "udpNonDnsDropped": snapshot.udpNonDnsDropped,
                 "udpAssociationsEndedAfterAnswer": snapshot.udpAssociationsEndedAfterAnswer,
                 "dnsPendingQuestions": UInt64(snapshot.dnsPendingQuestions),
