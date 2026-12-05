@@ -734,8 +734,14 @@ cmd_dns() {
     local name="${DNS_BIG_NAME:-google.com}" type="${DNS_BIG_TYPE:-TXT}"
     local out size rsize flags n plain signed again nx1 nx2 nxname
 
-    out="$(dig @1.1.1.1 +tcp +time=5 +tries=1 "$type" "$name" 2>/dev/null)"
-    size="$(echo "$out" | dig_size)"
+    # Up to three tries: in the first seconds after connecting, the app may still be moving its
+    # SSH workers (round 8b).
+    for n in 1 2 3; do
+        out="$(dig @1.1.1.1 +tcp +time=5 +tries=1 "$type" "$name" 2>/dev/null)"
+        size="$(echo "$out" | dig_size)"
+        [ -n "$size" ] && break
+        [ "$n" -lt 3 ] && sleep 5
+    done
     if [ -z "$size" ]; then
         fail "$type $name over TCP: no answer, so the size checks cannot run"
     else

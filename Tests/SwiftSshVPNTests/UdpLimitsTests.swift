@@ -28,6 +28,33 @@ final class UdpLimitsTests: XCTestCase {
         XCTAssertEqual(snap.udpTruncatedDatagrams, 0)
     }
 
+    /// Round 9 found a peak of 562 associations but not when it happened.
+    func testAssociationPeakRecordsWhenAndUnderWhichState() {
+        let metrics = RuntimeMetricsCollector()
+        let step = RuntimeMetricsCollector.udpAssociationsPeakLogStep
+        var logged: [Int] = []
+        let first = Date(timeIntervalSince1970: 1_000)
+        for i in 0..<(step * 2) {
+            if let peak = metrics.recordUdpAssociationOpened(whileBlocked: i >= step, now: first.addingTimeInterval(Double(i))) {
+                logged.append(peak)
+            }
+        }
+        XCTAssertEqual(logged, [step, step * 2], "one log line per step, not per association")
+        var snap = metrics.buildSnapshot(bytesSent: 0, bytesReceived: 0, workers: [])
+        XCTAssertEqual(snap.udpAssociationsPeak, step * 2)
+        XCTAssertEqual(snap.udpAssociationsPeakAt, first.addingTimeInterval(Double(step * 2 - 1)))
+        XCTAssertTrue(snap.udpAssociationsPeakWhileBlocked)
+
+        metrics.recordUdpAssociationClosed()
+        XCTAssertNil(metrics.recordUdpAssociationOpened(whileBlocked: false), "back to the peak, not above it")
+        snap = metrics.buildSnapshot(bytesSent: 0, bytesReceived: 0, workers: [])
+        XCTAssertTrue(snap.udpAssociationsPeakWhileBlocked, "the earlier peak is kept")
+
+        metrics.reset()
+        snap = metrics.buildSnapshot(bytesSent: 0, bytesReceived: 0, workers: [])
+        XCTAssertNil(snap.udpAssociationsPeakAt)
+    }
+
     func testReceiveDatagramReportsTruncationAndTheSender() throws {
         let receiver = try boundUdpSocket()
         defer { Darwin.close(receiver.fd) }

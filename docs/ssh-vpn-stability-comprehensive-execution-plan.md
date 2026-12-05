@@ -101,13 +101,11 @@ Only if DNS-only outages return:
 
 **Implemented on PR #14 (Sprint 7) ([sprint7-mac-validation.md](sprint7-mac-validation.md)). Round 8: the DNS changes worked, and only 2 of 2,270 replies needed truncation. hev reached 1,894 UDP sockets 2 s into a kill-switch window, so associations opened under the kill switch now close after 0.5 s, and new counters record what opens them.**
 
-**Round 8b: N5 done; the counters found a DNS retry loop.**
-- Under the kill switch, each immediate SERVFAIL is followed at once by a retry from a new port, and each retry is a new hev session. That came to 9,188 associations for 9,210 SERVFAILs, about 100 a second.
-- `udpAssociationsPeak` reached 865 (about 1,730 of hev's 2,046 UDP sockets).
-- Next: end each association once its answer is sent, using a relay port per association (see N4), or stop answering at once under the kill switch.
 - TTL 0 is not cached. Negative answers use the SOA's negative TTL, capped at 5 min, or 5 s without an SOA.
 - The cache and coalescing key includes RD, AD, CD, EDNS presence, DO and the EDNS options.
 - Replies over the client's UDP size are sent truncated with TC set, and counted as `dnsTruncatedReplies`.
+
+**Round 8b: N5 done (merged as `3852424`).** The new counters found a DNS retry loop under the kill switch, now N9.
 
 The review findings that led to it:
 
@@ -125,7 +123,23 @@ The cache and coalescing key is the question only, so a reply is reused between 
 
 Existing tests encode the fixed NXDOMAIN policy and need updating.
 
+### N9 — P1: End DNS associations once answered; pace kill-switch answers
+
+**Implemented on PR #15 (Sprint 8) ([sprint8-mac-validation.md](sprint8-mac-validation.md)); Mac round 9 pending.**
+
+Round 8b's counters:
+- `dnsKillSwitchAnswers` 9,210 against `udpAssociationsWhileBlocked` 9,188, and `udpNonDnsDropped` 0. Under the kill switch, each immediate SERVFAIL was followed at once by a retry from a new port, and each retry was a new hev session, about 100 a second.
+- `udpAssociationsPeak` reached 865 (about 1,730 of hev's 2,046 UDP sockets). Outside the kill switch, each DNS association was still kept for its whole 10 s lifetime after its answer.
+
+Changes:
+- **A relay socket per association.** Each UDP ASSOCIATE gets its own loopback socket, named in the reply. hev connects its session's socket to it, so the server knows which association a datagram belongs to. The shared relay socket remains as a fallback.
+- **End once answered.** When every DNS query on an association has its answer and nothing more arrives for 0.25 s, the server closes the control connection, which ends hev's session. hev reads a reply already queued on its socket before it notices the close, so the answer still arrives. Associations that relayed other UDP (udpgw) keep their lifetime.
+- **Paced kill-switch answers.** A query that arrives while the kill switch blocks gets its SERVFAIL after 0.5 s. If the kill switch lifts meanwhile, the query is forwarded instead. Associations opened under the kill switch close after 1 s at most.
+- **Counter:** `udpAssociationsEndedAfterAnswer`.
+
 ### N6 — P2: Benchmarks that can guide tuning
+
+Planned as Sprint 9, together with removing the **Multi-Queue** switch from the profile editor. hev ignores that setting on macOS (`hev_tunnel_open` in `hev-tunnel-macos.c` never uses it), so the switch changes nothing. Keep the saved field so older profiles still load.
 
 The in-app benchmark uses the SOCKS server whenever one exists, so it never measures hev, utun or the system resolver. Its three sequential downloads can also reuse one connection, so they say nothing about the worker pool.
 

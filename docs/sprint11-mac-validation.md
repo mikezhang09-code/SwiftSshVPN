@@ -16,6 +16,12 @@ Sprint 11 implements N8 of the [execution plan](ssh-vpn-stability-comprehensive-
   - The buffer is 64 KB, enough for any UDP payload, and reused.
   - Reads use `recvmsg`, so a datagram that does not fit is detected (`MSG_TRUNC`). It is dropped, logged and counted as `udpTruncatedDatagrams`, rather than forwarded cut.
 
+**When the association peak happened.**
+- **Why:** round 9 found a peak of 562 UDP associations open at once, but not when it happened or whether the kill switch was on.
+- **Now:**
+  - The support bundle gives the peak's time (`udpAssociationsPeakAtUnix`) and whether the kill switch was blocking then (`udpAssociationsPeakWhileBlocked`).
+  - Each time the peak reaches another 100, the log says so: `[UDP] 300 associations open at once, a new peak (kill switch off)`.
+
 **Idle measurement (`Scripts/mac-validate.sh idle`).**
 - **Why:** the helper's watchdog wakes every 250 ms and checks the network every 2 s with external commands. The plan says to measure before changing it, and changing it means a password prompt.
 - **What it does:**
@@ -44,6 +50,7 @@ The helper is unchanged, so there is no password prompt.
 
 Expected:
 - **`idle`, connected against disconnected:** the difference shows what the VPN costs while idle. If the helper script and exited processes add more than a few ms of CPU per second, or more than about 10 wakeups per second, slowing the watchdog is worth a helper change in a later sprint.
+- **Association peak:** if `udpAssociationsPeak` passes 100, the `[UDP] … a new peak` lines in `disconnects.log` show when, and the kill switch state shows whether it came from a broken pool or a kill-switch window.
 - **Support bundle:** `udpTruncatedDatagrams` is 0. `udpRelayQueueDrops` is 0 unless a worker stalled while the UDP relay was on.
 
 ## Results
