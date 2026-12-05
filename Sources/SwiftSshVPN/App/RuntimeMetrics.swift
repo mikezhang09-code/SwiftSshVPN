@@ -176,6 +176,10 @@ struct RuntimeMetricsSnapshot: Equatable, Sendable {
     var dnsTruncatedReplies: UInt64 = 0
     /// DNS queries answered SERVFAIL because the kill switch was blocking (also in dnsPolicyBlocks).
     var dnsKillSwitchAnswers: UInt64 = 0
+    /// udpgw frames dropped because too many bytes already waited for the worker.
+    var udpRelayQueueDrops: UInt64 = 0
+    /// Datagrams from hev larger than the relay's receive buffer, dropped.
+    var udpTruncatedDatagrams: UInt64 = 0
     /// UDP associations hev opened, in total and while the kill switch was blocking.
     var udpAssociations: UInt64 = 0
     var udpAssociationsWhileBlocked: UInt64 = 0
@@ -221,6 +225,8 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
     private var dnsDeadlineExpired: UInt64 = 0
     private var dnsTruncatedReplies: UInt64 = 0
     private var dnsKillSwitchAnswers: UInt64 = 0
+    private var udpRelayQueueDrops: UInt64 = 0
+    private var udpTruncatedDatagrams: UInt64 = 0
     private var udpAssociations: UInt64 = 0
     private var udpAssociationsWhileBlocked: UInt64 = 0
     private var udpAssociationsOpen: Int = 0
@@ -258,6 +264,9 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
     func recordDnsTruncatedReply() { lock.withLock { dnsTruncatedReplies &+= 1 } }
     func recordDnsKillSwitchAnswer() { lock.withLock { dnsKillSwitchAnswers &+= 1 } }
     func recordUdpNonDnsDropped() { lock.withLock { udpNonDnsDropped &+= 1 } }
+
+    func recordUdpRelayQueueDrop() { lock.withLock { udpRelayQueueDrops &+= 1 } }
+    func recordUdpTruncatedDatagram() { lock.withLock { udpTruncatedDatagrams &+= 1 } }
 
     func recordUdpAssociationOpened(whileBlocked: Bool) {
         lock.withLock {
@@ -318,6 +327,8 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
                 dnsDeadlineExpired: dnsDeadlineExpired,
                 dnsTruncatedReplies: dnsTruncatedReplies,
                 dnsKillSwitchAnswers: dnsKillSwitchAnswers,
+                udpRelayQueueDrops: udpRelayQueueDrops,
+                udpTruncatedDatagrams: udpTruncatedDatagrams,
                 udpAssociations: udpAssociations,
                 udpAssociationsWhileBlocked: udpAssociationsWhileBlocked,
                 udpAssociationsOpen: udpAssociationsOpen,
@@ -356,6 +367,8 @@ final class RuntimeMetricsCollector: @unchecked Sendable {
             dnsDeadlineExpired = 0
             dnsTruncatedReplies = 0
             dnsKillSwitchAnswers = 0
+            udpRelayQueueDrops = 0
+            udpTruncatedDatagrams = 0
             udpAssociations = 0
             udpAssociationsWhileBlocked = 0
             udpAssociationsPeak = udpAssociationsOpen
@@ -693,6 +706,8 @@ struct SupportBundleExporter {
                 "dnsDeadlineExpired": snapshot.dnsDeadlineExpired,
                 "dnsTruncatedReplies": snapshot.dnsTruncatedReplies,
                 "dnsKillSwitchAnswers": snapshot.dnsKillSwitchAnswers,
+                "udpRelayQueueDrops": snapshot.udpRelayQueueDrops,
+                "udpTruncatedDatagrams": snapshot.udpTruncatedDatagrams,
                 "udpAssociations": snapshot.udpAssociations,
                 "udpAssociationsWhileBlocked": snapshot.udpAssociationsWhileBlocked,
                 "udpAssociationsOpen": UInt64(snapshot.udpAssociationsOpen),

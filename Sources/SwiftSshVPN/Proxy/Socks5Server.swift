@@ -358,6 +358,9 @@ final class Socks5Server: @unchecked Sendable {
                 },
                 onUdpReply: { [weak self] datagram, addr, addrLen in
                     self?.sendUdpDatagram(datagram, to: addr, addrLen: addrLen)
+                },
+                onQueueFullDrop: { [weak self] in
+                    self?.metricsCollector?.recordUdpRelayQueueDrop()
                 }
             )
             self.udpgwClient = client
@@ -365,21 +368,48 @@ final class Socks5Server: @unchecked Sendable {
         }
     }
 
+    /// Receive buffer for the UDP relay, sized for the largest UDP payload, and reused (only
+    /// touched on `udpQueue`). It was 4,096 bytes and allocated on every drain, and a larger
+    /// datagram was cut short without notice (plan N8).
+    private var udpReceiveBuffer = [UInt8](repeating: 0, count: Socks5Server.udpReceiveBufferSize)
+    static let udpReceiveBufferSize = 65_536
+
     private func drainUdpSocket() {
-        var buffer = [UInt8](repeating: 0, count: 4096)
         while udpFd >= 0 {
-            var srcAddr = sockaddr_storage()
-            var srcLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
-            let n = withUnsafeMutablePointer(to: &srcAddr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.recvfrom(udpFd, &buffer, buffer.count, 0, $0, &srcLen)
+            guard let datagram = Self.receiveDatagram(fd: udpFd, into: &udpReceiveBuffer) else { break }
+            if datagram.truncated {
+                metricsCollector?.recordUdpTruncatedDatagram()
+                logError("[UDP] dropped a datagram larger than \(udpReceiveBuffer.count) bytes")
+                continue
+            }
+            handleUdpDatagram(udpReceiveBuffer[0..<datagram.length], from: datagram.addr, addrLen: datagram.addrLen)
+        }
+    }
+
+    /// Reads one datagram from `fd` into `buffer`. Nil when nothing is waiting or on error.
+    /// `truncated` is set when the datagram did not fit (`MSG_TRUNC`).
+    static func receiveDatagram(
+        fd: Int32,
+        into buffer: inout [UInt8]
+    ) -> (length: Int, addr: sockaddr_storage, addrLen: socklen_t, truncated: Bool)? {
+        var srcAddr = sockaddr_storage()
+        while true {
+            var msg = msghdr()
+            let n: Int = buffer.withUnsafeMutableBytes { raw in
+                var iov = iovec(iov_base: raw.baseAddress, iov_len: raw.count)
+                return withUnsafeMutablePointer(to: &srcAddr) { addrPtr in
+                    withUnsafeMutablePointer(to: &iov) { iovPtr in
+                        msg.msg_name = UnsafeMutableRawPointer(addrPtr)
+                        msg.msg_namelen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                        msg.msg_iov = iovPtr
+                        msg.msg_iovlen = 1
+                        return Darwin.recvmsg(fd, &msg, 0)
+                    }
                 }
             }
-            if n <= 0 {
-                if n < 0 && errno == EINTR { continue }
-                break
-            }
-            handleUdpDatagram(buffer[0..<n], from: srcAddr, addrLen: srcLen)
+            if n < 0 && errno == EINTR { continue }
+            guard n >= 0 else { return nil }
+            return (n, srcAddr, msg.msg_namelen, (msg.msg_flags & MSG_TRUNC) != 0)
         }
     }
 
