@@ -72,4 +72,5 @@ Expected:
 
 | Date | Build | Check | Result | Notes |
 |---|---|---|---|---|
+| 2026-12-06 | `52ecd72` | App CPU while idle, main window closed (`ps`, 6 readings) | Passed | 7.0, 3.6, 3.8, 3.7, 3.2, 3.9%, against 9 to 37% before the UI update change. |
 | | (this branch) | Round 11: idle cost, soak | Not yet run | |
