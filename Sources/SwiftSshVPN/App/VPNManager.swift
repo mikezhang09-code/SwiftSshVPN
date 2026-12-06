@@ -281,12 +281,27 @@ struct ThroughputSample: Identifiable {
 @MainActor
 final class VPNManager: ObservableObject, VpnSessionDelegate {
     @Published var state: VPNState = .disconnected {
-        didSet { noteStateTransition(from: oldValue) }
+        didSet {
+            connectionIndicator.update(isConnected: state.isConnected)
+            noteStateTransition(from: oldValue)
+        }
     }
+    /// Connected or not, for the menu bar icon; changes only when that flips.
+    let connectionIndicator = ConnectionIndicator()
     @Published var activeConnections: Int = 0
     @Published var bytesSent: UInt64 = 0
     @Published var bytesReceived: UInt64 = 0
-    @Published var logs: [String] = []
+    /// What the log panel shows. It trails `logBuffer` by up to `uiUpdateInterval`.
+    @Published private(set) var logs: [String] = []
+    /// Every log line as it is written, newest 300; snapshots and support bundles read this.
+    private var logBuffer = BoundedLogBuffer(capacity: 300)
+    /// Traffic counters from the SOCKS server, waiting for the next UI update.
+    private var pendingTraffic: (connections: Int, sent: UInt64, received: UInt64)?
+    /// Log lines and traffic counters reach the UI at most this often (see UiUpdateCoalescer).
+    static let uiUpdateInterval: TimeInterval = 1.0
+    private lazy var uiUpdates = UiUpdateCoalescer(interval: Self.uiUpdateInterval) { [weak self] in
+        self?.publishPendingUiState()
+    }
 
     @Published var hostKeyPrompt: HostKeyPrompt?
     @Published var secretPrompt: SecretPrompt?
@@ -400,6 +415,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         supervisor.beginAttempt(id: attemptId)
         poolEscalationBudget.reset()
         activeProfile = profile
+        pendingTraffic = nil
         bytesSent = 0
         bytesReceived = 0
         activeConnections = 0
@@ -2201,6 +2217,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
 
         // Preserve the running byte totals if a full listener rebind is required.
+        uiUpdates.flushNow()
         trafficBaseTx = bytesSent
         trafficBaseRx = bytesReceived
 
@@ -2358,15 +2375,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 // to the user as the session's totals resetting to zero.
                 let nextTx = self.trafficBaseTx &+ tx
                 let nextRx = self.trafficBaseRx &+ rx
-                if self.activeConnections != conns {
-                    self.activeConnections = conns
-                }
-                if self.bytesSent != nextTx {
-                    self.bytesSent = nextTx
-                }
-                if self.bytesReceived != nextRx {
-                    self.bytesReceived = nextRx
-                }
+                self.pendingTraffic = (conns, nextTx, nextRx)
+                self.uiUpdates.request()
             }
         }
         serverRef.value = server
@@ -3512,6 +3522,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         throughputTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // Brings the traffic counters up to date, in the same update as the rest.
+                self.uiUpdates.flushNow()
                 let txDelta = self.bytesSent >= self.lastSampledTx ? Double(self.bytesSent - self.lastSampledTx) : 0
                 let rxDelta = self.bytesReceived >= self.lastSampledRx ? Double(self.bytesReceived - self.lastSampledRx) : 0
                 self.lastSampledTx = self.bytesSent
@@ -3978,7 +3990,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             utunName: activeUtunName,
             bytesSent: bytesSent,
             bytesReceived: bytesReceived,
-            logs: logs
+            logs: logBuffer.lines
         )
         if let first = written.first {
             appendLog("[Log] Saved \(event) snapshot -> \(first.path)")
@@ -4144,7 +4156,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             utunName: activeUtunName,
             snapshot: snapshot,
             events: eventBuffer.snapshot(),
-            logs: logs,
+            logs: logBuffer.lines,
             websiteChecks: websiteCheckResults,
             benchmarks: benchmarkHistory.map { item in
                 "\(ISO8601DateFormatter().string(from: item.finishedAt)) \(item.summary)"
@@ -4158,9 +4170,31 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
     func appendLog(_ text: String) {
         let timestamp = Self.logTimeFormatter.string(from: Date())
-        logs.append("[\(timestamp)] \(text)")
-        if logs.count > 300 {
-            logs.removeFirst(logs.count - 300)
+        logBuffer.append("[\(timestamp)] \(text)")
+        uiUpdates.request()
+    }
+
+    func clearLogs() {
+        logBuffer.removeAll()
+        uiUpdates.flushNow()
+    }
+
+    /// Hands waiting log lines and traffic counters to the UI in one go.
+    private func publishPendingUiState() {
+        if let lines = logBuffer.takeIfChanged() {
+            logs = lines
+        }
+        if let traffic = pendingTraffic {
+            pendingTraffic = nil
+            if activeConnections != traffic.connections {
+                activeConnections = traffic.connections
+            }
+            if bytesSent != traffic.sent {
+                bytesSent = traffic.sent
+            }
+            if bytesReceived != traffic.received {
+                bytesReceived = traffic.received
+            }
         }
     }
 }

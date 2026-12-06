@@ -114,6 +114,31 @@ resolve_physical_network() {
     fi
 }
 
+# The part of resolve_physical_network the watchdog needs every check: interface, gateway and
+# address. It runs 3 commands; the full version also runs networksetup and reads every network
+# service, about 50 short-lived processes, and round 11 measured the helper's commands at about
+# 75 ms of CPU a second while idle. The watchdog calls the full version only when this one sees
+# a change (or a refresh is requested), and compares the same three values as before.
+resolve_physical_network_quick() {
+    local parsed gw ifc phys_pair
+    parsed="$(/sbin/route -n get default 2>/dev/null | awk '/gateway:/{g=$2} /interface:/{i=$2} END{print g " " i}')"
+    gw="${parsed%% *}"
+    ifc="${parsed#* }"
+    if [ -z "${ifc:-}" ] || [[ "$ifc" =~ ^(utun|lo|gif|stf|awdl|llw|ppp|ipsec) ]] || [ -z "${gw:-}" ]; then
+        phys_pair="$(/usr/sbin/netstat -rn -f inet 2>/dev/null | awk '$1 == "default" && $4 !~ /^(utun|lo|gif|stf|awdl|llw|ppp|ipsec)/ && $2 ~ /^[0-9]+\./ {print $2 " " $4; exit}')"
+        if [ -n "$phys_pair" ]; then
+            gw="${phys_pair%% *}"
+            ifc="${phys_pair#* }"
+        fi
+    fi
+    CUR_IFACE="${ifc:-}"
+    CUR_GATEWAY="${gw:-}"
+    CUR_ADDR=""
+    if [ -n "$CUR_IFACE" ]; then
+        CUR_ADDR="$(/usr/sbin/ipconfig getifaddr "$CUR_IFACE" 2>/dev/null || true)"
+    fi
+}
+
 tailscale_daemon_running() {
     /usr/bin/pgrep -qf '[Tt]ailscale|io\.tailscale\.ipn'
 }
@@ -471,9 +496,9 @@ switch_vps_bypass_route() {
 # is added again. Round 7 on the Mac: the first SSH attempt after the helper's own refresh
 # failed that way 31 times out of 34, and the first attempt after a rebuild about a second
 # later worked 30 times out of 31. So after a network change the helper adds the VPS route
-# once more after ROUTE_FOLLOWUP_DELAY_TICKS watchdog ticks (0.25 s each). The log line differs
+# once more after ROUTE_FOLLOWUP_DELAY_TICKS watchdog ticks (0.5 s each). The log line differs
 # from "network refresh complete" on purpose: that one makes the app start fresh workers.
-ROUTE_FOLLOWUP_DELAY_TICKS=4
+ROUTE_FOLLOWUP_DELAY_TICKS=2
 ROUTE_FOLLOWUP_TICKS=0
 
 tick_vps_route_followup() {
@@ -1022,7 +1047,11 @@ fi
 echo "running:$UTUN_IF" > "$STATUS_FILE"
 echo "[helper] VPN active on $UTUN_IF"
 
-# Watchdog: exit cleanly on stop/app exit/hev exit, and refresh bypass/DNS on network switches
+# Watchdog: exit cleanly on stop/app exit/hev exit, and refresh bypass/DNS on network switches.
+# It ticks every 0.5 s (it was 0.25 s; each tick starts /bin/sleep) and checks the network every
+# NET_CHECK_EVERY ticks, every 2 s as before.
+WATCHDOG_TICK=0.5
+NET_CHECK_EVERY=4
 NET_CHECK_TICKS=0
 FORCE_NET_REFRESH=0
 NEXT_ROUTE_FOLLOWUP=0
@@ -1043,15 +1072,19 @@ while true; do
     if [ -f "$REFRESH_FILE" ]; then
         rm -f "$REFRESH_FILE"
         FORCE_NET_REFRESH=1
-        NET_CHECK_TICKS=8
+        NET_CHECK_TICKS="$NET_CHECK_EVERY"
     fi
 
     tick_vps_route_followup
 
     NET_CHECK_TICKS=$((NET_CHECK_TICKS + 1))
-    if [ "$NET_CHECK_TICKS" -ge 8 ]; then
+    if [ "$NET_CHECK_TICKS" -ge "$NET_CHECK_EVERY" ]; then
         NET_CHECK_TICKS=0
-        resolve_physical_network
+        resolve_physical_network_quick
+        if [ "$FORCE_NET_REFRESH" -eq 1 ] || [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ] || [ "$CUR_ADDR" != "$IFACE_ADDR" ]; then
+            # Something changed (or a refresh was asked for): read the gateway6 and service too.
+            resolve_physical_network
+        fi
         # An empty CUR_ADDR means the interface has no address yet (mid-rejoin); wait for it
         # rather than treating it as a change. A requested refresh also waits for an address.
         if [ -n "$CUR_IFACE" ] && [ -n "$CUR_GATEWAY" ] && [ -n "$CUR_ADDR" ] && \
@@ -1088,5 +1121,5 @@ while true; do
         fi
     fi
 
-    sleep 0.25
+    sleep "$WATCHDOG_TICK"
 done
