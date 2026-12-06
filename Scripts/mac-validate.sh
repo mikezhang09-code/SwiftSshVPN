@@ -20,7 +20,7 @@
 #   Scripts/mac-validate.sh routewatch [secs] VPN connected: record the route to the VPS, the
 #                                             interfaces and every routing change while you plug
 #                                             in a USB iPhone, unplug it, sleep and wake
-#   Scripts/mac-validate.sh arpflush [rounds] [watch_secs]
+#   Scripts/mac-validate.sh arpflush [rounds] [watch_secs] [static]
 #                                             VPN connected: which kind of route survives the
 #                                             gateway's ARP entry being deleted
 #
@@ -1120,9 +1120,14 @@ PY
 # connect (its immediate result only; the socket closes at once) and, except for the VPS, a
 # small UDP datagram sent on a connected socket, as an established connection would send. Then
 # it watches for watch_secs (default 120) while you plug a USB iPhone in and unplug it.
+# Round 14 showed every form failing alike, the gateway itself included, for 50 to 130 ms.
+# With a third argument `static`, it pins the gateway's ARP entry first (`arp -s`), skips the
+# rounds (`arp -d` would remove the pin) and only watches, to see whether configd's flush
+# leaves a static entry alone. The pin is removed at the end. Setting and removing it each
+# cause one short blip of their own, as `arp -d` does.
 # Writes a report on the Desktop.
 cmd_arpflush() {
-    local rounds="${1:-5}" watch="${2:-120}"
+    local rounds="${1:-5}" watch="${2:-120}" mode="${3:-}" mac=""
     need_sudo
     need_vpn
     if ! command -v python3 >/dev/null 2>&1; then
@@ -1133,9 +1138,24 @@ cmd_arpflush() {
         echo "No physical gateway found."
         exit 1
     fi
+    if [ "$mode" = "static" ]; then
+        mac=$(/usr/sbin/arp -n "$GATEWAY" 2>/dev/null | awk '$3 == "at" && $4 ~ /:/ {print $4; exit}')
+        if [ -z "$mac" ]; then
+            echo "Could not read the gateway's hardware address from: $(/usr/sbin/arp -n "$GATEWAY" 2>&1)"
+            exit 1
+        fi
+        rounds=0
+        sudo -n /usr/sbin/arp -d "$GATEWAY" >/dev/null 2>&1
+        if ! sudo -n /usr/sbin/arp -s "$GATEWAY" "$mac" >/dev/null 2>&1 && \
+           ! sudo -n /usr/sbin/arp -s "$GATEWAY" "$mac" ifscope "$PHYS" >/dev/null 2>&1; then
+            echo "arp -s $GATEWAY $mac failed"
+            exit 1
+        fi
+        info "pinned the gateway: $(/usr/sbin/arp -n "$GATEWAY" 2>&1)"
+    fi
     sudo -n /sbin/route -n add -host 203.0.113.10 "$GATEWAY" >/dev/null 2>&1
     sudo -n /sbin/route -n add -ifscope "$PHYS" -host 203.0.113.11 "$GATEWAY" >/dev/null 2>&1
-    trap 'sudo -n /sbin/route -n delete -host 203.0.113.10 >/dev/null 2>&1; sudo -n /sbin/route -n delete -ifscope "$PHYS" -host 203.0.113.11 >/dev/null 2>&1' EXIT
+    trap 'sudo -n /sbin/route -n delete -host 203.0.113.10 >/dev/null 2>&1; sudo -n /sbin/route -n delete -ifscope "$PHYS" -host 203.0.113.11 >/dev/null 2>&1; [ -n "$mac" ] && sudo -n /usr/sbin/arp -d "$GATEWAY" >/dev/null 2>&1' EXIT
     info "host-via-gw:  $(/sbin/route -n get 203.0.113.10 2>&1 | awk '/interface:|gateway:|flags:/{printf "%s ", $0}')"
     info "host-ifscope: $(/sbin/route -n get -ifscope "$PHYS" 203.0.113.11 2>&1 | awk '/interface:|gateway:|flags:/{printf "%s ", $0}')"
     info "$rounds rounds of deleting the gateway's ARP entry, then $watch s to plug a USB iPhone in and out (Ctrl-C ends the watch)"
@@ -1145,6 +1165,13 @@ cmd_arpflush() {
 import errno, signal, socket, subprocess, sys, time
 
 vps, gateway, phys, rounds, watch = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), float(sys.argv[5])
+
+def arp_entry():
+    out = subprocess.run(["/usr/sbin/arp", "-n", gateway], capture_output=True, text=True).stdout.strip()
+    return out or "(no entry)"
+
+def interfaces():
+    return " ".join(sorted(name for _, name in socket.if_nameindex()))
 IP_BOUND_IF = 25
 ifindex = socket.if_nametoindex(phys)
 stop = False
@@ -1220,7 +1247,18 @@ def watch_window(seconds, t0, label):
     """Probes every 20 ms; returns {probe: [(start_ms, end_ms, errno)]} relative to t0."""
     windows, open_ = {}, {}
     end = time.time() + seconds
+    last_check, last_arp, last_ifs = 0.0, None, None
     while not stop and time.time() < end:
+        if label == "watch" and time.time() - last_check >= 0.5:
+            # USB iPhones appear as new interfaces; the pin (if any) shows as "permanent".
+            last_check = time.time()
+            a, i = arp_entry(), interfaces()
+            if a != last_arp:
+                print("%s gateway ARP      %s" % (stamp(), a), flush=True)
+                last_arp = a
+            if i != last_ifs:
+                print("%s interfaces       %s" % (stamp(), i), flush=True)
+                last_ifs = i
         now = (time.time() - t0) * 1000
         for key, result in sample().items():
             if result != "ok" and key not in open_:
@@ -1262,11 +1300,18 @@ for r in range(1, rounds + 1):
     time.sleep(2)
 
 if not stop and watch > 0:
-    print("\nINFO  now plug a USB iPhone in, wait 20 s, unplug it; repeat if you like. %d s, Ctrl-C ends it." % watch)
-    watch_window(watch, time.time(), "watch")
+    print("\nINFO  now plug a USB iPhone in, wait 30 s, unplug it, wait 30 s; repeat once. %d s, Ctrl-C ends it." % watch)
+    w = watch_window(watch, time.time(), "watch")
+    print("\nDuring the watch (failures per probe):")
+    for k in keys:
+        spans = w.get(k, [])
+        lengths = ["%.0f ms" % (e - s) if e is not None else "to the end" for s, e, _ in spans]
+        print("  %-18s %s" % (k, ("%d: %s" % (len(spans), ", ".join(lengths[:12]))) if spans else "none"))
+    print("INFO  gateway ARP at the end: %s" % arp_entry())
 
-print("\nSummary over the rounds (failures per probe):")
-for k in keys:
+if rounds > 0:
+    print("\nSummary over the rounds (failures per probe):")
+for k in (keys if rounds > 0 else []):
     spans = totals[k]
     if not spans:
         print("  %-18s none" % k)

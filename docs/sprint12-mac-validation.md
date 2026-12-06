@@ -129,10 +129,46 @@ What decides the fix:
 - If `host-ifscope` or `bound-if` shows no failures while `host-via-gw` does, the VPS route (or ssh's socket) moves to that form.
 - If all forms fail, the next candidate is a route that does not need the gateway's ARP entry at all.
 
+## Round 14 findings
+
+2026-12-06 22:00, home Wi-Fi, `arpflush 5 120`.
+
+**Every kind of route failed alike, the gateway itself included.**
+- After each `arp -d`, all probes failed together for 48 to 51 ms:
+  - every route form, `host-ifscope` and `bound-if` included, got `ENETUNREACH`;
+  - the gateway itself got `EHOSTUNREACH`.
+- The real flush (USB iPhone plugged in at 22:02:06, its 169.254 address at 22:02:26) did the same for 126 to 127 ms. The VPN's workers died at the plug.
+- So the route's form is not the cause. While the gateway's ARP entry is being learned again, macOS refuses every send through the gateway at once rather than queueing it, and OpenSSH exits on that error. Re-adding the route faster cannot close a window that is there for every route.
+
+The user also noted that 20 s was too short to unplug before the watch saw it; the watch now asks for 30 s.
+
+## Round 15: does a pinned ARP entry survive configd's flush?
+
+configd deletes cloned (learned) ARP entries. A static entry set with `arp -s` is not cloned, so it may survive. If it does, the helper can pin the gateway's entry while connected, and no send ever fails.
+
+`Scripts/mac-validate.sh arpflush 0 180 static`:
+- reads the gateway's hardware address and pins it with `arp -s`;
+- skips the `arp -d` rounds;
+- probes every 20 ms for 180 s and prints the gateway's ARP entry and the interface list whenever they change;
+- removes the pin at the end.
+
+Setting and removing the pin each cause one blip of about 50 ms, so the VPN may reconnect once at the start and once at the end. That is expected.
+
+Steps:
+1. `git pull` on `sprint12/vps-route`. No rebuild.
+2. Connect in Full VPN mode on home Wi-Fi.
+3. Run `Scripts/mac-validate.sh arpflush 0 180 static`. When it says so, plug the USB iPhone in, wait 30 s, unplug it, wait 30 s, and repeat once. Note the times.
+4. Disconnect, run `Scripts/mac-validate.sh cleanup`, and upload the arpflush report and `logs/disconnects.log` to `test_results/round15/`.
+
+What decides the fix:
+- If no probe fails during the watch and the entry still shows `permanent` at the end: the helper pins the gateway's ARP entry while connected. It sets the pin again after each network change and removes it on disconnect.
+- If the pin is removed or the probes still fail: the fix moves into the app. ssh's connection to the VPS goes through a small relay that retries a send refused with `ENETUNREACH` for up to a second, so ssh never sees the error.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
 |---|---|---|---|---|
 | 2026-12-06 | `29c8636` | Round 12: routewatch through USB plug, unplug and sleep | Cause found | All 7 failures followed configd flushing the gateway's ARP entry; `route get` showed the VPS route unchanged throughout; deleting and re-adding the route fixed each one. |
 | 2026-12-06 | `ace62f5` | Round 13: downloads through USB plug, unplug and sleep | Fail | The watcher re-added the VPS route 83 to 728 ms after each flush; workers carrying a download died in that window 5 times out of 7, and every download was reset. |
-| | (this branch) | Round 14: arpflush, which route survives a flush | Not yet run | |
+| 2026-12-06 | `ace62f5` | Round 14: arpflush, which route survives a flush | None does | All forms, and the gateway itself, failed together: 48 to 51 ms after `arp -d`, 126 to 127 ms after the real flush. |
+| | (this branch) | Round 15: arpflush static, does a pinned entry survive | Not yet run | |
