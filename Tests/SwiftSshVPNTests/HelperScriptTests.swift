@@ -290,6 +290,24 @@ final class HelperScriptTests: XCTestCase {
         XCTAssertNotNil(script.range(of: "\n    tick_vps_route_followup\n"), "the watchdog loop ticks the follow-up")
     }
 
+    func testWatchdogChecksTheNetworkCheaplyAndReadsServicesOnlyOnAChange() throws {
+        // Round 11: the helper's commands cost about 75 ms of CPU a second while idle, mostly
+        // networksetup and the per-line greps run every 2 s. The loop text is checked here.
+        let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
+        let loop = try XCTUnwrap(script.range(of: "NET_CHECK_TICKS=0\nwhile true; do")).lowerBound
+        let body = String(script[loop...])
+        let quick = try XCTUnwrap(body.range(of: "        resolve_physical_network_quick\n"))
+        let full = try XCTUnwrap(body.range(of: "            resolve_physical_network\n"))
+        XCTAssertTrue(quick.lowerBound < full.lowerBound, "the full read follows the quick one")
+        let between = body[quick.upperBound..<full.lowerBound]
+        XCTAssertTrue(between.contains(#"[ "$CUR_IFACE" != "$IFACE" ]"#) && between.contains(#"[ "$FORCE_NET_REFRESH" -eq 1 ]"#),
+                      "the full read runs only on a change or a requested refresh")
+        XCTAssertTrue(script.contains("WATCHDOG_TICK=0.5") && script.contains("NET_CHECK_EVERY=4"),
+                      "a 0.5 s tick, and the network checked every 2 s as before")
+        XCTAssertTrue(script.contains("ROUTE_FOLLOWUP_DELAY_TICKS=2"), "the VPS route follow-up still waits about 1 s")
+        XCTAssertTrue(body.contains(#"sleep "$WATCHDOG_TICK""#))
+    }
+
     // MARK: - C1: IPv6 readiness
 
     func testIpv6ReadinessRequiresBothRoutesOnlyWhenIpv6CanLeak() throws {

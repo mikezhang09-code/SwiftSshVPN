@@ -68,9 +68,54 @@ Expected:
 - **App CPU while idle:** the `ps` loop should stay at a few percent, against 9 to 37% before. If it does not, run `/usr/bin/sample SwiftSshVPN 15 -file ~/Desktop/swiftsshvpn-sample.txt` and add the file.
 - **Support bundle:** `udpTruncatedDatagrams` is 0. `udpRelayQueueDrops` is 0 unless a worker stalled while the UDP relay was on.
 
+## Round 11 findings
+
+Build `52ecd72`, on the hotspot. Two `idle` samples of 120 s while connected, one while disconnected, and a 30-minute soak.
+
+| ms of CPU per second (wakeups per second) | Connected | Connected | Disconnected |
+|---|---|---|---|
+| App | 85 (15) | 89 (15) | 11 (4) |
+| Helper daemon | 9.5 | 9.4 | 0 |
+| Helper script | 15 (71) | 13 (73) | 0 |
+| hev | 0.5 (8) | 0.5 (8) | 0 |
+| ssh workers | 0.7 | 0.5 | 0 |
+| Exited processes (whole Mac) | 104 | 106 | 30 |
+
+- **The VPN costs about 185 ms of CPU a second while idle,** about 18% of one core.
+  - **Helper, about 100 ms:** the script itself, its daemon, and about 75 ms in the short-lived commands it starts (exited processes: 105 connected, against 30 disconnected).
+  - **App, about 75 ms** more than when disconnected, even after the UI change above.
+  - hev and ssh cost almost nothing.
+- **Where the helper's cost comes from.** Every 2 s its network check ran `route`, `ipconfig`, `networksetup -listnetworkserviceorder`, and a grep for each line of that list: about 50 processes. It also started `/bin/sleep` 4 times a second.
+- **Soak:** 30 of 30 samples passed, with no outage and no worker change. Memory stayed flat (app 188 MB, hev 16 to 22 MB).
+- **New counters:** `udpTruncatedDatagrams` 0, `udpRelayQueueDrops` 0. The association peak was 39, with the kill switch off.
+
+**Helper change (needs the admin password once).**
+- The watchdog's check every 2 s now reads only the interface, gateway and address: `route` and `ipconfig`, 3 processes.
+- The full read, with `networksetup`, the IPv6 gateway and the service name, runs only when one of those three changed or the app asked for a refresh. Before, it ran every time, but those extra values were used only after a change. So a network change is still noticed within 2 s, and handled exactly as before.
+- The watchdog ticks every 0.5 s instead of 0.25 s, so it starts `/bin/sleep` half as often. Stopping, or noticing that the app or hev exited, can take up to 0.5 s instead of 0.25 s. The VPS route follow-up still comes about 1 s after a change (2 ticks instead of 4).
+
+## Round 11b: what to run
+
+1. Quit SwiftSshVPN, then:
+   ```
+   git pull
+   ./build-app.sh
+   open build/SwiftSshVPN.app
+   ```
+   Connecting asks for the admin password once, because the helper changed.
+2. Connect, close the main window, leave the Mac idle and run `Scripts/mac-validate.sh idle 120`.
+3. While still connected and idle, run `/usr/bin/sample SwiftSshVPN 15 -file ~/Desktop/swiftsshvpn-sample.txt`, to see where the app's remaining 75 ms go.
+4. Network switches, to check the helper still notices them: run `sudo -v` then `Scripts/mac-validate.sh soak 20`, and during it switch between the two iPhone hotspots at least 4 times, a few minutes apart. Note the times.
+5. Export a support bundle, disconnect, and put the files and `logs/disconnects.log` in `test_results/round11b/`.
+
+Expected:
+- **Helper script and exited processes** well below round 11: the script under about 7 ms with about 35 wakeups a second, and exited processes close to the disconnected 30 ms.
+- **Switches:** each one appears as `network changed` in the log within about 2 s and recovers as in round 9 (4 to 8 s on a hotspot).
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
 |---|---|---|---|---|
 | 2026-12-06 | `52ecd72` | App CPU while idle, main window closed (`ps`, 6 readings) | Passed | 7.0, 3.6, 3.8, 3.7, 3.2, 3.9%, against 9 to 37% before the UI update change. |
-| | (this branch) | Round 11: idle cost, soak | Not yet run | |
+| 2026-12-06 | `52ecd72` | Round 11: idle cost, soak | Passed; helper change follows | Idle cost about 185 ms CPU/s: helper about 100 (mostly its network check), app about 75. Soak 30 of 30, no outage. New counters 0. |
+| | (this branch) | Round 11b: idle cost after the helper change, switches | Not yet run | |
