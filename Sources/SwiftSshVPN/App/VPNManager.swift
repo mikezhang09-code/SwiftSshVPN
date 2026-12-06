@@ -4297,7 +4297,9 @@ enum LocalNetworkFault: String, Sendable {
     /// address, so neither the path monitor nor the helper saw a change. Without a rebuild,
     /// reconnects kept failing for 41 to 110 s, until a manual reconnect or a Wi-Fi change; the
     /// first ssh of a manual reconnect, sent before the helper adds the VPS route, worked at
-    /// once. With the rebuild, round 10b recovered each time in 5 to 16 s.
+    /// once. With the rebuild, round 10b recovered each time in 5 to 16 s. Round 12 found the
+    /// cause: configd flushing the gateway's ARP entry. The helper now re-adds the route itself
+    /// as soon as that happens; this request remains the fallback.
     var asksForRouteRebuild: Bool {
         switch self {
         case .addressNotAvailable, .networkUnreachable: return true

@@ -509,6 +509,67 @@ tick_vps_route_followup() {
     echo "[helper] added the VPS route again now that the network change has settled ($IFACE/$GATEWAY)"
 }
 
+# configd flushes an interface's ARP entries when another interface comes or goes (a USB iPhone
+# plugged in or unplugged) and on wake, with the default route unchanged. Round 12 on the Mac:
+# each of 7 times it deleted the gateway's entry, connects to the VPS failed with ENETUNREACH
+# within 0.1 to 0.6 s, while `route get` still showed the VPS route up, and kept failing until
+# the route was deleted and added again; running ssh workers died on their next write. The
+# watchdog does not see this as a network change, so a `route -n monitor` reader signals it
+# (SIGUSR1) and the loop re-adds the routes through the gateway at once.
+GATEWAY_FILE="$CONTROL_DIR/gateway"
+GATEWAY_FLUSHED=0
+GATEWAY_WATCH_PID=""
+
+# gateway_flush_events GATEWAY_FILE: reads `route -n monitor` text and prints "flush" when a
+# process other than the kernel deletes the cloned (ARP) entry for the gateway named in the
+# file, read again at each event. The kernel's own expiry (pid 0) re-resolves by itself and is
+# ignored. Also prints "tick" every 200 lines, so the reader can notice that the helper is gone.
+gateway_flush_events() {
+    /usr/bin/awk -v gwfile="$1" '
+        /^RTM_/ {
+            pending = ($0 ~ /^RTM_DELETE:/ && $0 ~ /WASCLONED/ && $0 !~ /pid: 0,/)
+        }
+        pending && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+            pending = 0
+            gw = ""
+            if ((getline gw < gwfile) > 0 && $1 == gw) { print "flush"; fflush() }
+            close(gwfile)
+        }
+        NR % 200 == 0 { print "tick"; fflush() }
+    '
+}
+
+start_gateway_watch() {
+    local helper_pid=$$
+    (
+        /sbin/route -n monitor 2>/dev/null | gateway_flush_events "$GATEWAY_FILE" | while read -r event; do
+            kill -0 "$helper_pid" 2>/dev/null || exit 0
+            [ "$event" = "flush" ] && kill -USR1 "$helper_pid" 2>/dev/null
+        done
+    ) &
+    GATEWAY_WATCH_PID=$!
+}
+
+stop_gateway_watch() {
+    [ -n "$GATEWAY_WATCH_PID" ] || return 0
+    /usr/bin/pkill -TERM -P "$GATEWAY_WATCH_PID" 2>/dev/null || true
+    kill -TERM "$GATEWAY_WATCH_PID" 2>/dev/null || true
+    GATEWAY_WATCH_PID=""
+}
+
+# Re-adds the routes whose next hop is the gateway: the VPS route first, which carries SSH, then
+# the scoped split routes that IP_BOUND_IF sockets use.
+refresh_gateway_routes() {
+    switch_vps_bypass_route "$IFACE" "$GATEWAY" "$GATEWAY6"
+    if [ "$IFSCOPE_ROUTES_ADDED" -eq 1 ] && [ -n "$GATEWAY" ]; then
+        /sbin/route -n delete -ifscope "$IFACE" -net 0.0.0.0/1 >/dev/null 2>&1 || true
+        /sbin/route -n delete -ifscope "$IFACE" -net 128.0.0.0/1 >/dev/null 2>&1 || true
+        /sbin/route -n add -ifscope "$IFACE" -net 0.0.0.0/1 "$GATEWAY" >/dev/null 2>&1 && \
+            /sbin/route -n add -ifscope "$IFACE" -net 128.0.0.0/1 "$GATEWAY" >/dev/null 2>&1 || \
+            echo "[helper] Warning: failed to re-add -ifscope $IFACE split routes via $GATEWAY"
+    fi
+}
+
 apply_physical_bindings() {
     local mode="${1:-full}"
     local raw_dns
@@ -871,6 +932,7 @@ cleanup() {
     fi
     CLEANED=1
     echo "[helper] cleaning up..."
+    stop_gateway_watch
 
     # When hev dies its utun goes with it, and the kernel drops every route bound to that
     # interface. `route ... -interface utunN` then cannot find the interface and falls back to
@@ -1052,6 +1114,9 @@ echo "[helper] VPN active on $UTUN_IF"
 # NET_CHECK_EVERY ticks, every 2 s as before.
 WATCHDOG_TICK=0.5
 NET_CHECK_EVERY=4
+echo "$GATEWAY" > "$GATEWAY_FILE"
+trap 'GATEWAY_FLUSHED=1' USR1
+start_gateway_watch
 NET_CHECK_TICKS=0
 FORCE_NET_REFRESH=0
 NEXT_ROUTE_FOLLOWUP=0
@@ -1073,6 +1138,20 @@ while true; do
         rm -f "$REFRESH_FILE"
         FORCE_NET_REFRESH=1
         NET_CHECK_TICKS="$NET_CHECK_EVERY"
+    fi
+
+    if [ "$GATEWAY_FLUSHED" -eq 1 ]; then
+        GATEWAY_FLUSHED=0
+        # Only when the network is otherwise unchanged (a USB device, a wake on the same
+        # network). A real change, or one still settling, goes through the network check below,
+        # now rather than at its next turn.
+        resolve_physical_network_quick
+        if [ -n "$GATEWAY" ] && [ "$CUR_IFACE" = "$IFACE" ] && [ "$CUR_GATEWAY" = "$GATEWAY" ] && [ "$CUR_ADDR" = "$IFACE_ADDR" ]; then
+            refresh_gateway_routes
+            echo "[helper] the gateway's ARP entry on $IFACE was flushed ($GATEWAY); added the routes through it again"
+        else
+            NET_CHECK_TICKS="$NET_CHECK_EVERY"
+        fi
     fi
 
     tick_vps_route_followup
@@ -1105,6 +1184,7 @@ while true; do
             GATEWAY="$CUR_GATEWAY"
             GATEWAY6="$CUR_GATEWAY6"
             SERVICE="$CUR_SERVICE"
+            echo "$GATEWAY" > "$GATEWAY_FILE"
             apply_physical_bindings "keep_vps"
             if ! verify_full_vpn_routing; then
                 echo "[helper] Retrying network-switch route verification..."
@@ -1121,5 +1201,7 @@ while true; do
         fi
     fi
 
-    sleep "$WATCHDOG_TICK"
+    # In the background so that SIGUSR1 (a gateway flush) ends the wait at once.
+    sleep "$WATCHDOG_TICK" &
+    wait $! 2>/dev/null
 done
