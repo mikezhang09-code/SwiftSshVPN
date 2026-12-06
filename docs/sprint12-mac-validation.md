@@ -84,9 +84,55 @@ Expected:
 - curl continues through the USB steps (a slow second or two is fine). Through the sleep it may stall but should not be reset.
 - No `all OpenSSH workers exited` at the USB steps.
 
+## Round 13 findings
+
+Build `ace62f5`, 2026-12-06 21:28 to 21:39, home Wi-Fi. USB iPhone plugged in at 21:31 and 21:34, unplugged at 21:33 and 21:35; sleep 21:37 to 21:38. A download ran through each step.
+
+**The watcher works, but it is too slow.** It caught every flush, and the VPS route was re-added this long after each one:
+
+| configd flushes the gateway's ARP entry | VPS route re-added | after | ssh workers |
+|---|---|---|---|
+| 21:31:29.426 | 21:31:29.531 | 105 ms | survived |
+| 21:31:49.546 | 21:31:49.645 | 99 ms | both died (`Network is unreachable` on write) |
+| 21:33:03.922 | 21:33:04.266 | 344 ms | one died |
+| 21:34:06.275 | 21:34:06.480 | 205 ms | both died |
+| 21:34:25.490 | 21:34:25.573 | 83 ms | survived |
+| 21:35:03.047 | 21:35:03.147 | 100 ms | both died |
+| 21:38:03.409 (wake) | 21:38:04.137 | 728 ms | both died |
+
+- Every download was reset. Routewatch's own connects, twice a second, failed only twice, for 0.6 s each, so the broken window is now short. But a worker carrying a download writes far more often than that and still hits it.
+- The time to re-add is mostly the helper's own work: noticing the event, a quick network check, then `route`. It cannot reliably get under the few milliseconds that would be needed.
+
+**So the route must not depend on the flushed entry.** Round 14 measures which kind of route survives a flush, before choosing.
+
+## Round 14: which route survives a flush
+
+`Scripts/mac-validate.sh arpflush [rounds] [watch_secs]` adds two test routes to TEST-NET-3 addresses (packets to them go to the gateway and are dropped upstream), deletes the gateway's ARP entry with `arp -d` (as configd does), and probes every 20 ms for 3 s:
+
+| Probe | Route |
+|---|---|
+| `host-via-gw` | `route add -host 203.0.113.10 <gateway>`, the form the VPS route has now |
+| `host-ifscope` | `route add -ifscope <if> -host 203.0.113.11 <gateway>` |
+| `bound-if` | no host route; the socket is bound to the interface (IP_BOUND_IF), as ssh could be |
+| `vps` | the VPS through the helper's route (the helper re-adds it on the flush) |
+| `gateway` | the gateway itself, on the local link |
+
+Each probe makes a TCP connect (closed at once) and, except for the VPS, sends one small UDP datagram on a connected socket, as an established connection sends. After the rounds it keeps probing for `watch_secs` while you plug a USB iPhone in and out, to check that `arp -d` behaves like the real flush.
+
+Steps:
+1. `git pull` on `sprint12/vps-route`. No rebuild: the app and helper are unchanged since round 13.
+2. Connect in Full VPN mode on home Wi-Fi.
+3. Run `Scripts/mac-validate.sh arpflush 5 120`. It asks for the password (sudo). When it says so, plug the USB iPhone in, wait 20 s, unplug it, and repeat once.
+4. Disconnect, run `Scripts/mac-validate.sh cleanup`, and upload the arpflush report from the Desktop to `test_results/round14/`.
+
+What decides the fix:
+- If `host-ifscope` or `bound-if` shows no failures while `host-via-gw` does, the VPS route (or ssh's socket) moves to that form.
+- If all forms fail, the next candidate is a route that does not need the gateway's ARP entry at all.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
 |---|---|---|---|---|
 | 2026-12-06 | `29c8636` | Round 12: routewatch through USB plug, unplug and sleep | Cause found | All 7 failures followed configd flushing the gateway's ARP entry; `route get` showed the VPS route unchanged throughout; deleting and re-adding the route fixed each one. |
-| | (this branch) | Round 13: downloads through USB plug, unplug and sleep | Not yet run | |
+| 2026-12-06 | `ace62f5` | Round 13: downloads through USB plug, unplug and sleep | Fail | The watcher re-added the VPS route 83 to 728 ms after each flush; workers carrying a download died in that window 5 times out of 7, and every download was reset. |
+| | (this branch) | Round 14: arpflush, which route survives a flush | Not yet run | |

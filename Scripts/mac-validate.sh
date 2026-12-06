@@ -20,6 +20,9 @@
 #   Scripts/mac-validate.sh routewatch [secs] VPN connected: record the route to the VPS, the
 #                                             interfaces and every routing change while you plug
 #                                             in a USB iPhone, unplug it, sleep and wake
+#   Scripts/mac-validate.sh arpflush [rounds] [watch_secs]
+#                                             VPN connected: which kind of route survives the
+#                                             gateway's ARP entry being deleted
 #
 # Each run prints PASS/FAIL/WARN/INFO lines and saves a copy on the Desktop. Commands that need
 # root ask for your password once through sudo. Written for macOS's bash 3.2.
@@ -1103,12 +1106,185 @@ PY
 }
 
 # ---------------------------------------------------------------------------------------------
+# arpflush [rounds] [watch_secs]: which kind of route survives the gateway's ARP entry being
+# flushed. In rounds 12 and 13 configd deleted it whenever a USB iPhone came or went and on wake,
+# and for a few hundred milliseconds every route through the gateway failed with ENETUNREACH;
+# running ssh workers died on their next write. Test routes to TEST-NET-3 addresses (packets to
+# them go to the gateway and are dropped upstream):
+#   host-via-gw     203.0.113.10  route add -host <ip> <gateway>            (as the VPS route is)
+#   host-ifscope    203.0.113.11  route add -ifscope <if> -host <ip> <gateway>
+#   bound-if        203.0.113.12  no host route; the socket is bound to the interface (IP_BOUND_IF)
+#   vps             the VPS itself, through the helper's route (TCP connect only)
+#   gateway         the gateway itself, on the local link
+# Each round deletes the gateway's ARP entry (`arp -d`) and probes every 20 ms for 3 s: a TCP
+# connect (its immediate result only; the socket closes at once) and, except for the VPS, a
+# small UDP datagram sent on a connected socket, as an established connection would send. Then
+# it watches for watch_secs (default 120) while you plug a USB iPhone in and unplug it.
+# Writes a report on the Desktop.
+cmd_arpflush() {
+    local rounds="${1:-5}" watch="${2:-120}"
+    need_sudo
+    need_vpn
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "python3 is needed (Xcode Command Line Tools)."
+        exit 1
+    fi
+    if [ -z "$GATEWAY" ] || [ -z "$PHYS" ]; then
+        echo "No physical gateway found."
+        exit 1
+    fi
+    sudo -n /sbin/route -n add -host 203.0.113.10 "$GATEWAY" >/dev/null 2>&1
+    sudo -n /sbin/route -n add -ifscope "$PHYS" -host 203.0.113.11 "$GATEWAY" >/dev/null 2>&1
+    trap 'sudo -n /sbin/route -n delete -host 203.0.113.10 >/dev/null 2>&1; sudo -n /sbin/route -n delete -ifscope "$PHYS" -host 203.0.113.11 >/dev/null 2>&1' EXIT
+    info "host-via-gw:  $(/sbin/route -n get 203.0.113.10 2>&1 | awk '/interface:|gateway:|flags:/{printf "%s ", $0}')"
+    info "host-ifscope: $(/sbin/route -n get -ifscope "$PHYS" 203.0.113.11 2>&1 | awk '/interface:|gateway:|flags:/{printf "%s ", $0}')"
+    info "$rounds rounds of deleting the gateway's ARP entry, then $watch s to plug a USB iPhone in and out (Ctrl-C ends the watch)"
+
+    trap 'true' INT
+    python3 - "$VPS" "$GATEWAY" "$PHYS" "$rounds" "$watch" <<'PY'
+import errno, signal, socket, subprocess, sys, time
+
+vps, gateway, phys, rounds, watch = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), float(sys.argv[5])
+IP_BOUND_IF = 25
+ifindex = socket.if_nametoindex(phys)
+stop = False
+
+def on_int(*_):
+    global stop
+    stop = True
+
+signal.signal(signal.SIGINT, on_int)
+
+FORMS = [
+    ("host-via-gw", "203.0.113.10", False, True),
+    ("host-ifscope", "203.0.113.11", True, True),
+    ("bound-if", "203.0.113.12", True, True),
+    ("vps", vps, False, False),
+    ("gateway", gateway, False, True),
+]
+
+def bound(s, bind):
+    if bind:
+        s.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, ifindex)
+    return s
+
+def tcp_probe(ip, bind):
+    port = 22 if ip == vps else 9
+    s = bound(socket.socket(socket.AF_INET, socket.SOCK_STREAM), bind)
+    s.setblocking(False)
+    try:
+        code = s.connect_ex((ip, port))
+    finally:
+        s.close()
+    return "ok" if code in (0, errno.EINPROGRESS) else errno.errorcode.get(code, str(code))
+
+udp = {}
+for name, ip, bind, use_udp in FORMS:
+    if use_udp:
+        s = bound(socket.socket(socket.AF_INET, socket.SOCK_DGRAM), bind)
+        s.setblocking(False)
+        try:
+            s.connect((ip, 9))
+        except OSError:
+            pass
+        udp[name] = s
+
+# Only errors from this Mac's routing count. A refused or unreachable reply from the far end
+# (an ICMP error reported on the next send) is not a routing failure.
+LOCAL_ERRORS = {errno.ENETUNREACH, errno.ENETDOWN, errno.EADDRNOTAVAIL, errno.EHOSTUNREACH}
+
+def udp_probe(name):
+    try:
+        udp[name].send(b"x")
+        return "ok"
+    except BlockingIOError:
+        return "ok"
+    except OSError as e:
+        if e.errno not in LOCAL_ERRORS:
+            return "ok"
+        return errno.errorcode.get(e.errno, str(e.errno))
+
+def sample():
+    out = {}
+    for name, ip, bind, use_udp in FORMS:
+        out[name + " tcp"] = tcp_probe(ip, bind)
+        if use_udp:
+            out[name + " udp"] = udp_probe(name)
+    return out
+
+def stamp():
+    t = time.time()
+    return time.strftime("%H:%M:%S", time.localtime(t)) + ".%03d" % int((t % 1) * 1000)
+
+def watch_window(seconds, t0, label):
+    """Probes every 20 ms; returns {probe: [(start_ms, end_ms, errno)]} relative to t0."""
+    windows, open_ = {}, {}
+    end = time.time() + seconds
+    while not stop and time.time() < end:
+        now = (time.time() - t0) * 1000
+        for key, result in sample().items():
+            if result != "ok" and key not in open_:
+                open_[key] = (now, result)
+                if label == "watch":
+                    print("%s %-18s %s" % (stamp(), key, result), flush=True)
+            elif result == "ok" and key in open_:
+                start, err = open_.pop(key)
+                windows.setdefault(key, []).append((start, now, err))
+                if label == "watch":
+                    print("%s %-18s ok again after %.0f ms" % (stamp(), key, now - start), flush=True)
+        time.sleep(0.02)
+    now = (time.time() - t0) * 1000
+    for key, (start, err) in open_.items():
+        windows.setdefault(key, []).append((start, None, err))
+    return windows
+
+keys = list(sample().keys())
+print("INFO  before: " + ", ".join("%s=%s" % kv for kv in sample().items()))
+totals = {k: [] for k in keys}
+for r in range(1, rounds + 1):
+    if stop:
+        break
+    subprocess.run(["sudo", "-n", "/usr/sbin/arp", "-d", "-i", phys, gateway], capture_output=True)
+    subprocess.run(["sudo", "-n", "/usr/sbin/arp", "-d", gateway], capture_output=True)
+    t0 = time.time()
+    w = watch_window(3.0, t0, "round")
+    print("\nround %d (%s): gateway ARP entry deleted" % (r, stamp()))
+    for k in keys:
+        spans = w.get(k, [])
+        totals[k].extend(spans)
+        if not spans:
+            print("  %-18s ok throughout" % k)
+        else:
+            shown = "; ".join(
+                "%s from +%.0f ms %s" % (err, s, ("to +%.0f ms" % e) if e is not None else "to the end (3 s)")
+                for s, e, err in spans[:5])
+            print("  %-18s %s%s" % (k, shown, (" (+%d more)" % (len(spans) - 5)) if len(spans) > 5 else ""))
+    time.sleep(2)
+
+if not stop and watch > 0:
+    print("\nINFO  now plug a USB iPhone in, wait 20 s, unplug it; repeat if you like. %d s, Ctrl-C ends it." % watch)
+    watch_window(watch, time.time(), "watch")
+
+print("\nSummary over the rounds (failures per probe):")
+for k in keys:
+    spans = totals[k]
+    if not spans:
+        print("  %-18s none" % k)
+    else:
+        lengths = ["%.0f ms" % (e - s) if e is not None else ">3 s" for s, e, _ in spans]
+        print("  %-18s %d: %s%s" % (k, len(spans), ", ".join(lengths[:12]), " ..." if len(lengths) > 12 else ""))
+PY
+    trap - INT
+    summary
+}
+
+# ---------------------------------------------------------------------------------------------
 CMD="${1:-}"
 [ $# -gt 0 ] && shift
 case "$CMD" in
-    routes|leak|fault|soak|dns|cleanup|idle|routewatch) ;;
+    routes|leak|fault|soak|dns|cleanup|idle|routewatch|arpflush) ;;
     *)
-        sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
         exit 1
         ;;
 esac
