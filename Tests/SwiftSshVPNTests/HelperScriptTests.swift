@@ -294,7 +294,7 @@ final class HelperScriptTests: XCTestCase {
         // Round 11: the helper's commands cost about 75 ms of CPU a second while idle, mostly
         // networksetup and the per-line greps run every 2 s. The loop text is checked here.
         let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
-        let loop = try XCTUnwrap(script.range(of: "NET_CHECK_TICKS=0\nwhile true; do")).lowerBound
+        let loop = try XCTUnwrap(script.range(of: "NEXT_ROUTE_FOLLOWUP=0\nwhile true; do")).lowerBound
         let body = String(script[loop...])
         let quick = try XCTUnwrap(body.range(of: "        resolve_physical_network_quick\n"))
         let full = try XCTUnwrap(body.range(of: "            resolve_physical_network\n"))
