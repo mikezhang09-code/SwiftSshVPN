@@ -32,6 +32,8 @@ public struct HevTunnelConfig: Codable, Equatable, Hashable, Sendable {
     public static let readWriteTimeoutRangeMs = 5_000...3_600_000
 
     public var mtu: Int
+    /// Not shown in the app: hev ignores it on macOS (`hev_tunnel_open` in
+    /// `hev-tunnel-macos.c` never uses it). Kept so saved profiles and the helper keep working.
     public var multiQueue: Bool
     public var taskStackSize: Int
     public var tcpBufferSize: Int
