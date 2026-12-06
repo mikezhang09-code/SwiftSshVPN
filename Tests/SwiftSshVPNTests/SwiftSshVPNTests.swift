@@ -878,18 +878,22 @@ final class SwiftSshVPNTests: XCTestCase {
     }
 
     /// Rounds 7 and 8 on the Mac: hev held 1,696 and then 1,894 UDP sockets while the kill
-    /// switch blocked. Queries are answered with SERVFAIL at once then, so associations opened
-    /// while it blocks close after `killSwitchUdpAssociationLifetime` (half a second) instead.
+    /// switch blocked. Queries then get SERVFAIL after `killSwitchDnsAnswerDelay`, so an
+    /// association opened while it blocks closes after `killSwitchUdpAssociationLifetime`, which
+    /// leaves that answer time to arrive.
     func testUdpAssociationOpenedUnderTheKillSwitchClosesSooner() throws {
-        XCTAssertEqual(Socks5Server.killSwitchUdpAssociationLifetime, 0.5)
-        XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 10, killSwitchBlocking: true), 0.5)
+        XCTAssertEqual(Socks5Server.killSwitchUdpAssociationLifetime, 1.0)
+        XCTAssertGreaterThan(Socks5Server.killSwitchUdpAssociationLifetime,
+                             Socks5Server.killSwitchDnsAnswerDelay + 0.25,
+                             "the delayed SERVFAIL must arrive before the association ends")
+        XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 10, killSwitchBlocking: true), 1.0)
         XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 10, killSwitchBlocking: false), 10)
         XCTAssertEqual(Socks5Server.udpAssociationLifetime(base: 0.2, killSwitchBlocking: true), 0.2,
                        "never longer than the configured lifetime")
 
         let open = try timeUdpAssociation(lifetime: 30, killSwitchBlocking: true)
-        XCTAssertGreaterThanOrEqual(open, 0.3, "closed before its lifetime")
-        XCTAssertLessThan(open, 3, "an association opened under the kill switch must not live 30 s")
+        XCTAssertGreaterThanOrEqual(open, 0.8, "closed before its lifetime")
+        XCTAssertLessThan(open, 3.5, "an association opened under the kill switch must not live 30 s")
     }
 
     /// Round 8 could not tell what opened hundreds of associations a second under the kill
