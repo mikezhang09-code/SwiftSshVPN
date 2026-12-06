@@ -43,7 +43,7 @@ This branch now includes Sprint 11 (merged into `main` as #18), so round 10 also
    ```
 3. **Drain checks**, a few minutes apart. Each starts a fresh large download in a second Terminal window, and then does one thing within about 10 s, while it runs. Note the time of each.
    ```
-   date +%T; curl -o /dev/null https://speed.cloudflare.com/__down?bytes=500000000; date +%T
+   date +%T; curl -o /dev/null 'https://speed.cloudflare.com/__down?bytes=500000000'; date +%T
    ```
    curl's progress line shows the current speed. A cut connection ends it with an error such as `curl: (56)` or `curl: (18)`; a download that survives reaches 100%. (In Chrome this URL just shows a page of zeros, because the body is plain text, so curl is the better tool.)
    1. **A second network while the first stays up:** on Wi-Fi, plug the iPhone in by USB with Personal Hotspot on (or connect an Ethernet adapter). The Wi-Fi path keeps working, so this is the case the change is for. Unplug it again before the next check.
