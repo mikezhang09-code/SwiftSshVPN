@@ -17,6 +17,9 @@
 #   Scripts/mac-validate.sh cleanup           after Disconnect: everything the VPN changed is gone
 #   Scripts/mac-validate.sh idle [secs]       Mac idle (VPN connected or not): CPU and wakeups of
 #                                             the app, helper, hev and ssh, from powermetrics
+#   Scripts/mac-validate.sh routewatch [secs] VPN connected: record the route to the VPS, the
+#                                             interfaces and every routing change while you plug
+#                                             in a USB iPhone, unplug it, sleep and wake
 #
 # Each run prints PASS/FAIL/WARN/INFO lines and saves a copy on the Desktop. Commands that need
 # root ask for your password once through sudo. Written for macOS's bash 3.2.
@@ -945,12 +948,167 @@ cmd_cleanup() {
 }
 
 # ---------------------------------------------------------------------------------------------
+# routewatch [secs]: records what happens to the route to the VPS while you plug an iPhone in by
+# USB, unplug it, sleep and wake. In rounds 10 and 10b these made every ssh to the VPS fail with
+# "Network is unreachable" while the default route kept its interface, gateway and address.
+# Writes into a folder on the Desktop:
+#   timeline.txt   every change, twice a second, of: a connect attempt to the VPS (only its
+#                  immediate result; the socket closes before any SSH exchange), `route get` for
+#                  the VPS, the physical default route and the interfaces' IPv4 addresses
+#   snapshots.txt  the routing table (without the tunnel's bulk prefixes), interfaces and ARP
+#                  entries at the start, at each moment the VPS becomes unreachable and at the end
+#   monitor.txt    `route -n monitor`: every routing-table change macOS makes, timestamped
+# Needs no root. Stops after secs (default 600) or at Ctrl-C.
+cmd_routewatch() {
+    local secs="${1:-600}" dir mon_pid
+    need_vpn
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "python3 is needed (Xcode Command Line Tools)."
+        exit 1
+    fi
+    dir="$HOME/Desktop/swiftsshvpn-routewatch-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$dir"
+    info "recording for up to $secs s into $dir"
+    info "now: plug the iPhone in by USB, wait 30 s, unplug it, wait 30 s; sleep the Mac for a minute and wake it; note the times"
+    info "press Ctrl-C to stop early"
+
+    (/sbin/route -n monitor 2>&1 | /usr/bin/perl -MTime::HiRes=time -MPOSIX=strftime -ne \
+        'BEGIN { $| = 1 } my $t = time; printf "%s.%03d %s", strftime("%H:%M:%S", localtime $t), ($t - int $t) * 1000, $_') \
+        > "$dir/monitor.txt" &
+    mon_pid=$!
+
+    trap 'true' INT
+    python3 - "$VPS" "$secs" "$dir" <<'PY'
+import errno, os, re, signal, socket, subprocess, sys, time
+
+vps, secs, out = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+stop = False
+
+def on_int(*_):
+    global stop
+    stop = True
+
+signal.signal(signal.SIGINT, on_int)
+
+def stamp():
+    t = time.time()
+    return time.strftime("%H:%M:%S", time.localtime(t)) + ".%03d" % int((t % 1) * 1000)
+
+def run(args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=3).stdout
+    except Exception as e:
+        return "(%s failed: %s)" % (args[0], e)
+
+def probe():
+    """The immediate result of a non-blocking connect to the VPS's SSH port: the route lookup
+    and source-address choice happen here. Closed at once, before any SSH exchange."""
+    family = socket.AF_INET6 if ":" in vps else socket.AF_INET
+    s = socket.socket(family, socket.SOCK_STREAM)
+    s.setblocking(False)
+    try:
+        code = s.connect_ex((vps, 22))
+    finally:
+        s.close()
+    if code in (0, errno.EINPROGRESS):
+        return "ok"
+    return errno.errorcode.get(code, str(code))
+
+def route_get(target):
+    text = run(["/sbin/route", "-n", "get", target])
+    fields = {}
+    for line in text.splitlines():
+        m = re.match(r"\s*(gateway|interface|flags):\s*(.*)", line)
+        if m:
+            fields[m.group(1)] = m.group(2).strip()
+    if not fields:
+        return "error: " + " ".join(text.split())[:120]
+    return "%s via %s %s" % (fields.get("interface", "?"), fields.get("gateway", "-"), fields.get("flags", ""))
+
+def addresses():
+    pairs, name = [], None
+    for line in run(["/sbin/ifconfig", "-a"]).splitlines():
+        m = re.match(r"^([a-z0-9]+):", line)
+        if m:
+            name = m.group(1)
+            continue
+        m = re.match(r"\s+inet (\d+\.\d+\.\d+\.\d+)", line)
+        if m and name and not name.startswith(("lo", "utun")):
+            pairs.append("%s=%s" % (name, m.group(1)))
+    return " ".join(pairs) or "none"
+
+def physical_default():
+    for line in run(["/usr/sbin/netstat", "-rn", "-f", "inet"]).splitlines():
+        f = line.split()
+        if len(f) >= 4 and f[0] == "default" and re.match(r"^\d+\.", f[1]) \
+                and not re.match(r"^(utun|lo|gif|stf|awdl|llw|ppp|ipsec)", f[3]):
+            return "%s via %s" % (f[3], f[1])
+    return "none"
+
+def snapshot(why):
+    table = run(["/usr/sbin/netstat", "-rn", "-f", "inet"]).splitlines()
+    keep = [l for l in table if l.startswith(("Destination", "default", vps + " ", "0/1", "128.0/1"))
+            or "link#" in l or re.match(r"^(172\.20\.10|192\.168|10\.|169\.254)", l)]
+    with open(os.path.join(out, "snapshots.txt"), "a") as f:
+        f.write("===== %s %s\n" % (stamp(), why))
+        f.write("--- route -n get %s\n%s" % (vps, run(["/sbin/route", "-n", "get", vps])))
+        f.write("--- netstat -rn -f inet (default, VPS, links, local subnets)\n%s\n" % "\n".join(keep))
+        f.write("--- ifconfig -a\n%s" % run(["/sbin/ifconfig", "-a"]))
+        f.write("--- arp -an\n%s\n" % run(["/usr/sbin/arp", "-an"]))
+
+timeline = open(os.path.join(out, "timeline.txt"), "a", buffering=1)
+
+def emit(text):
+    line = "%s %s" % (stamp(), text)
+    print(line, flush=True)
+    timeline.write(line + "\n")
+
+snapshot("start")
+end = time.time() + secs
+last = {}
+down_since = None
+episodes = []
+while not stop and time.time() < end:
+    state = {
+        "connect": probe(),
+        "vps route": route_get(vps),
+        "default": physical_default(),
+        "addresses": addresses(),
+    }
+    for key, value in state.items():
+        if last.get(key) != value:
+            emit("%-9s %s" % (key, value))
+    if state["connect"] != "ok" and down_since is None:
+        down_since = time.time()
+        snapshot("VPS unreachable: " + state["connect"])
+    elif state["connect"] == "ok" and down_since is not None:
+        episodes.append(time.time() - down_since)
+        emit("connect   ok again after %.1f s" % episodes[-1])
+        down_since = None
+    last = state
+    time.sleep(0.5)
+snapshot("end")
+if down_since is not None:
+    emit("connect   still failing at the end (%.1f s)" % (time.time() - down_since))
+print()
+if episodes:
+    print("INFO  the VPS was unreachable %d time(s): %s" % (len(episodes), ", ".join("%.1f s" % e for e in episodes)))
+elif down_since is None:
+    print("INFO  the VPS stayed reachable throughout")
+PY
+    trap - INT
+    pkill -TERM -P "$mon_pid" 2>/dev/null
+    wait "$mon_pid" 2>/dev/null
+    info "files: $dir (timeline.txt, snapshots.txt, monitor.txt); upload the folder with the support bundle"
+}
+
+# ---------------------------------------------------------------------------------------------
 CMD="${1:-}"
 [ $# -gt 0 ] && shift
 case "$CMD" in
-    routes|leak|fault|soak|dns|cleanup|idle) ;;
+    routes|leak|fault|soak|dns|cleanup|idle|routewatch) ;;
     *)
-        sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
         exit 1
         ;;
 esac

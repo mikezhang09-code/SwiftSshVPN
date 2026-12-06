@@ -1,6 +1,6 @@
 # SwiftSshVPN comprehensive stability execution plan
 
-## Remaining work after Mac round 6 (2026-12-04)
+## Remaining work after Mac round 10b (2026-12-06)
 
 This section is the current priority list. It merges a source review of `7fcf39e` with the round 4 and round 5 Mac results ([sprint4-mac-validation.md](sprint4-mac-validation.md)). Everything after it is the historical record. The original findings and "still requiring" lists describe the `c8f67a6` baseline, and the sprint sections record what was built and tested since. Do not treat those older lists as work still undone.
 
@@ -11,7 +11,7 @@ This section is the current priority list. It merges a source review of `7fcf39e
 | SSH keepalive, idle TCP | Keepalive 10 s × 3; hev read-write timeout 600 s | hev still uses one timeout for TCP and UDP (the app now ends UDP associations itself, see DNS) |
 | Recovery and failover | Local network faults (no source address, unreachable, no uplink, path changing) never count toward failover; ssh's last error line is kept. Round 5 overnight: no failover through six dark wakes | None |
 | Helper | Run-owned lifecycle, shared repair budget; cleanup after a hev crash takes 0.5 s (round 4); the helper-only repair waits for confirmed protection (PR #12, seen working in round 6); the daemon keeps PF loaded through its own restart (`2a6bb07`, round 6b clean) | A daemon restart rebuilds the run instead of adopting it |
-| Routes | Bulk installer (5,503 prefixes in 48 ms on the Mac); `refresh_routes` after EADDRNOTAVAIL | Keep covering network switches and Strict PF |
+| Routes | Bulk installer (5,503 prefixes in 48 ms on the Mac); `refresh_routes` after EADDRNOTAVAIL or ENETUNREACH (round 10b: recovery in 5 to 16 s) | The VPS route stops working when a USB iPhone is plugged in or unplugged, or on wake, with no visible network change (N10) |
 | DNS | Cause of the DNS-only outages found in round 4: hev's lwIP has 1,024 UDP slots, held per DNS flow for 10 min. `1dd9c4b` ends each UDP association after 30 s; round 5 had no DNS-only outage | PR #12 bounds forwarding and answers SERVFAIL (N2). Round 6: the table still filled once, after an address change with a 20 s outage. PR #13 (N4) shortens switch outages and associations. Round 7: switches that dropped the interface took 22 to 29 s and hev once reached 1,696 UDP. Round 7b, after the fixes on PR #13: switches recover in 3 to 7 s and hev peaked at 950 UDP |
 | hev file limit | Raised to 10,240; round 4 saw hev at 3,096 open files | None |
 | Observability | Run and episode IDs, disconnect snapshots, per-minute log budget, soak `diag` layers, hev socket counts | DNS queue depth, in-flight queries and oldest query age are not exported |
@@ -157,12 +157,12 @@ Facts for the buffer work:
 
 ### N7 — P2: Traffic identity and drain policy
 
-**Implemented on the `sprint10/worker-identity` branch ([sprint10-mac-validation.md](sprint10-mac-validation.md)).**
+**Done: merged as #17 (`f252438`) ([sprint10-mac-validation.md](sprint10-mac-validation.md)).**
 - Every dial, progress and stall path carries a `PoolWorker` (port plus generation).
 - Dials in progress count as load.
 - Retired workers whose flows still receive data drain for up to 15 s; workers on a dead path still close at the 0.4 s or 1.5 s grace.
 
-Mac round pending.
+Rounds 10 and 10b: retired workers on a live path drained for 1.7 and 2.5 s, and on a dead path closed at 0.5 s. The intended case, a second network taking over while the first still works, never occurred: macOS kept Wi-Fi first when a USB iPhone was plugged in. The rounds found N10 instead, and #17 also carries its first fix.
 
 Ordinary SOCKS, DNS, HTTP CONNECT, udpgw and local-forward dials still update worker health by port alone. A late callback can therefore land on a new worker that reuses the port. Pool refresh gives retired workers at most 0.4 s to drain (1.5 s after sleep), even when their path still works.
 
@@ -171,7 +171,7 @@ Ordinary SOCKS, DNS, HTTP CONNECT, udpgw and local-forward dials still update wo
 
 ### N8 — P3: Idle efficiency and UDP limits
 
-**Implemented on the `sprint11/udp-limits` branch ([sprint11-mac-validation.md](sprint11-mac-validation.md)).**
+**Done: merged as #18 (`8ea52ef`) ([sprint11-mac-validation.md](sprint11-mac-validation.md)).** Idle CPU while connected fell from about 175 to about 60 ms/s; the app itself from 87 to 3.6 ms/s.
 - The udpgw queue is bounded at 1 MB (`udpRelayQueueDrops`).
 - The UDP relay reads into a reused 64 KB buffer and detects oversized datagrams (`udpTruncatedDatagrams`).
 - `mac-validate.sh idle` measures the idle cost.
@@ -180,6 +180,18 @@ Ordinary SOCKS, DNS, HTTP CONNECT, udpgw and local-forward dials still update wo
 The helper watchdog wakes every 250 ms and checks the physical network every 2 s with external commands. Measure idle CPU and wakeups before changing it.
 
 The UDP gateway's `sendRawFrame` has no queue limit. The SOCKS UDP receive loop uses a 4,096-byte buffer and does not detect truncation. Add a queue limit and handle oversized datagrams.
+
+### N10 — P1: The VPS route stops working without a visible network change
+
+**Found in rounds 10 and 10b ([sprint10-mac-validation.md](sprint10-mac-validation.md)).** Plugging an iPhone in by USB, unplugging it, and waking from sleep each made every ssh to the VPS fail with "Network is unreachable". This happened on an iPhone hotspot and on home Wi-Fi alike. The default route kept its interface, gateway and address, so neither the path monitor nor the helper saw a change. The running workers died on their next write, so downloads were cut.
+
+**Fixed so far (#17):** ENETUNREACH now asks the helper to rebuild the VPS route, as EADDRNOTAVAIL does. Round 10b recovered in 5 to 16 s each time, where round 10 needed a manual reconnect (41 to 110 s).
+
+**Still open:** why the route fails. The VPS route is an unscoped host route through the gateway (`route add -host <VPS> <gateway>`), added once and rebuilt only on a change the helper can see. The likely cause is that macOS replaces the interface's routes when it re-evaluates its services, leaving the host route pointing at a gateway route that no longer exists. Sprint 12 first records the moment on the Mac (`mac-validate.sh routewatch`: `route -n monitor`, `route get`, and the immediate result of a connect, twice a second). Then:
+- If the routing table shows the host route losing its gateway or interface, have the helper watch for that, through `route -n monitor` or a cheap check every 2 s, and rebuild at once, before ssh's next write.
+- If the table looks intact while connects fail, test a route that macOS maintains itself instead: bind the ssh sockets to the physical interface (IP_BOUND_IF) so they use its scoped default route, which configd re-installs on every change.
+
+**Done when:** plugging in or unplugging a USB iPhone and a wake on the same network leave running downloads intact, or cut them for under 2 s, across 10 repetitions; the release-gate soaks still pass.
 
 ### Defer
 
