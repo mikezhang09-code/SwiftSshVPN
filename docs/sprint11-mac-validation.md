@@ -142,7 +142,7 @@ Build `5c0781d`, on the iPhone hotspots. One `idle` sample of 120 s while connec
   - **About a quarter: the menu bar icon.** The app's `body` read `vpn.state` for the icon, so it observed the whole `VPNManager`. Each update (about one a second while connected) rebuilt the app's scenes and made AppKit redraw the status item's image for every menu bar.
   - **Most of the rest: the closed main window.** SwiftUI keeps a closed window's views, so `MainView`, including the browser tab, was still re-evaluated and laid out on every update.
 
-**App change (no helper change, so no password prompt).**
+**App change.** The helper did not change, but connecting still asks for the admin password once: the helper accepts only the app build it was installed for (by its code signature), so every rebuild that changes the app's code needs one re-authorization.
 - The app no longer observes `VPNManager` at the top level. The icon observes a small `ConnectionIndicator` that changes only when the VPN connects or disconnects.
 - The main window's content sits in a `WindowVisibilityGate`. Closing the window drops `MainView`; showing the window again builds it afresh, like a newly opened window. A minimized, covered or hidden window keeps its content and state. Closing the window resets what a new window would: the selected tab, the log filter and the browser tab's page.
 
@@ -164,6 +164,22 @@ Expected:
 - **`sample`:** no `NSStatusItem _updateReplicants` and no `MainView` frames.
 - **UI:** nothing blank or stale after reopening the window; the icon follows the connection.
 
+## Round 11c findings
+
+Build `aa5afc0`, on the hotspot. One `idle` sample of 120 s while connected with the main window closed, a 15 s `sample`, and the UI check (window reopened, disconnect at 12:15:30 and reconnect from the menu, connected again by 12:15:41). The helper was re-authorized for the new build at 12:03:16. No support bundle or `ps` readings this time.
+
+| ms of CPU per second (wakeups per second) | Round 11 | Round 11b | Round 11c |
+|---|---|---|---|
+| App | 87 (15) | 84 (19) | **3.6 (9)** |
+| Helper daemon | 9.4 | 10.1 | 10.3 |
+| Helper script | 14 (72) | 5.6 (6) | 5.7 (6) |
+| hev + ssh workers | 1.1 | 1.1 | 1.8 |
+| Exited processes (whole Mac) | 105 | 65 | 73 |
+
+- **The app now costs 3.6 ms a second while connected and idle,** down from 84. That is less than the 11 ms it used while disconnected in round 11, when the closed window was still redrawn.
+- **`sample`:** the main thread is idle. No `MainView` or browser frames (round 11b had 44 lines mentioning `MainView`), and 4 lines mentioning the status item redraw against 59 before.
+- **The VPN's idle cost is now about 60 ms a second** (app, helper, hev, ssh, and exited processes above the disconnected 30 ms), against about 175 in round 11: about 6% of one core. What is left is mostly the helper: its daemon (10 ms) and the commands of the network check (about 40 ms, noisy because it is counted for the whole Mac).
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
@@ -171,4 +187,4 @@ Expected:
 | 2026-12-06 | `52ecd72` | App CPU while idle, main window closed (`ps`, 6 readings) | Passed | 7.0, 3.6, 3.8, 3.7, 3.2, 3.9%, against 9 to 37% before the UI update change. |
 | 2026-12-06 | `52ecd72` | Round 11: idle cost, soak | Passed; helper change follows | Idle cost about 185 ms CPU/s: helper about 100 (mostly its network check), app about 75. Soak 30 of 30, no outage. New counters 0. |
 | 2026-12-06 | `5c0781d` | Round 11b: idle cost after the helper change, switches | Passed; app change follows | Helper idle cost about 100 → 50 ms CPU/s, script wakeups 72 → 6/s. 6 hotspot switches, each noticed 1 to 3 s after Wi-Fi dropped and back to 2 workers in 4 to 8 s. Soak 20 of 20. App still 84 ms/s: menu bar icon and closed main window redrawn every second. |
-| | (this branch) | Round 11c: app idle cost after the UI change | Not yet run | |
+| 2026-12-06 | `aa5afc0` | Round 11c: app idle cost after the UI change | Passed | App 84 → 3.6 ms CPU/s while connected and idle; no hidden-UI redraws in `sample`. Disconnect and reconnect from the menu worked. VPN idle cost about 175 → 60 ms CPU/s over Sprint 11. |
