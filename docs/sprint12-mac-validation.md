@@ -18,7 +18,7 @@ This round changes nothing in the app. It records what macOS does to the routing
 It needs no root.
 
 Steps:
-1. Quit SwiftSshVPN. Then `git fetch`, `git checkout sprint12/vps-route`, `./build-app.sh` and `open build/SwiftSshVPN.app`. The app's code is the same as `main`; the build only refreshes the scripts.
+1. `git fetch` and `git checkout sprint12/vps-route`. No rebuild: the app's code is the same as `main`, and the build from round 10b (`29c8636`) or from `main` is fine. Only the script is new.
 2. Connect in Full VPN mode with 2 workers, on the Wi-Fi you will use for the whole round.
 3. Run `Scripts/mac-validate.sh routewatch 600` and keep it running. While it runs, a minute or so apart, noting the time of each:
    1. plug the iPhone in by USB with Personal Hotspot on
