@@ -139,7 +139,7 @@ Changes:
 
 ### N6 — P2: Benchmarks that can guide tuning
 
-**Implemented on the `sprint9/benchmarks` branch ([sprint9-benchmarks.md](sprint9-benchmarks.md)): `Scripts/benchmark.py` rewritten, Multi-Queue switch removed; first Mac run failed on certificates, script fixed; Mac runs pending.**
+**Implemented on the `sprint9/benchmarks` branch ([sprint9-benchmarks.md](sprint9-benchmarks.md)): `Scripts/benchmark.py` rewritten, Multi-Queue switch removed; Mac runs bench1 and bench1b done: hev is not a bottleneck, and worker count made no consistent difference next to the network's own variation.**
 
 The in-app benchmark uses the SOCKS server whenever one exists, so it never measures hev, utun or the system resolver. Its three sequential downloads can also reuse one connection, so they say nothing about the worker pool.
 

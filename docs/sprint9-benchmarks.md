@@ -117,8 +117,29 @@ Reading:
 - **Fast at first and slower in each later run, whatever the worker count:** the network throttles sustained SSH traffic. Workers are not the issue.
 - **All three fast:** bench1's slow runs came from the network at that time.
 
+## Bench1b findings
+
+Three `vpn` runs of 8 flows for 30 s on one hotspot, in the order 4, 1, 4 workers, about 10 minutes apart (07:48, 07:58, 08:07).
+
+| Run | Workers | Mbps | Time to first byte (p50) | First 10 s, Mbps per second |
+|---|---|---|---|---|
+| 1 | 4 | 52.5 | 0.7 s | 42, 90, 67, 83, 45, 53, 34, 35, 36, 67 |
+| 2 | 1 | 37.4 | 6.3 s | 0, 0, 0, 0, 6, 11, 14, 19, 22, 18 |
+| 3 | 4 | 20.1 | 9.4 s | 0, 0, 0.5, 1, 1.3, 2, 2.5, 3.3, 2, 3.8 |
+
+- **Worker count is not the cause.** 4 workers gave both the fastest run and the slowest. Each run was slower than the one before it, whatever the count.
+- **The network got worse during the test.** Getting the first byte took 0.7 s, then 6.3 s, then 9.4 s. In runs 2 and 3 no data arrived for the first 3 to 4 s, and the rate then climbed slowly, over 20 s or more, to 50 to 60 Mbps. That is what TCP does on a path that is losing packets. The SSH workers and hev stayed under 4% CPU throughout, so the Mac was waiting for data.
+- **Bench1's slow 2- and 4-worker runs** fit the same reading: they always came after the 1-worker run, when the network was likely worse.
+
+**Conclusions for tuning.**
+- Keep the default of 2 workers. Nothing here shows that more workers hurt or help; the network varies far more than any setting.
+- hev is not a bottleneck: under 16% CPU at 232 Mbps (bench1).
+- The app's own CPU, about 30% at any load, was found to come from SwiftUI updates and is fixed in Sprint 11.
+- Comparing settings needs runs that alternate (A, B, A, B) at the same time of day, so a change in the network shows up as a difference between the two A runs.
+
 ## Results
 
 | Date | Build | Network | Workers | vpn 1 / 8 / 32 flows (Mbps) | socks 1 / 8 / 32 flows (Mbps) | Notes |
 |---|---|---|---|---|---|---|
 | 2026-12-05 | `263124f` | Hotspots 1 and 2 | 1 / 2 / 4 | 1 worker: 92 / 180 / 232 and 70 / 92 / 98 | 1 worker: 42 / 59 / 71 and 58 / 105 / 102 | More workers were slower, often 4 to 20 Mbps with idle ssh and hev; order confounded with time (bench1b). App about 30% CPU at any load. |
+| 2026-12-06 | `263124f` | Hotspot 1 | 4, 1, 4 (bench1b) | 52.5, 37.4, 20.1 (8 flows) | | Each run slower than the last whatever the workers; time to first byte 0.7, 6.3, 9.4 s. The network, not the pool. Keep 2 workers. |
