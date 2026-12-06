@@ -908,7 +908,6 @@ struct ProfileEditorSheet: View {
                         .foregroundColor(.secondary)
                     DisclosureGroup("HEV utun Tuning (Experimental)") {
                         TextField("MTU (576–9000)", value: $profile.hevConfig.mtu, format: .number)
-                        Toggle("Multi-Queue", isOn: $profile.hevConfig.multiQueue)
                         TextField("Task Stack Size (bytes)", value: $profile.hevConfig.taskStackSize, format: .number)
                         TextField("TCP Buffer Size (bytes)", value: $profile.hevConfig.tcpBufferSize, format: .number)
                         Stepper("Idle Connection Timeout: \(profile.idleTimeoutMinutes) min", value: $profile.idleTimeoutMinutes, in: VPNProfile.idleTimeoutMinutesRange)
