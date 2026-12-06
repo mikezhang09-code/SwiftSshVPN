@@ -166,7 +166,7 @@ Expected:
 
 ## Round 11c findings
 
-Build `aa5afc0`, on the hotspot. One `idle` sample of 120 s while connected with the main window closed, a 15 s `sample`, and the UI check (window reopened, disconnect at 12:15:30 and reconnect from the menu, connected again by 12:15:41). The helper was re-authorized for the new build at 12:03:16. No support bundle or `ps` readings this time.
+Build `aa5afc0`, on the hotspot. One `idle` sample of 120 s while connected with the main window closed, a 15 s `sample`, and the UI check (window reopened, disconnect at 12:15:30 and reconnect from the menu, connected again by 12:15:41). The helper was re-authorized for the new build at 12:03:16. No support bundle this time. The `ps` loop, run afterwards, read 0.1, 0.1, 0.1, 0.1, 0.0, 0.1%.
 
 | ms of CPU per second (wakeups per second) | Round 11 | Round 11b | Round 11c |
 |---|---|---|---|
@@ -187,4 +187,4 @@ Build `aa5afc0`, on the hotspot. One `idle` sample of 120 s while connected with
 | 2026-12-06 | `52ecd72` | App CPU while idle, main window closed (`ps`, 6 readings) | Passed | 7.0, 3.6, 3.8, 3.7, 3.2, 3.9%, against 9 to 37% before the UI update change. |
 | 2026-12-06 | `52ecd72` | Round 11: idle cost, soak | Passed; helper change follows | Idle cost about 185 ms CPU/s: helper about 100 (mostly its network check), app about 75. Soak 30 of 30, no outage. New counters 0. |
 | 2026-12-06 | `5c0781d` | Round 11b: idle cost after the helper change, switches | Passed; app change follows | Helper idle cost about 100 → 50 ms CPU/s, script wakeups 72 → 6/s. 6 hotspot switches, each noticed 1 to 3 s after Wi-Fi dropped and back to 2 workers in 4 to 8 s. Soak 20 of 20. App still 84 ms/s: menu bar icon and closed main window redrawn every second. |
-| 2026-12-06 | `aa5afc0` | Round 11c: app idle cost after the UI change | Passed | App 84 → 3.6 ms CPU/s while connected and idle; no hidden-UI redraws in `sample`. Disconnect and reconnect from the menu worked. VPN idle cost about 175 → 60 ms CPU/s over Sprint 11. |
+| 2026-12-06 | `aa5afc0` | Round 11c: app idle cost after the UI change | Passed | App 84 → 3.6 ms CPU/s while connected and idle; no hidden-UI redraws in `sample`. `ps` 0.0 to 0.1% (3 to 7% before, 9 to 37% at the start of the sprint). Disconnect and reconnect from the menu worked. VPN idle cost about 175 → 60 ms CPU/s over Sprint 11. |
