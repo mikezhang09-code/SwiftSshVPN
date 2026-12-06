@@ -530,7 +530,6 @@ final class TunnelSupervisorTests: XCTestCase {
             VPNManager.localNetworkFault("The operation couldn\u{2019}t be completed. (Network.NWError error 50 - Network is down)"),
             .networkUnreachable
         )
-        // Only a missing source address asks the helper to rebuild routes.
         XCTAssertEqual(
             VPNManager.localNetworkFault("ssh: connect to host 1.2.3.4 port 22: Can't assign requested address"),
             .addressNotAvailable
@@ -574,6 +573,21 @@ final class TunnelSupervisorTests: XCTestCase {
             "a settled network leaves the failure to the server"
         )
         XCTAssertNil(VPNManager.localNetworkState(path: nil, lastPathChangeAt: nil, attemptStartedAt: start))
+    }
+
+    func testUnreachableNetworkAndMissingSourceAddressAskForARouteRebuild() {
+        // Round 10: a second iPhone plugged in by USB, on the same 172.20.10.0/28 as the Wi-Fi
+        // hotspot, left every ssh to the VPS failing with "Network is unreachable" while the
+        // path looked unchanged; only rebuilding the VPS route (a manual reconnect) cleared it.
+        let unreachable = VPNManager.localNetworkFault(
+            "OpenSSH exited with status 255: ssh: connect to host 158.247.219.151 port 22: Network is unreachable"
+        )
+        XCTAssertEqual(unreachable, .networkUnreachable)
+        XCTAssertEqual(unreachable?.asksForRouteRebuild, true)
+        XCTAssertTrue(LocalNetworkFault.addressNotAvailable.asksForRouteRebuild)
+        // Without an uplink, or while it is changing, the helper rebuilds on its own.
+        XCTAssertFalse(LocalNetworkFault.noUplink.asksForRouteRebuild)
+        XCTAssertFalse(LocalNetworkFault.networkChanging.asksForRouteRebuild)
     }
 
     func testRouteRefreshRequestsAreSpacedOut() {
