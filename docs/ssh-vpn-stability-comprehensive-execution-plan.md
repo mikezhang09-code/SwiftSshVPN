@@ -171,6 +171,12 @@ Ordinary SOCKS, DNS, HTTP CONNECT, udpgw and local-forward dials still update wo
 
 ### N8 — P3: Idle efficiency and UDP limits
 
+**Implemented on the `sprint11/udp-limits` branch ([sprint11-mac-validation.md](sprint11-mac-validation.md)).**
+- The udpgw queue is bounded at 1 MB (`udpRelayQueueDrops`).
+- The UDP relay reads into a reused 64 KB buffer and detects oversized datagrams (`udpTruncatedDatagrams`).
+- `mac-validate.sh idle` measures the idle cost.
+- The watchdog is unchanged until that measurement is in.
+
 The helper watchdog wakes every 250 ms and checks the physical network every 2 s with external commands. Measure idle CPU and wakeups before changing it.
 
 The UDP gateway's `sendRawFrame` has no queue limit. The SOCKS UDP receive loop uses a 4,096-byte buffer and does not detect truncation. Add a queue limit and handle oversized datagrams.

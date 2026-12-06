@@ -436,7 +436,7 @@ struct MainView: View {
                 .disabled(vpn.logs.isEmpty)
 
                 Button("Clear") {
-                    vpn.logs.removeAll()
+                    vpn.clearLogs()
                 }
                 .buttonStyle(.plain)
                 .font(.caption)
