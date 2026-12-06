@@ -41,7 +41,11 @@ This branch now includes Sprint 11 (merged into `main` as #18), so round 10 also
    sudo -v
    Scripts/mac-validate.sh soak 60
    ```
-3. **Drain checks**, a few minutes apart. Each starts a fresh large download in the browser, `https://speed.cloudflare.com/__down?bytes=500000000`, and then does one thing while it runs. Note the time of each.
+3. **Drain checks**, a few minutes apart. Each starts a fresh large download in a second Terminal window, and then does one thing within about 10 s, while it runs. Note the time of each.
+   ```
+   date +%T; curl -o /dev/null https://speed.cloudflare.com/__down?bytes=500000000; date +%T
+   ```
+   curl's progress line shows the current speed. A cut connection ends it with an error such as `curl: (56)` or `curl: (18)`; a download that survives reaches 100%. (In Chrome this URL just shows a page of zeros, because the body is plain text, so curl is the better tool.)
    1. **A second network while the first stays up:** on Wi-Fi, plug the iPhone in by USB with Personal Hotspot on (or connect an Ethernet adapter). The Wi-Fi path keeps working, so this is the case the change is for. Unplug it again before the next check.
    2. **A hotspot switch:** switch Wi-Fi between the two iPhone hotspots. The old path dies here.
    3. **Sleep:** sleep the Mac for a minute, then wake it.
@@ -51,7 +55,7 @@ This branch now includes Sprint 11 (merged into `main` as #18), so round 10 also
 
 Expected:
 - **Second network (3.1):** the download continues, and the log shows `[ssh] retired workers drained for N s while their flows still received data`.
-- **Hotspot switch and sleep (3.2, 3.3):** the download stops and the browser retries, as before. No drain message, or one under about 1.5 s. Recovery as in round 11b: 4 to 8 s after a switch.
+- **Hotspot switch and sleep (3.2, 3.3):** curl stops with an error, as before. No drain message, or one under about 1.5 s. Recovery as in round 11b: 4 to 8 s after a switch.
 - **Reconnect (3.4):** connected again within about 10 s, as in round 11c.
 - **Soak:** every sample passes outside the moments of the checks; no worker changes except at the checks.
 - **Support bundle:** a `pool_retired_drained` event for each refresh, each at most 15 s; `udpRelayQueueDrops` and `udpTruncatedDatagrams` still 0.
