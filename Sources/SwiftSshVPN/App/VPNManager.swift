@@ -1381,8 +1381,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         if ownsEpisode { self.endRecoveryEpisode("kept_existing_workers") }
                     }
                     self.ensurePoolCapacity(config: config, attemptId: attemptId)
-                    if fault == .addressNotAvailable {
-                        await self.requestHelperRouteRefreshIfDue(reason: "fresh SSH workers could not get a source address")
+                    if let fault, fault.asksForRouteRebuild {
+                        await self.requestHelperRouteRefreshIfDue(fault: fault, reason: "fresh SSH workers: \(fault.logDescription)")
                     }
                     if let retryDelay {
                         self.scheduleFreshWorkerRetry(
@@ -1426,14 +1426,25 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             // they close as soon as their own streams finish even while new traffic flows.
             let retiredPorts = uniqueRetired.map(\.socksPort)
             let pool = self.openSshPool
+            let drainStarted = Date()
             self.supervisor.retireWorkers(
                 uniqueRetired,
                 activeFlowCount: { pool?.activeFlowCount(onPorts: retiredPorts) ?? 0 },
-                graceSeconds: graceSeconds
-            ) { [weak self] remaining in
-                if remaining > 0 {
-                    self?.metricsCollector.addFlowsClosedOnRefresh(UInt64(remaining))
+                graceSeconds: graceSeconds,
+                maxDrainSeconds: Self.retiredWorkerMaxDrainSeconds,
+                stillCarryingTraffic: {
+                    pool?.hasRecentActivity(onPorts: retiredPorts, withinSeconds: Self.retiredWorkerActivityWindowSeconds) ?? false
                 }
+            ) { [weak self] remaining in
+                guard let self else { return }
+                let seconds = Date().timeIntervalSince(drainStarted)
+                if remaining > 0 {
+                    self.metricsCollector.addFlowsClosedOnRefresh(UInt64(remaining))
+                }
+                if seconds > graceSeconds + 0.5 {
+                    self.appendLog(String(format: "[ssh] retired workers drained for %.1f s while their flows still received data (%d flow(s) left)", seconds, remaining))
+                }
+                self.recordEvent(category: .pool, eventName: "pool_retired_drained", reasonCode: reason, detail: String(format: "seconds=%.1f remaining=%d", seconds, remaining))
             }
             self.recordEvent(category: .pool, eventName: "pool_refresh_swapped", reasonCode: reason, detail: "fresh=\(installed.accepted.count) retired=\(uniqueRetired.count)")
             if ownsEpisode { self.endRecoveryEpisode("refreshed") }
@@ -1449,6 +1460,17 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// started in that time held one of hev's slots, which filled the table once. The
     /// retries end before the liveness probes would escalate anyway.
     nonisolated static let freshWorkerRetryDelays: [TimeInterval] = [2, 3, 4]
+
+    /// The longest a retired worker is kept for flows that still receive data after a pool
+    /// refresh (plan N7). Before Sprint 10 every retired worker was closed after 0.4 s (1.5 s
+    /// after sleep), cutting downloads that were working, as when a refresh follows a failed
+    /// probe while the old path still carries traffic. A worker whose path died receives nothing
+    /// and is still closed after the grace.
+    nonisolated static let retiredWorkerMaxDrainSeconds: TimeInterval = 15
+
+    /// A retired worker counts as still carrying traffic if one of its flows received bytes
+    /// this recently. Each flow reports at most twice a second.
+    nonisolated static let retiredWorkerActivityWindowSeconds: TimeInterval = 1.0
 
     /// The delay before retry number `retry + 1`, or nil when the failure is not a local
     /// network fault or the retries are used up.
@@ -1563,8 +1585,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     self.recordStalePoolProbe()
                     return
                 }
-                guard let workerPort = pool.nextPort() else { break }
-                let workerGeneration = pool.generation(of: workerPort)
+                guard let worker = pool.nextWorker() else { break }
+                let workerPort = worker.port
+                let workerGeneration: UInt64? = worker.generation
                 do {
                     let (conn, _) = try await Socks5Dialer.openStream(
                         to: host,
@@ -1825,8 +1848,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         )
                         self.appendLog("[ssh] Local network not ready (\(fault.logDescription)); retrying without counting toward failover")
                         if localFaultsSince == nil { localFaultsSince = Date() }
-                        if fault == .addressNotAvailable {
-                            await self.requestHelperRouteRefreshIfDue(reason: "SSH reconnect could not get a source address")
+                        if fault.asksForRouteRebuild {
+                            await self.requestHelperRouteRefreshIfDue(fault: fault, reason: "SSH reconnect: \(fault.logDescription)")
                         }
                         continue
                     }
@@ -1907,12 +1930,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         return now.timeIntervalSince(lastRequestAt) >= routeRefreshMinInterval
     }
 
-    /// SSH failing with EADDRNOTAVAIL while the network is up usually means the VPS bypass
-    /// route still points at an address object macOS replaced when the interface rejoined,
-    /// even though the address looks the same. Deleting and re-adding the routes fixes it,
-    /// which the helper does on request. Throttled, because a network that really has no
-    /// address yet fails the same way.
-    private func requestHelperRouteRefreshIfDue(reason: String) async {
+    /// Asks the helper to delete and re-add the VPS bypass route and the physical bindings, for
+    /// the SSH failures in `LocalNetworkFault.asksForRouteRebuild`. Throttled, because a network
+    /// that really has no address or no route yet fails the same way, and the helper waits for
+    /// an address before it rebuilds anything.
+    private func requestHelperRouteRefreshIfDue(fault: LocalNetworkFault, reason: String) async {
         guard let helper = tunnelHelper else { return }
         let now = Date()
         guard Self.routeRefreshDue(lastRequestAt: lastRouteRefreshRequestAt, now: now) else { return }
@@ -1922,7 +1944,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             recordEvent(category: .helper, eventName: "route_refresh_failed", reasonCode: "helper_error", detail: error)
         } else {
             appendLog("[helper] Asked the helper to rebuild bypass routes (\(reason))")
-            recordEvent(category: .helper, eventName: "route_refresh_requested", reasonCode: "address_not_available", detail: reason)
+            recordEvent(category: .helper, eventName: "route_refresh_requested", reasonCode: fault.rawValue, detail: reason)
         }
     }
 
@@ -2123,8 +2145,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     if let fault = self.localFault(forFailure: reason, attemptStartedAt: attemptStartedAt) {
                         self.appendLog("[CSSH] Local network not ready (\(fault.logDescription)); retrying without counting toward failover")
                         if localFaultsSince == nil { localFaultsSince = Date() }
-                        if fault == .addressNotAvailable {
-                            await self.requestHelperRouteRefreshIfDue(reason: "CSSH reconnect could not get a source address")
+                        if fault.asksForRouteRebuild {
+                            await self.requestHelperRouteRefreshIfDue(fault: fault, reason: "CSSH reconnect: \(fault.logDescription)")
                         }
                         continue
                     }
@@ -4263,6 +4285,25 @@ enum LocalNetworkFault: String, Sendable {
     /// The network changed during the attempt or just before it, so its failure says more
     /// about the network settling than about the server.
     case networkChanging = "network_changing"
+
+    /// Whether the helper should rebuild the VPS bypass route when ssh fails this way.
+    ///
+    /// EADDRNOTAVAIL while the network is up usually means the VPS route still points at an
+    /// address object macOS replaced when the interface rejoined, even though the address looks
+    /// the same. ENETUNREACH can mean the VPS route itself went bad while the uplink stayed up.
+    /// Rounds 10 and 10b on the Mac: plugging an iPhone in by USB or unplugging it, on an iPhone
+    /// hotspot or on home Wi-Fi, and waking from sleep, made every ssh to the VPS fail with
+    /// "Network is unreachable" while the default route kept the same interface, gateway and
+    /// address, so neither the path monitor nor the helper saw a change. Without a rebuild,
+    /// reconnects kept failing for 41 to 110 s, until a manual reconnect or a Wi-Fi change; the
+    /// first ssh of a manual reconnect, sent before the helper adds the VPS route, worked at
+    /// once. With the rebuild, round 10b recovered each time in 5 to 16 s.
+    var asksForRouteRebuild: Bool {
+        switch self {
+        case .addressNotAvailable, .networkUnreachable: return true
+        case .noUplink, .networkChanging: return false
+        }
+    }
 
     var logDescription: String {
         switch self {

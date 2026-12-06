@@ -157,6 +157,13 @@ Facts for the buffer work:
 
 ### N7 — P2: Traffic identity and drain policy
 
+**Implemented on the `sprint10/worker-identity` branch ([sprint10-mac-validation.md](sprint10-mac-validation.md)).**
+- Every dial, progress and stall path carries a `PoolWorker` (port plus generation).
+- Dials in progress count as load.
+- Retired workers whose flows still receive data drain for up to 15 s; workers on a dead path still close at the 0.4 s or 1.5 s grace.
+
+Mac round pending.
+
 Ordinary SOCKS, DNS, HTTP CONNECT, udpgw and local-forward dials still update worker health by port alone. A late callback can therefore land on a new worker that reuses the port. Pool refresh gives retired workers at most 0.4 s to drain (1.5 s after sleep), even when their path still works.
 
 - Carry worker identity (port and generation) through every dial, progress and stall path, and count dials in progress as load.

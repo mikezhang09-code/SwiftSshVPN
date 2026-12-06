@@ -87,6 +87,14 @@ enum Socks5DialError: Error, LocalizedError, CustomNSError, Equatable {
 /// Thread-safe round-robin pool of active OpenSSH `-D` loopback ports.
 /// Distributing flows across multiple SSH TCP connections eliminates inter-flow
 /// head-of-line blocking when WAN packet loss occurs.
+/// One registration of an OpenSSH worker: its SOCKS port and the generation it was registered
+/// under. A replacement worker can reuse a port number, so results and load are recorded against
+/// both; anything recorded for an older generation is ignored.
+struct PoolWorker: Hashable, Sendable {
+    let port: UInt16
+    let generation: UInt64
+}
+
 final class OpenSshPortPool: @unchecked Sendable {
     /// Consecutive failed dials before a worker is set aside for `quarantineSeconds`.
     static let dialFailureThreshold = 3
@@ -118,6 +126,9 @@ final class OpenSshPortPool: @unchecked Sendable {
     private var health: [UInt16: WorkerHealth] = [:]
     private var nextGeneration: UInt64 = 1
     private var nextIndex = 0
+    /// When each port last received upstream bytes (uptime ns), kept for retired ports while
+    /// they drain. See `hasRecentActivity(onPorts:withinSeconds:)`.
+    private var lastActivityNs: [UInt16: UInt64] = [:]
 
     init(ports: [UInt16]) {
         self.ports = ports
@@ -145,29 +156,50 @@ final class OpenSshPortPool: @unchecked Sendable {
     /// Quarantined workers are considered only when every candidate is quarantined, so a pool
     /// that is entirely unhealthy still serves traffic rather than failing closed.
     func nextPort(excluding excluded: UInt16? = nil, now: Date = Date()) -> UInt16? {
-        lock.withLock {
-            let candidates = ports.filter { $0 != excluded }
-            guard !candidates.isEmpty else { return nil }
-            let healthy = candidates.filter { !isQuarantinedLocked($0, now: now) }
-            let usable = healthy.isEmpty ? candidates : healthy
+        lock.withLock { nextPortLocked(excluding: excluded, now: now) }
+    }
 
-            let count = usable.count
-            let start = nextIndex % count
-            var bestPort = usable[start]
-            var bestPenalty = workerPenaltyLocked(bestPort, now: now)
-            var bestLoad = activeFlows[bestPort, default: 0]
-            for offset in 1..<count {
-                let candidate = usable[(start + offset) % count]
-                let penalty = workerPenaltyLocked(candidate, now: now)
-                let load = activeFlows[candidate, default: 0]
-                if penalty < bestPenalty || (penalty == bestPenalty && load < bestLoad) {
-                    bestPenalty = penalty
-                    bestLoad = load
-                    bestPort = candidate
-                }
+    /// `nextPort`, with the generation of the worker chosen, read under the same lock.
+    func nextWorker(excluding excluded: UInt16? = nil, now: Date = Date()) -> PoolWorker? {
+        lock.withLock {
+            guard let port = nextPortLocked(excluding: excluded, now: now),
+                  let generation = generations[port] else { return nil }
+            return PoolWorker(port: port, generation: generation)
+        }
+    }
+
+    /// Caller must hold `lock`.
+    private func nextPortLocked(excluding excluded: UInt16?, now: Date) -> UInt16? {
+        let candidates = ports.filter { $0 != excluded }
+        guard !candidates.isEmpty else { return nil }
+        let healthy = candidates.filter { !isQuarantinedLocked($0, now: now) }
+        let usable = healthy.isEmpty ? candidates : healthy
+
+        let count = usable.count
+        let start = nextIndex % count
+        var bestPort = usable[start]
+        var bestPenalty = workerPenaltyLocked(bestPort, now: now)
+        var bestLoad = activeFlows[bestPort, default: 0]
+        for offset in 1..<count {
+            let candidate = usable[(start + offset) % count]
+            let penalty = workerPenaltyLocked(candidate, now: now)
+            let load = activeFlows[candidate, default: 0]
+            if penalty < bestPenalty || (penalty == bestPenalty && load < bestLoad) {
+                bestPenalty = penalty
+                bestLoad = load
+                bestPort = candidate
             }
-            nextIndex = (start &+ 1) % count
-            return bestPort
+        }
+        nextIndex = (start &+ 1) % count
+        return bestPort
+    }
+
+    /// `dnsPort`, with the generation of the worker chosen.
+    func dnsWorker(excluding excluded: UInt16? = nil, now: Date = Date()) -> PoolWorker? {
+        lock.withLock {
+            guard let port = dnsPortLocked(excluding: excluded, now: now),
+                  let generation = generations[port] else { return nil }
+            return PoolWorker(port: port, generation: generation)
         }
     }
 
@@ -244,9 +276,9 @@ final class OpenSshPortPool: @unchecked Sendable {
     }
 
     /// Records that a post-CONNECT flow received at least one upstream byte, clearing stall suspicion.
-    func recordUpstreamProgress(on port: UInt16) {
+    func recordUpstreamProgress(on port: UInt16, generation: UInt64? = nil) {
         lock.withLock {
-            guard var h = health[port] else { return }
+            guard generationMatchesLocked(port, generation), var h = health[port] else { return }
             h.consecutiveFailures = 0
             h.consecutiveTimeouts = 0
             h.consecutiveStalls = 0
@@ -257,9 +289,9 @@ final class OpenSshPortPool: @unchecked Sendable {
 
     /// Records that a connection sent client data after SOCKS5 `CONNECT` succeeded, then stalled
     /// without receiving a single upstream byte (a classic blackholed OpenSSH `-D` worker).
-    func recordPostConnectStall(on port: UInt16, now: Date = Date()) {
+    func recordPostConnectStall(on port: UInt16, now: Date = Date(), generation: UInt64? = nil) {
         lock.withLock {
-            guard var h = health[port] else { return }
+            guard generationMatchesLocked(port, generation), var h = health[port] else { return }
             h.failures &+= 1
             h.consecutiveStalls += 1
             h.lastFailureAt = now
@@ -276,9 +308,9 @@ final class OpenSshPortPool: @unchecked Sendable {
     ///
     /// - Returns: `true` when the stall was attributed to the worker.
     @discardableResult
-    func recordDnsStall(on port: UInt16, now: Date = Date()) -> Bool {
+    func recordDnsStall(on port: UInt16, now: Date = Date(), generation: UInt64? = nil) -> Bool {
         lock.withLock {
-            guard var h = health[port] else { return false }
+            guard generationMatchesLocked(port, generation), var h = health[port] else { return false }
             h.dnsStalls &+= 1
             let corroborated = h.consecutiveStalls > 0 || h.consecutiveTimeouts > 0
             if corroborated {
@@ -370,34 +402,37 @@ final class OpenSshPortPool: @unchecked Sendable {
     /// Quarantined/stalled workers are avoided unless every worker is unhealthy; among equally
     /// healthy idle workers, non-primary indices win tie-breaks away from bulk primary traffic.
     func dnsPort(excluding excluded: UInt16? = nil, now: Date = Date()) -> UInt16? {
-        lock.withLock {
-            guard !ports.isEmpty else { return nil }
-            let basePool = {
-                guard let excluded else { return ports }
-                let filtered = ports.filter { $0 != excluded }
-                return filtered.isEmpty ? ports : filtered
-            }()
-            let healthy = basePool.filter { !isQuarantinedLocked($0, now: now) }
-            let candidates = healthy.isEmpty ? basePool : healthy
-            return candidates.min { lhs, rhs in
-                let lhsPenalty = workerPenaltyLocked(lhs, now: now)
-                let rhsPenalty = workerPenaltyLocked(rhs, now: now)
-                if lhsPenalty != rhsPenalty { return lhsPenalty < rhsPenalty }
-                let lhsLoad = activeFlows[lhs, default: 0]
-                let rhsLoad = activeFlows[rhs, default: 0]
-                if lhsLoad != rhsLoad { return lhsLoad < rhsLoad }
-                let lhsFail = health[lhs]?.consecutiveFailures ?? 0
-                let rhsFail = health[rhs]?.consecutiveFailures ?? 0
-                if lhsFail != rhsFail { return lhsFail < rhsFail }
-                let lhsTotalFail = health[lhs]?.failures ?? 0
-                let rhsTotalFail = health[rhs]?.failures ?? 0
-                if lhsTotalFail != rhsTotalFail { return lhsTotalFail < rhsTotalFail }
-                let lhsIdx = ports.firstIndex(of: lhs) ?? 0
-                let rhsIdx = ports.firstIndex(of: rhs) ?? 0
-                if lhsIdx == 0 && rhsIdx > 0 { return false }
-                if rhsIdx == 0 && lhsIdx > 0 { return true }
-                return lhsIdx < rhsIdx
-            }
+        lock.withLock { dnsPortLocked(excluding: excluded, now: now) }
+    }
+
+    /// Caller must hold `lock`.
+    private func dnsPortLocked(excluding excluded: UInt16?, now: Date) -> UInt16? {
+        guard !ports.isEmpty else { return nil }
+        let basePool = {
+            guard let excluded else { return ports }
+            let filtered = ports.filter { $0 != excluded }
+            return filtered.isEmpty ? ports : filtered
+        }()
+        let healthy = basePool.filter { !isQuarantinedLocked($0, now: now) }
+        let candidates = healthy.isEmpty ? basePool : healthy
+        return candidates.min { lhs, rhs in
+            let lhsPenalty = workerPenaltyLocked(lhs, now: now)
+            let rhsPenalty = workerPenaltyLocked(rhs, now: now)
+            if lhsPenalty != rhsPenalty { return lhsPenalty < rhsPenalty }
+            let lhsLoad = activeFlows[lhs, default: 0]
+            let rhsLoad = activeFlows[rhs, default: 0]
+            if lhsLoad != rhsLoad { return lhsLoad < rhsLoad }
+            let lhsFail = health[lhs]?.consecutiveFailures ?? 0
+            let rhsFail = health[rhs]?.consecutiveFailures ?? 0
+            if lhsFail != rhsFail { return lhsFail < rhsFail }
+            let lhsTotalFail = health[lhs]?.failures ?? 0
+            let rhsTotalFail = health[rhs]?.failures ?? 0
+            if lhsTotalFail != rhsTotalFail { return lhsTotalFail < rhsTotalFail }
+            let lhsIdx = ports.firstIndex(of: lhs) ?? 0
+            let rhsIdx = ports.firstIndex(of: rhs) ?? 0
+            if lhsIdx == 0 && rhsIdx > 0 { return false }
+            if rhsIdx == 0 && lhsIdx > 0 { return true }
+            return lhsIdx < rhsIdx
         }
     }
 
@@ -410,6 +445,7 @@ final class OpenSshPortPool: @unchecked Sendable {
             health[port] = WorkerHealth()
             generations[port] = nextGeneration
             nextGeneration += 1
+            lastActivityNs.removeValue(forKey: port)
         }
     }
 
@@ -419,6 +455,7 @@ final class OpenSshPortPool: @unchecked Sendable {
             activeFlows.removeValue(forKey: port)
             health.removeValue(forKey: port)
             generations.removeValue(forKey: port)
+            lastActivityNs.removeValue(forKey: port)
             if ports.isEmpty {
                 nextIndex = 0
             } else {
@@ -437,12 +474,15 @@ final class OpenSshPortPool: @unchecked Sendable {
             var updated: [UInt16: Int] = [:]
             var updatedGenerations: [UInt16: UInt64] = [:]
             var updatedHealth: [UInt16: WorkerHealth] = [:]
+            var updatedActivity: [UInt16: UInt64] = [:]
             for p in retiring {
                 if let gen = generations[p], let flows = activeFlows[p], flows > 0 {
                     updated[p] = flows
                     updatedGenerations[p] = gen
+                    if let last = lastActivityNs[p] { updatedActivity[p] = last }
                 }
             }
+            self.lastActivityNs = updatedActivity
             for p in newPorts {
                 updated[p] = 0
                 updatedHealth[p] = WorkerHealth()
@@ -465,6 +505,42 @@ final class OpenSshPortPool: @unchecked Sendable {
         lock.withLock { ports.reduce(0) { $0 + activeFlows[$1, default: 0] } }
     }
 
+    /// Counts a flow against `worker` until the returned lease is ended or deallocated. Taken
+    /// when the dial starts, so dials in progress count as load and a burst of new flows
+    /// spreads across workers. Counts nothing if `worker` is no longer registered.
+    func beginFlow(on worker: PoolWorker) -> PoolFlowLease {
+        let counted: Bool = lock.withLock {
+            guard generations[worker.port] == worker.generation else { return false }
+            activeFlows[worker.port, default: 0] += 1
+            return true
+        }
+        return PoolFlowLease(pool: self, port: worker.port, generation: counted ? worker.generation : nil)
+    }
+
+    /// Notes that a flow on `worker` received upstream bytes, so its path still works.
+    func recordActivity(on worker: PoolWorker, nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        lock.withLock {
+            guard generations[worker.port] == worker.generation else { return }
+            lastActivityNs[worker.port] = nowNs
+        }
+    }
+
+    /// True when any of `ports` received upstream bytes in the last `withinSeconds`. Used to
+    /// keep retired workers whose path still works until their flows finish.
+    func hasRecentActivity(
+        onPorts ports: [UInt16],
+        withinSeconds: TimeInterval,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Bool {
+        let window = UInt64(max(0, withinSeconds) * 1_000_000_000)
+        return lock.withLock {
+            ports.contains { port in
+                guard let last = lastActivityNs[port] else { return false }
+                return nowNs &- last <= window
+            }
+        }
+    }
+
     /// Counts a flow against `port` until the returned lease is ended or deallocated.
     func beginFlow(on port: UInt16) -> PoolFlowLease {
         let generation: UInt64? = lock.withLock {
@@ -483,6 +559,7 @@ final class OpenSshPortPool: @unchecked Sendable {
                 // Last flow on a retired port: forget it entirely.
                 activeFlows.removeValue(forKey: port)
                 generations.removeValue(forKey: port)
+                lastActivityNs.removeValue(forKey: port)
             } else {
                 activeFlows[port] = remaining
             }
@@ -498,11 +575,30 @@ final class PoolFlowLease: @unchecked Sendable {
     let port: UInt16
     /// Nil when the port was not registered at begin time; such a lease counts nothing.
     private var generation: UInt64?
+    private var lastActivityNoticeNs: UInt64 = 0
+    /// At most one activity notice per flow per this many nanoseconds.
+    static let activityNoticeIntervalNs: UInt64 = 500_000_000
 
     fileprivate init(pool: OpenSshPortPool, port: UInt16, generation: UInt64?) {
         self.pool = pool
         self.port = port
         self.generation = generation
+    }
+
+    /// The worker this lease counts against, or nil once it has ended.
+    var worker: PoolWorker? {
+        lock.withLock { generation.map { PoolWorker(port: port, generation: $0) } }
+    }
+
+    /// Call when the flow receives upstream bytes. Cheap: reaches the pool at most twice a
+    /// second per flow.
+    func noteUpstreamBytes(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+        let worker: PoolWorker? = lock.withLock {
+            guard let generation, nowNs &- lastActivityNoticeNs >= Self.activityNoticeIntervalNs else { return nil }
+            lastActivityNoticeNs = nowNs
+            return PoolWorker(port: port, generation: generation)
+        }
+        if let worker { pool?.recordActivity(on: worker, nowNs: nowNs) }
     }
 
     func end() {

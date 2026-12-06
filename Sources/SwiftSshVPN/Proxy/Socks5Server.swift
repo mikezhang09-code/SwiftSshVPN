@@ -1210,11 +1210,11 @@ private final class DnsTcpPool: @unchecked Sendable {
                 }
                 conn = leastLoaded
             } else if canOpen {
-                guard let socksPort = pool.dnsPort(excluding: excludingPort) else {
+                guard let worker = pool.dnsWorker(excluding: excludingPort) else {
                     completion(.failure(.noWorker))
                     return
                 }
-                let created = DnsTcpConnection(host: host, socksPort: socksPort, pool: pool, queue: self.queue, onTrace: self.onTrace) { [weak self] failed in
+                let created = DnsTcpConnection(host: host, worker: worker, pool: pool, queue: self.queue, onTrace: self.onTrace) { [weak self] failed in
                     guard let self else { return }
                     self.pools[host]?.removeAll { $0 === failed }
                     if self.pools[host]?.isEmpty == true { self.pools[host] = nil }
@@ -1300,7 +1300,8 @@ private final class DnsTcpConnection: @unchecked Sendable {
     }
 
     private let host: String
-    let socksPort: UInt16
+    let worker: PoolWorker
+    var socksPort: UInt16 { worker.port }
     private let pool: OpenSshPortPool
     private let queue: DispatchQueue
     private let onTrace: (String) -> Void
@@ -1333,14 +1334,14 @@ private final class DnsTcpConnection: @unchecked Sendable {
 
     init(
         host: String,
-        socksPort: UInt16,
+        worker: PoolWorker,
         pool: OpenSshPortPool,
         queue: DispatchQueue,
         onTrace: @escaping (String) -> Void,
         onDead: @escaping (DnsTcpConnection) -> Void
     ) {
         self.host = host
-        self.socksPort = socksPort
+        self.worker = worker
         self.pool = pool
         self.queue = queue
         self.onTrace = onTrace
@@ -1348,6 +1349,8 @@ private final class DnsTcpConnection: @unchecked Sendable {
     }
 
     func start() {
+        // Counts the dial in progress as load on the worker.
+        flowLease = pool.beginFlow(on: worker)
         dialStream = Socks5Dialer.dialPosix(
             to: host,
             port: 53,
@@ -1364,8 +1367,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
             switch result {
             case .success(let (connected, leftover)):
                 self.ready = true
-                self.pool.recordDialSuccess(on: self.socksPort)
-                self.flowLease = self.pool.beginFlow(on: self.socksPort)
+                self.pool.recordDialSuccess(on: self.socksPort, generation: self.worker.generation)
                 let now = DispatchTime.now().uptimeNanoseconds
                 self.lastActivityNs = now
                 self.lastRxNs = now
@@ -1388,7 +1390,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
                 }
 
             case .failure(let err):
-                _ = self.pool.recordDialFailure(on: self.socksPort, error: err)
+                _ = self.pool.recordDialFailure(on: self.socksPort, error: err, generation: self.worker.generation)
                 self.onTrace("[DNS] dial \(self.host):53 failed: \(err.localizedDescription)")
                 self.close(reason: err.localizedDescription, cause: .upstreamFailed)
             }
@@ -1437,7 +1439,7 @@ private final class DnsTcpConnection: @unchecked Sendable {
             if quietForNs >= 2_500_000_000 {
                 // A silent DNS connection is as consistent with a slow resolver as with a dead
                 // worker, so it only counts against the worker when another signal agrees.
-                let attributed = self.pool.recordDnsStall(on: self.socksPort)
+                let attributed = self.pool.recordDnsStall(on: self.socksPort, generation: self.worker.generation)
                 if !attributed {
                     self.onTrace("[DNS] \(self.host):53 silent for \(quietForNs / 1_000_000)ms on worker \(self.socksPort); treating as resolver delay")
                 }
@@ -1478,7 +1480,8 @@ private final class DnsTcpConnection: @unchecked Sendable {
                 let now = DispatchTime.now().uptimeNanoseconds
                 lastActivityNs = now
                 lastRxNs = now
-                pool.recordUpstreamProgress(on: socksPort)
+                pool.recordUpstreamProgress(on: socksPort, generation: worker.generation)
+                flowLease?.noteUpstreamBytes()
                 rxBuffer.append(contentsOf: rxScratch[0..<n])
                 drainFrames()
             } else if n == 0 {
@@ -2118,7 +2121,7 @@ private final class Socks5TcpConnection: @unchecked Sendable {
     private var holdsIPv6Probe = false
     private var flowLease: PoolFlowLease?
     private weak var openSshPool: OpenSshPortPool?
-    private var openSshRelayPort: UInt16?
+    private var openSshWorker: PoolWorker?
     private var relayStartedNs: UInt64 = 0
     private var relaySentAnyByte = false
     private var relayReceivedAnyByte = false
@@ -2349,10 +2352,14 @@ private final class Socks5TcpConnection: @unchecked Sendable {
         attempt: Int,
         excluding: UInt16? = nil
     ) {
-        guard phase == .dialing, !isKillSwitchBlocking(), let upPort = pool.nextPort(excluding: excluding) else {
+        guard phase == .dialing, !isKillSwitchBlocking(), let worker = pool.nextWorker(excluding: excluding) else {
             replyAndClose(code: 5)
             return
         }
+        let upPort = worker.port
+        // The lease counts the dial in progress as load on this worker.
+        flowLease?.end()
+        flowLease = pool.beginFlow(on: worker)
 
         let dialTimeout: TimeInterval = (attempt == 0 && pool.count > 1) ? 3.0 : 7.0
         dialStream = Socks5Dialer.dialPosix(
@@ -2376,15 +2383,15 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                     self.ipv6Capability.recordSuccess()
                 }
                 self.phase = .relaying
-                pool.recordDialSuccess(on: upPort)
-                self.flowLease = pool.beginFlow(on: upPort)
+                pool.recordDialSuccess(on: upPort, generation: worker.generation)
                 self.openSshPool = pool
-                self.openSshRelayPort = upPort
+                self.openSshWorker = worker
                 self.relayStartedNs = DispatchTime.now().uptimeNanoseconds
                 self.relaySentAnyByte = !self.rxBuffer.isEmpty
                 self.relayReceivedAnyByte = !leftover.isEmpty
                 if !leftover.isEmpty {
-                    pool.recordUpstreamProgress(on: upPort)
+                    pool.recordUpstreamProgress(on: upPort, generation: worker.generation)
+                    self.flowLease?.noteUpstreamBytes()
                 }
                 var clientHead: [UInt8] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
                 if !leftover.isEmpty {
@@ -2416,9 +2423,12 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                         if sent > 0 {
                             self.relaySentAnyByte = true
                         }
-                        if received > 0, !self.relayReceivedAnyByte {
-                            self.relayReceivedAnyByte = true
-                            pool.recordUpstreamProgress(on: upPort)
+                        if received > 0 {
+                            if !self.relayReceivedAnyByte {
+                                self.relayReceivedAnyByte = true
+                                pool.recordUpstreamProgress(on: upPort, generation: worker.generation)
+                            }
+                            self.flowLease?.noteUpstreamBytes()
                         }
                         self.onTraffic(UInt64(sent), UInt64(received))
                     },
@@ -2430,8 +2440,10 @@ private final class Socks5TcpConnection: @unchecked Sendable {
                 posixRelay.start()
 
             case .failure(let err):
+                self.flowLease?.end()
+                self.flowLease = nil
                 let wasQuarantined = pool.isQuarantined(upPort)
-                let failureKind = pool.recordDialFailure(on: upPort, error: err)
+                let failureKind = pool.recordDialFailure(on: upPort, error: err, generation: worker.generation)
                 if !wasQuarantined && pool.isQuarantined(upPort) {
                     self.metricsCollector?.incrementWorkerQuarantines()
                 }
@@ -2614,15 +2626,15 @@ private final class Socks5TcpConnection: @unchecked Sendable {
             closeUdpRelay(udpRelay)
         }
         if let pool = openSshPool,
-           let upPort = openSshRelayPort,
+           let worker = openSshWorker,
            relaySentAnyByte,
            !relayReceivedAnyByte,
            relayStartedNs > 0,
            (DispatchTime.now().uptimeNanoseconds &- relayStartedNs) >= 2_000_000_000 {
-            pool.recordPostConnectStall(on: upPort)
+            pool.recordPostConnectStall(on: worker.port, generation: worker.generation)
         }
         openSshPool = nil
-        openSshRelayPort = nil
+        openSshWorker = nil
         if holdsIPv6Probe {
             holdsIPv6Probe = false
             ipv6Capability.releaseProbeIfCancelled()

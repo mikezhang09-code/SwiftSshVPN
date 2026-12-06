@@ -243,10 +243,17 @@ final class TunnelSupervisor {
     /// Retires `handlesToDrain` safely: stops immediately when active flows are zero (or when
     /// force-closing on network failure), otherwise allows a short grace window so in-flight
     /// requests finish before closing the worker processes.
+    ///
+    /// After `graceSeconds`, workers whose flows still receive bytes (`stillCarryingTraffic`)
+    /// keep draining until their flows end or `maxDrainSeconds` pass. A worker on a path that
+    /// died receives nothing and is closed at the grace, so its apps reconnect at once through
+    /// the fresh workers. `onComplete` gets the flows that were still open when it closed.
     func retireWorkers(
         _ handlesToDrain: [any TunnelWorkerHandle],
         activeFlowCount: @escaping () -> Int,
         graceSeconds: TimeInterval = 2.0,
+        maxDrainSeconds: TimeInterval? = nil,
+        stillCarryingTraffic: @escaping () -> Bool = { false },
         onComplete: @escaping (Int) -> Void = { _ in }
     ) {
         guard !handlesToDrain.isEmpty else {
@@ -261,8 +268,11 @@ final class TunnelSupervisor {
         retiredHandles.append(contentsOf: handlesToDrain)
         let ids = Set(handlesToDrain.map(\.workerId))
         Task { @MainActor [weak self] in
-            let deadline = Date().addingTimeInterval(graceSeconds)
-            while Date() < deadline && activeFlowCount() > 0 {
+            let start = Date()
+            let graceDeadline = start.addingTimeInterval(graceSeconds)
+            let hardDeadline = start.addingTimeInterval(max(graceSeconds, maxDrainSeconds ?? graceSeconds))
+            while Date() < hardDeadline && activeFlowCount() > 0 {
+                if Date() >= graceDeadline && !stillCarryingTraffic() { break }
                 try? await Task.sleep(nanoseconds: 150_000_000)
             }
             guard let self else {
