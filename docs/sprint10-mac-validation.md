@@ -79,7 +79,7 @@ Build `dc1554f`, 2026-12-06 17:02 to 18:07 (Mac local time), Full VPN with 2 wor
 There was one more episode of this kind outside the checks: 17:08:56 to 17:10:46, with the same failure, also ended by a Wi-Fi change. Separately, at 17:12:39 the Mac went to sleep and woke on home Wi-Fi, and reconnects failed with `Network is unreachable` from 17:13:56 until a manual reconnect at 17:14:31.
 
 **What went wrong.**
-- The Sprint 10 check (a second network while the first keeps working) could not happen this way. Both iPhones hand out 172.20.10.0/28 with gateway 172.20.10.1. Plugging the second one in by USB broke the first path's route to the VPS: every ssh failed with ENETUNREACH. The path monitor and the helper still saw `en0` via 172.20.10.1 with the same address, so nothing rebuilt the route.
+- The Sprint 10 check (a second network while the first keeps working) could not happen this way. Plugging the second iPhone in by USB broke the first path's route to the VPS: every ssh failed with ENETUNREACH. The path monitor and the helper still saw `en0` via 172.20.10.1 with the same address, so nothing rebuilt the route. (Both iPhones hand out 172.20.10.0/28, which looked like the cause; round 10b showed the same on home Wi-Fi, on another subnet.)
 - The app treated `Network is unreachable` as "the local network is not ready" and kept retrying, but only `Can't assign requested address` asked the helper to rebuild the VPS route. After each manual reconnect the first ssh, sent before the helper adds the VPS route, worked at once, so the uplink itself was fine.
 
 **Fix (`94e0a3b`).** `Network is unreachable` from ssh now asks the helper to rebuild the VPS route too, as `Can't assign requested address` does, at most once every 5 s. The helper deletes and re-adds the route and the physical bindings, which is what a manual reconnect did. The log shows `[helper] Asked the helper to rebuild bypass routes (SSH reconnect: network unreachable)` and the bundle a `route_refresh_requested` event with reason `network_unreachable`.
@@ -104,9 +104,31 @@ Expected:
 - **3.2:** if macOS moves the default route to the USB iPhone, curl continues and the log shows `retired workers drained for N s`. If the network column stays on `en0`, macOS kept Wi-Fi first and nothing changes; note it.
 - **3.3:** the VPN is back within about 10 s of the wake.
 
+## Round 10b findings
+
+Build `29c8636`, 2026-12-06 18:35 to 19:27. The first soak was cut short when Terminal quit at about 19:05; a second ran from 19:06 to 19:26. No manual reconnects during the checks.
+
+| Time | Check | curl | What the bundle shows |
+|---|---|---|---|
+| 18:45:33 | USB iPhone B plugged in, Wi-Fi on iPhone A's hotspot | reset | All workers exited; `Network is unreachable`; route rebuild asked at 18:45:35; **recovered at 18:45:38 (4.8 s)**. The workers died once more at 18:45:52 and recovered in 5.7 s the same way. |
+| 18:46:27 | iPhone B unplugged | reset | The same: rebuild asked at 18:46:29, **recovered in 5.8 s**. |
+| 18:47 to 18:49 | Home Wi-Fi with a USB iPhone attached, then unplugged (a mis-run) | resets, failures to 18:49:54 | Moving to home Wi-Fi refreshed the pool in 12.7 s; then two liveness-probe escalations on the slow home Wi-Fi (13 s each), and `Network is unreachable` twice, recovered in 30 and 14 s. |
+| 18:50:42 | USB iPhone plugged in on home Wi-Fi | reset | `Network is unreachable`, rebuild, recovered in 15.6 s; once more at 18:50:58 until the Wi-Fi went back to the hotspot (19 s). |
+| 18:59:36 | USB iPhone plugged in on home Wi-Fi (repeat) | reset | Rebuild, recovered in 15.6 s; again at 18:59:56, 13.1 s. |
+| 19:01:27 | USB iPhone unplugged on home Wi-Fi | reset | Rebuild, recovered in 8.9 s. |
+| 19:07:49 to 19:09:07 | Sleep 84 s on home Wi-Fi | not reset; ran to its time limit, slow after the wake | On wake, fresh workers got `Network is unreachable`; rebuild asked at 19:09:08; fresh workers at 19:09:19 (12 s on home Wi-Fi). |
+
+**The fix works.** Every `Network is unreachable` led to a `route_refresh_requested` event with reason `network_unreachable` and a reconnect within 5 to 16 s, where round 10 needed a manual reconnect.
+
+**The cause is broader than the shared iPhone subnet.** Plugging in or unplugging a USB iPhone broke the VPS route on home Wi-Fi too (192.168.110.0/24), and so did a wake. The path never showed the USB interface as the uplink: macOS kept Wi-Fi first, so the Sprint 10 case of a second network taking over while the first still works never happened. The route itself fails, and ssh dies on its next write, so the download is cut either way; the rebuild only shortens the outage.
+
+**Home Wi-Fi is slow on its own.** With no checks running, 5 of the 16 samples of the second soak failed and the traces that passed took 2 to 8 s, with the same two workers throughout; a fresh worker took 10 s to start. This is the home Wi-Fi's path to the VPS, not the app.
+
+**Not yet tested directly:** the drain of retired workers whose old path still works while a new network takes over. Round 10 did show the drain itself: 2.5 s after a wake and 1.7 s after a reconnect on live paths, 0.5 s on dead ones.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
 |---|---|---|---|---|
 | 2026-12-06 | `dc1554f` | Round 10: drain, soak | Fail | A second iPhone by USB on the same 172.20.10.0/28 left ssh failing with `Network is unreachable` for 41 to 110 s, until a manual reconnect or a Wi-Fi change. Drain worked: 2.5 s and 1.7 s on live paths, 0.5 s on dead ones. Fix: `94e0a3b`. |
-| | (this branch) | Round 10b: same-subnet USB, another-subnet USB, sleep | Not yet run | |
+| 2026-12-06 | `29c8636` | Round 10b: USB iPhone on the hotspot and on home Wi-Fi, sleep | Pass | Every `Network is unreachable` was followed by a route rebuild and a reconnect in 5 to 16 s, with no manual reconnect. A USB iPhone never became the uplink, so the drain of a still-working old path was not exercised. |

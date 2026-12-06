@@ -4291,12 +4291,13 @@ enum LocalNetworkFault: String, Sendable {
     /// EADDRNOTAVAIL while the network is up usually means the VPS route still points at an
     /// address object macOS replaced when the interface rejoined, even though the address looks
     /// the same. ENETUNREACH can mean the VPS route itself went bad while the uplink stayed up.
-    /// Round 10 on the Mac: with Wi-Fi on one iPhone's hotspot, plugging in a second iPhone by
-    /// USB (both hand out 172.20.10.0/28 with gateway 172.20.10.1) made every ssh to the VPS
-    /// fail with "Network is unreachable" while the path stayed en0 via 172.20.10.1, so the
-    /// helper saw no change. Reconnects kept failing, for 41 to 110 s, until a manual reconnect
-    /// or a Wi-Fi change rebuilt the route. After a manual reconnect the first ssh, sent before
-    /// the helper adds the VPS route, worked at once, so the uplink itself was fine.
+    /// Rounds 10 and 10b on the Mac: plugging an iPhone in by USB or unplugging it, on an iPhone
+    /// hotspot or on home Wi-Fi, and waking from sleep, made every ssh to the VPS fail with
+    /// "Network is unreachable" while the default route kept the same interface, gateway and
+    /// address, so neither the path monitor nor the helper saw a change. Without a rebuild,
+    /// reconnects kept failing for 41 to 110 s, until a manual reconnect or a Wi-Fi change; the
+    /// first ssh of a manual reconnect, sent before the helper adds the VPS route, worked at
+    /// once. With the rebuild, round 10b recovered each time in 5 to 16 s.
     var asksForRouteRebuild: Bool {
         switch self {
         case .addressNotAvailable, .networkUnreachable: return true
