@@ -281,8 +281,13 @@ struct ThroughputSample: Identifiable {
 @MainActor
 final class VPNManager: ObservableObject, VpnSessionDelegate {
     @Published var state: VPNState = .disconnected {
-        didSet { noteStateTransition(from: oldValue) }
+        didSet {
+            connectionIndicator.update(isConnected: state.isConnected)
+            noteStateTransition(from: oldValue)
+        }
     }
+    /// Connected or not, for the menu bar icon; changes only when that flips.
+    let connectionIndicator = ConnectionIndicator()
     @Published var activeConnections: Int = 0
     @Published var bytesSent: UInt64 = 0
     @Published var bytesReceived: UInt64 = 0

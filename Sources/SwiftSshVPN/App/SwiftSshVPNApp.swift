@@ -78,6 +78,16 @@ private enum MenuBarIcon {
     }
 }
 
+/// The menu bar icon. It observes only whether the VPN is connected, so AppKit redraws the
+/// status item when that changes and not on every traffic or log update.
+private struct MenuBarIconLabel: View {
+    @ObservedObject var indicator: ConnectionIndicator
+
+    var body: some View {
+        Image(nsImage: indicator.isConnected ? MenuBarIcon.connected : MenuBarIcon.disconnected)
+    }
+}
+
 enum ProcessLimits {
     /// Darwin's `OPEN_MAX`: `setrlimit(RLIMIT_NOFILE)` rejects a soft limit above it.
     static let darwinOpenMax: rlim_t = 10_240
@@ -102,8 +112,12 @@ enum ProcessLimits {
 @main
 struct SwiftSshVPNApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var store: ProfileStore
-    @StateObject private var vpn: VPNManager
+    // Plain references, not @StateObject: the app's body must not observe these. Observing
+    // `vpn` here rebuilt every scene and redrew the menu bar icon on each of its updates, about
+    // once a second while connected. Each window's views observe what they show, and the icon
+    // observes only `vpn.connectionIndicator`. SwiftUI creates the App once, so `init` runs once.
+    private let store: ProfileStore
+    private let vpn: VPNManager
 
     init() {
         // Must run before anything opens a socket. The app writes to raw sockets on several
@@ -116,8 +130,8 @@ struct SwiftSshVPNApp: App {
 
         let profileStore = ProfileStore()
         let manager = VPNManager(store: profileStore)
-        _store = StateObject(wrappedValue: profileStore)
-        _vpn = StateObject(wrappedValue: manager)
+        store = profileStore
+        vpn = manager
         appDelegate.vpnManager = manager
         if profileStore.autoConnectOnLaunch, let selected = profileStore.selectedProfile {
             Task { @MainActor in
@@ -131,10 +145,14 @@ struct SwiftSshVPNApp: App {
 
     var body: some Scene {
         Window("SwiftSshVPN", id: "main") {
-            MainView(store: store, vpn: vpn)
-                .onAppear {
-                    appDelegate.vpnManager = vpn
-                }
+            // While the window is closed the gate drops MainView, which otherwise keeps
+            // re-rendering on every VPNManager update.
+            WindowVisibilityGate {
+                MainView(store: store, vpn: vpn)
+                    .onAppear {
+                        appDelegate.vpnManager = vpn
+                    }
+            }
         }
         .defaultSize(width: 780, height: 540)
 
@@ -146,7 +164,7 @@ struct SwiftSshVPNApp: App {
         MenuBarExtra {
             MenuBarView(store: store, vpn: vpn)
         } label: {
-            Image(nsImage: vpn.state.isConnected ? MenuBarIcon.connected : MenuBarIcon.disconnected)
+            MenuBarIconLabel(indicator: vpn.connectionIndicator)
         }
         .menuBarExtraStyle(.window)
     }

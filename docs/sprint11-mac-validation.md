@@ -112,10 +112,63 @@ Expected:
 - **Helper script and exited processes** well below round 11: the script under about 7 ms with about 35 wakeups a second, and exited processes close to the disconnected 30 ms.
 - **Switches:** each one appears as `network changed` in the log within about 2 s and recovers as in round 9 (4 to 8 s on a hotspot).
 
+## Round 11b findings
+
+Build `5c0781d`, on the iPhone hotspots. One `idle` sample of 120 s while connected with the main window closed, a 15 s `sample` of the app, and a 20-minute soak with 5 hotspot switches (a sixth followed at 11:27). No support bundle this time, and the VPN was left connected afterwards.
+
+| ms of CPU per second (wakeups per second) | Round 11, connected | Round 11b, connected | Disconnected |
+|---|---|---|---|
+| App | 87 (15) | 84 (19) | 11 (4) |
+| Helper daemon | 9.4 | 10.1 | 0 |
+| Helper script | 14 (72) | 5.6 (6) | 0 |
+| hev + ssh workers | 1.1 | 1.1 | 0 |
+| Exited processes (whole Mac) | 105 | 65 | 30 |
+
+- **The helper's idle cost halved,** from about 100 to about 50 ms a second. The script's wakeups fell from 72 to 6 a second. Exited processes are still 35 ms above the disconnected level, against 75 before: the 3 commands of the network check every 2 s and the `sleep` twice a second.
+- **The VPN's idle cost is now about 125 ms a second,** against about 175 in round 11. The app is now most of it: 73 ms more than when disconnected.
+- **Switches.** Every switch was noticed, and the helper saw the new address 1 to 3 s after Wi-Fi dropped, against 1 to 8 s in round 9. Both hotspots use the 172.20.10.1 gateway; the helper told them apart by the Mac's address (.2 and .3).
+
+| Recorded | Wi-Fi dropped | Helper `network changed` | 2 workers again | How |
+|---|---|---|---|---|
+| 11:03 | 11:03:40 | +3 s | +7 s | fresh workers, old ones kept until then |
+| 11:08 | 11:08:23 | +2 s | +6 s | old workers died first; kill switch on 11:08:25 to 11:08:29 |
+| 11:13 | 11:13:14 | +2 s | +6 s | fresh workers |
+| 11:18 | 11:18:32 | +3 s | +8 s | old workers died first; kill switch on 11:18:34 to 11:18:40 |
+| 11:21 | 11:21:53 | +3 s | +6 s | fresh workers |
+| (not recorded) | 11:26:57 | +1 s | +4 s | fresh workers |
+
+- **Soak:** 20 of 20 samples passed, no outage. The worker set changed 5 times, once per switch, as it should. Memory flat (app 178 to 199 MB, hev 14 to 24 MB).
+- **Where the app's idle time goes (`sample`).** Nearly all of it is on the main thread, redrawing UI nobody can see:
+  - **About a quarter: the menu bar icon.** The app's `body` read `vpn.state` for the icon, so it observed the whole `VPNManager`. Each update (about one a second while connected) rebuilt the app's scenes and made AppKit redraw the status item's image for every menu bar.
+  - **Most of the rest: the closed main window.** SwiftUI keeps a closed window's views, so `MainView`, including the browser tab, was still re-evaluated and laid out on every update.
+
+**App change (no helper change, so no password prompt).**
+- The app no longer observes `VPNManager` at the top level. The icon observes a small `ConnectionIndicator` that changes only when the VPN connects or disconnects.
+- The main window's content sits in a `WindowVisibilityGate`. Closing the window drops `MainView`; showing the window again builds it afresh, like a newly opened window. A minimized, covered or hidden window keeps its content and state. Closing the window resets what a new window would: the selected tab, the log filter and the browser tab's page.
+
+## Round 11c: what to run
+
+1. Quit SwiftSshVPN, then:
+   ```
+   git pull
+   ./build-app.sh
+   open build/SwiftSshVPN.app
+   ```
+2. Connect, close the main window, leave the Mac idle and run `Scripts/mac-validate.sh idle 120`.
+3. Still connected and idle: run `/usr/bin/sample SwiftSshVPN 15 -file ~/Desktop/swiftsshvpn-sample.txt`, then the `ps` loop: `for i in 1 2 3 4 5 6; do ps -o %cpu= -p $(pgrep -x SwiftSshVPN); sleep 5; done`.
+4. UI check: open the main window from the menu bar icon. The status, logs, traffic graph and tabs should all show and update. Close it and open it again. Disconnect and reconnect from the menu, and check that the menu bar icon changes each time.
+5. Export a support bundle, and put the files and `logs/disconnects.log` in `test_results/round11c/`.
+
+Expected:
+- **App while connected and idle:** well under round 11b's 84 ms a second, ideally under about 40. The `ps` readings stay at a few percent.
+- **`sample`:** no `NSStatusItem _updateReplicants` and no `MainView` frames.
+- **UI:** nothing blank or stale after reopening the window; the icon follows the connection.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
 |---|---|---|---|---|
 | 2026-12-06 | `52ecd72` | App CPU while idle, main window closed (`ps`, 6 readings) | Passed | 7.0, 3.6, 3.8, 3.7, 3.2, 3.9%, against 9 to 37% before the UI update change. |
 | 2026-12-06 | `52ecd72` | Round 11: idle cost, soak | Passed; helper change follows | Idle cost about 185 ms CPU/s: helper about 100 (mostly its network check), app about 75. Soak 30 of 30, no outage. New counters 0. |
-| | (this branch) | Round 11b: idle cost after the helper change, switches | Not yet run | |
+| 2026-12-06 | `5c0781d` | Round 11b: idle cost after the helper change, switches | Passed; app change follows | Helper idle cost about 100 → 50 ms CPU/s, script wakeups 72 → 6/s. 6 hotspot switches, each noticed 1 to 3 s after Wi-Fi dropped and back to 2 workers in 4 to 8 s. Soak 20 of 20. App still 84 ms/s: menu bar icon and closed main window redrawn every second. |
+| | (this branch) | Round 11c: app idle cost after the UI change | Not yet run | |
