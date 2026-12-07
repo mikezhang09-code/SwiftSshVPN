@@ -392,7 +392,7 @@ final class HelperScriptTests: XCTestCase {
                       "checked regularly, so a router with the same address but new hardware is followed")
         XCTAssertTrue(script.contains("PIN_CHECK_EVERY=20\n"))
 
-        let change = try XCTUnwrap(body.range(of: "FORCE_NET_REFRESH=0\n            # A pin")).lowerBound
+        let change = try XCTUnwrap(body.range(of: "FORCE_NET_REFRESH=0\n            # The pin goes")).lowerBound
         let move = try XCTUnwrap(body.range(of: "switch_vps_bypass_route \"$CUR_IFACE\"")).lowerBound
         let unpin = String(body[change..<move])
         XCTAssertTrue(unpin.contains("\n            unpin_gateway_arp\n") && !unpin.contains("if ["),
