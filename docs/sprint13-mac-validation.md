@@ -54,7 +54,7 @@ Expected:
 
 ## Round 18 findings
 
-2026-12-07 16:55 to 18:09, build `cdee7f7`, from `disconnects.log` and a support bundle exported while the soak was still running. The upload, cleanup and soak reports are not in yet.
+2026-12-07 16:55 to 18:09, build `cdee7f7`, from `disconnects.log` and a support bundle exported while the soak was still running. The upload, cleanup and soak reports (to 20:47) came later and are covered at the end.
 
 **Switches with the iPhone plugged in:**
 
@@ -83,6 +83,18 @@ Expected:
 
 **`idletcp` was not tested:** the script could not be told which key to use. It now takes a key file.
 
+**Second fault: a failed failover ended the VPN (20:09 to 20:37, during the soak).**
+- The Mac had just moved to the hotspot. ssh to the Seoul VPS timed out or was closed for a minute and a half, so after 3 failed attempts the app failed over to the Tokyo VPS. Tokyo reset the first handshake, and the app stopped there.
+- The VPN stayed off until the user connected by hand at 20:37. In 22 of those 27 soak samples traffic left through the Tailscale exit node; in the other 5, from 20:32, there was no internet at all.
+- Fix: when the VPS chosen by a failover cannot be reached, the app goes on to the next one, after 2 s at first and up to 60 s later, until one works or the user cancels. A changed host key or a cancelled prompt still stops it.
+- Still open: a failover takes the tunnel down before the backup is up, so traffic is outside the VPN, and outside the system kill switch, until a VPS answers. This was so before and needs its own change.
+
+**The rest of the soak (3 h, 123 samples):**
+- Memory and open files level off: app 130 to 172 MB, hev back to 20 to 30 MB after peaks.
+- On the hotspot there were 2 failed samples with the tunnel up: 18:24, right after a switch, and 20:09, above. The other 21 were on two Wi-Fi networks (gateways 192.168.71.1 and 192.168.110.1), with the same ssh timeouts as at 17:25. The gate "one sample per outage" is not met there, and this round cannot tell a fault of the app from a slow network.
+
+**Upload:** passed, 240 MB in 10 minutes on the hotspot, no worker lost. **Cleanup:** passed twice, no DNS servers left behind.
+
 ## Round 18b: what to run
 
 After the soak and its cleanup have finished:
@@ -105,4 +117,7 @@ Expected: every switch recovers by itself. `gave up on a command` or `a command 
 |---|---|---|---|---|
 | 2026-12-07 | `cdee7f7` | Round 18: 6 Wi-Fi switches with a USB iPhone | Failed once | 5 recovered in 5 to 39 s; at 17:03 the helper stood still for 105 s. The tunnel was kept 3 times where round 15 lost it. |
 | 2026-12-07 | `cdee7f7` | Round 18: wake during a download, home Wi-Fi | Inconclusive | The network was too slow before the sleep too. |
+| 2026-12-07 | `cdee7f7` | Round 18: upload, 10 min | Passed | 240 MB, no worker lost, no failed request. |
+| 2026-12-07 | `cdee7f7` | Round 18: cleanup, twice | Passed | 9 of 9 checks, no DNS servers left. |
+| 2026-12-07 | `cdee7f7` | Round 18: soak, 180 min | Failed | A failed failover left the VPN off from 20:09 to 20:37. Memory is fine. Many outages on home Wi-Fi. |
 | 2026-12-07 | `cdee7f7` | Round 18: idletcp | Not tested | Login failed: the script could not be given the key. |
