@@ -2,7 +2,7 @@
 
 Sprint 12 works on N10 of the [execution plan](ssh-vpn-stability-comprehensive-execution-plan.md): the route to the VPS stops working when a USB iPhone is plugged in or unplugged, or on wake, while the default route looks unchanged.
 
-> **Next to run: [Round 17](#round-17-what-to-run)**, a short check of Wi-Fi off and on, with the rebuilt app. The "what to run" sections of earlier rounds are kept as a record; they are done.
+> **Next to run: [Round 17b](#round-17b-what-to-run)**, a short repeat check of Wi-Fi off and on, with the rebuilt app. The "what to run" sections of earlier rounds are kept as a record; they are done.
 
 ## Round 12: record the moment the route fails (done)
 
@@ -265,7 +265,7 @@ The download started at 12:07:26 was reset at 12:07:59 by the first switch. That
 - Fix: the helper now also watches for its interface losing its IPv4 address, which forces a rebuild and a fresh pin.
 - Replaying the round 12 and 13 monitor logs gives no such event for USB plug, unplug or wake, so those do not trigger it.
 
-## Round 17: what to run
+## Round 17: what to run (done)
 
 1. Disconnect and quit SwiftSshVPN, then `git pull`, `./build-app.sh` and `open build/SwiftSshVPN.app`. The first connect asks for the admin password.
 2. Connect in Full VPN mode on a phone's hotspot.
@@ -274,6 +274,25 @@ The download started at 12:07:26 was reset at 12:07:59 by the first switch. That
 5. Export the support bundle, disconnect, run `Scripts/mac-validate.sh cleanup`, and upload the curl output, the cleanup report, `logs/disconnects.log` and the support bundle to `test_results/round17/`.
 
 Expected: after step 3 the log shows `en0 lost its address` and then `pinned the gateway's ARP entry`, and the VPN recovers by itself. Both downloads in step 4 continue.
+
+## Round 17 findings
+
+2026-12-07 12:34 to 12:44, build `a275a7d`. The Wi-Fi step ran on home Wi-Fi, which the Mac rejoins by itself; the USB steps ran on a hotspot.
+
+- **USB steps:** plugged in at 12:40 and unplugged at 12:43. `the pin holds` at 12:40:40, and no ssh worker exited. The curl output was not uploaded.
+- **Home Wi-Fi to hotspot, 12:39:23:** recovered in 3.8 s, with a new pin.
+- **Wi-Fi off and on, 12:35:57 to 12:36:17:** the VPN recovered by itself in 12 s. But the new check did not fire: no `en0 lost its address` and no fresh pin. It recovered because the router was the same one. The check had been written without a real sample of the event for `en0`.
+  - Fix: that check is gone. The app already sees the uplink go and come back: it logged `Path changed (up:)` and then `up:en0` at every Wi-Fi switch in rounds 16b and 17 and at this step, and nothing at the USB steps. It now asks the helper for a rebuild, and so a fresh pin, when the uplink comes back.
+- **Cleanup: one FAIL.** A host route for the VPS was left. The report did not say which, so its cause is open: the helper's own route, or one made by the Tailscale exit node, whose egress is the VPS's address. `cleanup` now prints the route.
+
+## Round 17b: what to run
+
+1. Rebuild and reconnect as before, on home Wi-Fi.
+2. Without disconnecting the VPN, turn Wi-Fi off, wait 10 s and turn it on. Let the Mac rejoin home Wi-Fi and wait a minute.
+3. Export the support bundle, disconnect, wait 10 s and run `Scripts/mac-validate.sh cleanup`.
+4. Upload the support bundle, `logs/disconnects.log` and the cleanup report to `test_results/round17b/`.
+
+Expected: `Asked the helper to rebuild bypass routes (the uplink came back)`, then `removed the pin` and `pinned the gateway's ARP entry`. Cleanup passes, or prints the route that is left.
 
 ## Results
 
@@ -286,4 +305,5 @@ Expected: after step 3 the log shows `en0 lost its address` and then `pinned the
 | 2026-12-07 | `ace62f5` | Round 15: arpflush static, does a pinned entry survive | Pass | Through two USB plugs and unplugs, the VPS and the routes through the gateway never failed; the pin stayed `permanent`; no worker died. |
 | 2026-12-07 | `e0d3acb` | Round 16: downloads with the helper pinning the gateway | Fail, stopped | A new address on the same gateway left ssh failing for 105 s, as the pin was kept. Downloads through USB steps not shown. |
 | 2026-12-07 | `6ae8bab` | Round 16b: USB steps and hotspot switches with the pin reset on every rebuild | Pass | 4 of 4 downloads survived the USB steps; hotspot switches recovered in 4.6 and 6.2 s. |
-| | (this branch) | Round 17: Wi-Fi off and on, same network | Not yet run | |
+| 2026-12-07 | `a275a7d` | Round 17: Wi-Fi off and on, same network | Partly | Recovered in 12 s, but without a fresh pin: the address check did not fire. A VPS host route was left after disconnect. |
+| | (this branch) | Round 17b: Wi-Fi off and on, and cleanup | Not yet run | |

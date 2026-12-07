@@ -126,6 +126,13 @@ struct NetworkPathSnapshot: Equatable {
         return base
     }
 
+    /// The Mac has a physical uplink again after having none. In rounds 16b and 17 this came with
+    /// every Wi-Fi switch and with turning Wi-Fi off and on, and never with a USB iPhone.
+    static func returnedFromNoUplink(from previous: NetworkPathSnapshot, to current: NetworkPathSnapshot) -> Bool {
+        guard current.isUp, !current.interfaces.isEmpty else { return false }
+        return !previous.isUp || previous.interfaces.isEmpty
+    }
+
     /// Whether live workers or an active CSSH session may be stranded: the network came back
     /// after being down (or having no physical uplink while a utun held `isUp == true`), an
     /// interface that was present disappeared while at least one uplink remains, the expensive-path
@@ -134,7 +141,7 @@ struct NetworkPathSnapshot: Equatable {
     /// so we wait for a usable interface rather than launching into `up:`.
     static func requiresWorkerRefresh(from previous: NetworkPathSnapshot, to current: NetworkPathSnapshot) -> Bool {
         guard current.isUp, !current.interfaces.isEmpty else { return false }
-        if !previous.isUp || previous.interfaces.isEmpty { return true }
+        if returnedFromNoUplink(from: previous, to: current) { return true }
         if !previous.interfaces.isSubset(of: current.interfaces) { return true }
         if previous.isExpensive != current.isExpensive { return true }
         if let prevRoute = previous.routeFingerprint,
@@ -1939,12 +1946,16 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let now = Date()
         guard Self.routeRefreshDue(lastRequestAt: lastRouteRefreshRequestAt, now: now) else { return }
         lastRouteRefreshRequestAt = now
+        await sendHelperRouteRefresh(helper, reasonCode: fault.rawValue, reason: reason)
+    }
+
+    private func sendHelperRouteRefresh(_ helper: TunnelHelperClient, reasonCode: String, reason: String) async {
         if let error = await helper.requestRouteRefresh() {
             appendLog("[helper] Route rebuild request failed: \(error)")
             recordEvent(category: .helper, eventName: "route_refresh_failed", reasonCode: "helper_error", detail: error)
         } else {
             appendLog("[helper] Asked the helper to rebuild bypass routes (\(reason))")
-            recordEvent(category: .helper, eventName: "route_refresh_requested", reasonCode: fault.rawValue, detail: reason)
+            recordEvent(category: .helper, eventName: "route_refresh_requested", reasonCode: reasonCode, detail: reason)
         }
     }
 
@@ -2787,6 +2798,16 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 }
 
                 guard merged.isUp else { return }
+                // The helper pins the gateway's ARP entry, and a pin must not outlive its network.
+                // The helper sees a new gateway or address itself, but not a new network that has
+                // the same ones. Not throttled, and not counted against the throttle: an ssh
+                // failure moments later must still be able to ask.
+                if NetworkPathSnapshot.returnedFromNoUplink(from: previous, to: merged), let helper = self.tunnelHelper {
+                    Task { @MainActor [weak self] in
+                        guard let self, self.connectionAttemptId == attemptId else { return }
+                        await self.sendHelperRouteRefresh(helper, reasonCode: "uplink_returned", reason: "the uplink came back")
+                    }
+                }
                 if self.activeOpenSshConfig != nil && (self.openSshPool?.count ?? 0) == 0 {
                     self.scheduleDebouncedNetworkRecovery(attemptId: attemptId, reason: "network path restored", forceImmediate: true)
                 } else if NetworkPathSnapshot.requiresWorkerRefresh(from: previous, to: merged) {

@@ -910,6 +910,7 @@ cmd_cleanup() {
     if [ -n "$vps" ]; then
         check "no host route for the VPS $vps left" "0" \
             "$(/usr/sbin/netstat -rn -f inet 2>/dev/null | awk -v ip="$vps" '$1 == ip' | wc -l | tr -d ' ')"
+        /usr/sbin/netstat -rn -f inet 2>/dev/null | awk -v ip="$vps" '$1 == ip {print "INFO  left: " $0}'
     else
         info "VPS address unknown (run 'routes' while connected first); skipped its host route check"
     fi
