@@ -1147,10 +1147,28 @@ cmd_arpflush() {
             exit 1
         fi
         rounds=0
-        sudo -n /usr/sbin/arp -d "$GATEWAY" >/dev/null 2>&1
-        if ! sudo -n /usr/sbin/arp -s "$GATEWAY" "$mac" >/dev/null 2>&1 && \
-           ! sudo -n /usr/sbin/arp -s "$GATEWAY" "$mac" ifscope "$PHYS" >/dev/null 2>&1; then
-            echo "arp -s $GATEWAY $mac failed"
+        # macOS's arp has taken more than one form for this; try each, first over the learned
+        # entry and then after deleting it, and show what each one says.
+        local pinned=0 attempt out
+        for attempt in "plain" "ifscope" "-i" "delete+plain" "delete+ifscope" "delete+-i"; do
+            case "$attempt" in
+                delete+*) sudo -n /usr/sbin/arp -d "$GATEWAY" >/dev/null 2>&1 ;;
+            esac
+            case "$attempt" in
+                *plain)   out=$(sudo -n /usr/sbin/arp -s "$GATEWAY" "$mac" 2>&1) ;;
+                *ifscope) out=$(sudo -n /usr/sbin/arp -s "$GATEWAY" "$mac" ifscope "$PHYS" 2>&1) ;;
+                *-i)      out=$(sudo -n /usr/sbin/arp -i "$PHYS" -s "$GATEWAY" "$mac" 2>&1) ;;
+            esac
+            if [ $? -eq 0 ] && /usr/sbin/arp -n "$GATEWAY" 2>/dev/null | grep -q permanent; then
+                info "arp -s worked as: $attempt"
+                pinned=1
+                break
+            fi
+            info "arp -s as $attempt: ${out:-no output, but the entry is not permanent}"
+        done
+        if [ "$pinned" -ne 1 ]; then
+            echo "Could not pin the gateway. Entry now: $(/usr/sbin/arp -n "$GATEWAY" 2>&1)"
+            echo "Route to it: $(/sbin/route -n get "$GATEWAY" 2>&1 | awk '/interface:|gateway:|flags:/{printf "%s ", $0}')"
             exit 1
         fi
         ARPFLUSH_PINNED="$GATEWAY"
