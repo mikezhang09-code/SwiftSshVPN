@@ -85,8 +85,9 @@ Expected:
 
 **Second fault: a failed failover ended the VPN (20:09 to 20:37, during the soak).**
 - The Mac had just moved to the hotspot. ssh to the Seoul VPS timed out or was closed for a minute and a half, so after 3 failed attempts the app failed over to the Tokyo VPS. Tokyo reset the first handshake, and the app stopped there.
-- The VPN stayed off until the user connected by hand at 20:37. In 22 of those 27 soak samples traffic left through the Tailscale exit node; in the other 5, from 20:32, there was no internet at all.
+- The VPN stayed off until 20:37, when the user had moved to another iPhone's hotspot and connected by hand (the gateway's hardware address changed from `6:bf:d5:48:6b:64` to `92:2c:9:19:99:64`). Connecting by hand on the first hotspot had failed for two VPSes from 20:34. In 22 of those 27 soak samples traffic left through the Tailscale exit node; in the other 5, from 20:32, there was no internet at all.
 - Fix: when the VPS chosen by a failover cannot be reached, the app goes on to the next one, after 2 s at first and up to 60 s later, until one works or the user cancels. A changed host key or a cancelled prompt still stops it.
+- The fix keeps the app trying; it cannot make a bad hotspot carry ssh. Whether ssh would have worked on the first hotspot between 20:10 and 20:31, when Tailscale did, is not known. From 20:32 nothing got through. With the fix, changing the hotspot should be enough, without connecting by hand.
 - Still open: a failover takes the tunnel down before the backup is up, so traffic is outside the VPN, and outside the system kill switch, until a VPS answers. This was so before and needs its own change.
 
 **The rest of the soak (3 h, 123 samples):**
