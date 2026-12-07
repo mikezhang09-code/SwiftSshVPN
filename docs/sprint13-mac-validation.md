@@ -37,7 +37,7 @@ Any order, on different days if that is easier. Each `mac-validate.sh` command s
 2. **Wi-Fi switch with the iPhone plugged in.** Connect in Full VPN mode on home Wi-Fi. Plug the iPhone in by USB with Personal Hotspot on, and wait a minute. Switch Wi-Fi to that iPhone's hotspot, wait a minute, switch back to home Wi-Fi, and wait a minute. Do this 3 times. Do not disconnect the VPN.
 3. **Cleanup.** Unplug the iPhone, disconnect, wait 10 s and run `Scripts/mac-validate.sh cleanup`.
 4. **Upload (10 minutes).** Connect on the hotspot and run `Scripts/mac-validate.sh upload`. It uses up to a few GB on a fast uplink; `upload 3` is enough if the data plan is small.
-5. **Idle connection (35 minutes).** Connect on home Wi-Fi and run `Scripts/mac-validate.sh idletcp user@host`, with another server of yours, not the VPS the VPN is connected to. Leave the Mac alone.
+5. **Idle connection (35 minutes).** Connect on home Wi-Fi and run `Scripts/mac-validate.sh idletcp user@host 35 ~/.ssh/KEY`, with another server of yours, not the VPS the VPN is connected to, and the key file its profile in the app uses. Leave the Mac alone.
 6. **Wake during a download.** On home Wi-Fi A, start the Cloudflare download, sleep the Mac for a minute and wake it. Note the times and curl's output.
    ```
    date +%T; curl --fail -o /dev/null --max-time 300 'https://speed.cloudflare.com/__down?bytes=50000000'; date +%T

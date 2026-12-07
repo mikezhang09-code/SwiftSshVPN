@@ -23,7 +23,7 @@
 #   Scripts/mac-validate.sh arpflush [rounds] [watch_secs] [static]
 #                                             VPN connected: which kind of route survives the
 #                                             gateway's ARP entry being deleted
-#   Scripts/mac-validate.sh idletcp user@host [minutes]
+#   Scripts/mac-validate.sh idletcp user@host [minutes] [key file]
 #                                             VPN connected: one ssh session to another server of
 #                                             yours stays silent for that long (default 35) and
 #                                             must still work at the end
@@ -1362,22 +1362,33 @@ PY
 }
 
 # ---------------------------------------------------------------------------------------------
-# idletcp user@host [minutes]: release gate "an idle tunneled TCP session survives 30 minutes".
+# idletcp user@host [minutes] [key file]: release gate "an idle tunneled TCP session survives 30 minutes".
 # The server must not be the VPS the VPN uses (its traffic bypasses the tunnel), and its sshd
 # must not send keepalives itself (ClientAliveInterval 0, the OpenSSH default).
 cmd_idletcp() {
-    local target="${1:-}" minutes="${2:-35}" host out start took
+    local target="${1:-}" minutes="${2:-35}" key="${3:-}" host out start took
+    local opts=(-o ServerAliveInterval=0 -o TCPKeepAlive=no -o ControlMaster=no -o ControlPath=none -o ConnectTimeout=30)
     if [ -z "$target" ]; then
-        echo "Usage: Scripts/mac-validate.sh idletcp user@host [minutes]"
+        echo "Usage: Scripts/mac-validate.sh idletcp user@host [minutes] [key file]"
         exit 1
+    fi
+    if [ -n "$key" ]; then
+        [ -f "$key" ] || { echo "No key file at $key"; exit 1; }
+        opts+=(-i "$key" -o IdentitiesOnly=yes)
     fi
     need_vpn
     host="$(ssh -G "$target" 2>/dev/null | awk '$1 == "hostname" {print $2; exit}')"
     check "$target goes through the tunnel" "$UTUN" "$(route_if "${host:-$target}")"
     [ "$FAIL" -eq 0 ] || { echo "Use a server other than the VPN's own VPS."; summary; return; }
+    # A failed login says nothing about idle connections, so it is not a FAIL.
+    if ! ssh "${opts[@]}" "$target" true; then
+        warn "could not log in to $target, so nothing was tested. Give the key the app's profile uses: idletcp $target $minutes ~/.ssh/KEY"
+        summary
+        return
+    fi
     info "one ssh session to $target, silent for $minutes min; keep the Mac awake and on the same network"
     start="$(date +%s)"
-    out="$(caffeinate -i ssh -o ServerAliveInterval=0 -o TCPKeepAlive=no -o ControlMaster=no -o ControlPath=none \
+    out="$(caffeinate -i ssh "${opts[@]}" \
         "$target" "sleep $((minutes * 60)); echo still-alive")"
     took=$(($(date +%s) - start))
     if [ "$out" = "still-alive" ]; then
