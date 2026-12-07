@@ -611,10 +611,11 @@ learned_gateway_mac() {
 unpin_gateway_arp() {
     [ -n "$PINNED_GATEWAY" ] || return 0
     local i
-    # `arp -d` may take the learned entry first; repeat until the pin is gone.
+    # Both the pin and the learned entry go: after a switch between two phones' hotspots, both
+    # at 172.20.10.1, a learned entry left over would name the previous phone.
     for i in 1 2 3; do
         /usr/sbin/arp -d "$PINNED_GATEWAY" >/dev/null 2>&1 || true
-        /usr/sbin/arp -n "$PINNED_GATEWAY" 2>/dev/null | /usr/bin/grep -q " permanent " || break
+        /usr/sbin/arp -n "$PINNED_GATEWAY" 2>/dev/null | /usr/bin/grep -q " at " || break
     done
     echo "[helper] removed the pin on the gateway's ARP entry ($PINNED_GATEWAY)"
     PINNED_GATEWAY=""
@@ -628,7 +629,8 @@ pin_gateway_arp() {
     [ -n "$iface" ] && [ -n "$gw" ] || return 0
     mac=$(learned_gateway_mac "$iface" "$gw")
     if [ -z "$mac" ]; then
-        if [ "$PIN_WARNED" != "learn $gw" ]; then
+        # With the pin in place there is nothing to compare it with yet; the next check will.
+        if [ "$PINNED_GATEWAY" != "$gw" ] && [ "$PIN_WARNED" != "learn $gw" ]; then
             echo "[helper] could not learn the gateway's hardware address ($gw on $iface); its ARP entry is not pinned"
             PIN_WARNED="learn $gw"
         fi
@@ -1284,12 +1286,12 @@ while true; do
                 NEXT_ROUTE_FOLLOWUP="$ROUTE_FOLLOWUP_DELAY_TICKS"
             fi
             FORCE_NET_REFRESH=0
-            # A pin for another interface or gateway goes before the VPS route moves; on the same
-            # gateway it stays (removing it would itself cut the VPS off for a moment), and the
-            # pin check below moves it if the gateway's hardware address changed.
-            if [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ]; then
-                unpin_gateway_arp
-            fi
+            # The pin goes before the VPS route moves, on every rebuild, and is set again below.
+            # Round 16: the Mac's address changed on the same gateway, the pin was kept, and for
+            # 105 s every ssh failed with "Can't assign requested address" through 11 rebuilds,
+            # until the user disconnected. Without a pin, three such changes in round 10 recovered
+            # in 3 to 11 s.
+            unpin_gateway_arp
             # Switch the VPS host route first so SSH packets never loop into utun while bulk routes refresh
             switch_vps_bypass_route "$CUR_IFACE" "$CUR_GATEWAY" "$CUR_GATEWAY6"
             remove_physical_bindings "keep_vps"

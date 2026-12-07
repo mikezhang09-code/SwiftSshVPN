@@ -2,7 +2,7 @@
 
 Sprint 12 works on N10 of the [execution plan](ssh-vpn-stability-comprehensive-execution-plan.md): the route to the VPS stops working when a USB iPhone is plugged in or unplugged, or on wake, while the default route looks unchanged.
 
-> **Next to run: [Round 16](#round-16-downloads-with-the-helper-pinning-the-gateway)**, downloads through USB plug and unplug with the rebuilt app. The "what to run" sections of earlier rounds are kept as a record; they are done.
+> **Next to run: [Round 16b](#round-16b-what-to-run)**, on a phone's hotspot, with the rebuilt app. The "what to run" sections of earlier rounds are kept as a record; they are done.
 
 ## Round 12: record the moment the route fails (done)
 
@@ -186,7 +186,7 @@ What decides the fix:
 - On a change of interface or gateway, it removes the pin before the VPS route moves and pins the new gateway after. On disconnect, it removes the pin.
 - While the pin holds, a flush no longer re-adds the VPS route; the log says `the pin holds`. Without a pin, it re-adds the route as in round 13.
 
-## Round 16: downloads with the helper pinning the gateway
+## Round 16: downloads with the helper pinning the gateway (stopped; see findings)
 
 The helper script changed: rebuild, and the first connect asks for the admin password.
 
@@ -210,6 +210,38 @@ Expected:
 - The downloads continue through the USB steps.
 - There is no `Network is unreachable` and no `all OpenSSH workers exited`.
 
+## Round 16 findings
+
+2026-12-07 10:48 to 11:36, build `e0d3acb`, mostly home Wi-Fi. Stopped early: downloads often failed to start. No curl output from the USB steps was uploaded, so whether downloads survive them is still open.
+
+**A bug in the pin.** At 11:24:55 the Mac's address changed from 192.168.110.64 to 192.168.110.190 on the same gateway. The helper kept the pin, because the gateway had not changed. Every ssh then failed with `Can't assign requested address` for 105 s, through 11 requested rebuilds, until the user disconnected.
+- Without a pin, three such changes in round 10 (17:34, 17:51, 17:56) recovered in 3 to 11 s.
+- The likely reason is that the pinned entry keeps the source address it was created with. That is inferred from the symptoms, not observed directly.
+- Fix: every rebuild now removes the pin and the learned entry before moving the VPS route, then pins again. This also covers two phones' hotspots, which share 172.20.10.1 but have different hardware addresses.
+
+**The failed download at 11:31:41** (`Could not resolve host`) came in the same second the app declared the tunnel unresponsive and started reconnecting (back at 11:31:55).
+- Such stalls also came at 10:59:54, 11:07:05 and 11:29:35, all on home Wi-Fi with the pin.
+- They also happened without the pin (08:40, 08:57 and 09:01 the same day), so the pin is not needed to cause them. Whether it makes them more frequent is not settled; round 16b on a hotspot will help.
+
+**One flush was seen, at 10:55:26.** The pin held and no worker exited.
+
+## Round 16b: what to run
+
+1. Disconnect and quit SwiftSshVPN, then `git pull`, `./build-app.sh` and `open build/SwiftSshVPN.app`. The first connect asks for the admin password.
+2. Join phone A's hotspot over Wi-Fi and connect in Full VPN mode. `arp -n 172.20.10.1` should show `permanent`.
+3. Start this before each step, and do the step once the progress moves:
+   ```
+   date +%T; curl --fail -o /dev/null --max-time 90 'https://sin-speed.hetzner.com/1GB.bin'; date +%T
+   ```
+   1. plug phone B in by USB
+   2. unplug it
+   3. plug it in again
+   4. unplug it again
+4. Without a download, switch the Wi-Fi from phone A's hotspot to phone B's. Do not disconnect the VPN. Wait a minute, then run the curl command. Switch back to phone A and do the same.
+5. Export the support bundle, disconnect, run `Scripts/mac-validate.sh cleanup`, and upload the curl output, the cleanup report, `logs/disconnects.log` and the support bundle to `test_results/round16b/`.
+
+Expected: the downloads in step 3 continue, and in step 4 the VPN recovers by itself within about 15 s.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
@@ -219,4 +251,5 @@ Expected:
 | 2026-12-06 | `ace62f5` | Round 14: arpflush, which route survives a flush | None does | All forms, and the gateway itself, failed together: 48 to 51 ms after `arp -d`, 126 to 127 ms after the real flush. |
 | 2026-12-07 | `ace62f5` | Round 14b: arpflush 5 120 again (run without `static`) | Same as 14 | `arp -d`: 46 to 72 ms. Two USB plugs and unplugs: four flushes, 78 to 241 ms each. Ended with `mac: unbound variable` from the exit trap; fixed, as the trap would otherwise not have removed a pin. |
 | 2026-12-07 | `ace62f5` | Round 15: arpflush static, does a pinned entry survive | Pass | Through two USB plugs and unplugs, the VPS and the routes through the gateway never failed; the pin stayed `permanent`; no worker died. |
-| | (this branch) | Round 16: downloads with the helper pinning the gateway | Not yet run | |
+| 2026-12-07 | `e0d3acb` | Round 16: downloads with the helper pinning the gateway | Fail, stopped | A new address on the same gateway left ssh failing for 105 s, as the pin was kept. Downloads through USB steps not shown. |
+| | (this branch) | Round 16b: USB steps and hotspot switches with the pin reset on every rebuild | Not yet run | |

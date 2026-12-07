@@ -395,9 +395,8 @@ final class HelperScriptTests: XCTestCase {
         let change = try XCTUnwrap(body.range(of: "FORCE_NET_REFRESH=0\n            # A pin")).lowerBound
         let move = try XCTUnwrap(body.range(of: "switch_vps_bypass_route \"$CUR_IFACE\"")).lowerBound
         let unpin = String(body[change..<move])
-        XCTAssertTrue(unpin.contains(#"if [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ]; then"#) &&
-                      unpin.contains("unpin_gateway_arp"),
-                      "a pin for another gateway goes before the VPS route moves, and only then: \(unpin)")
+        XCTAssertTrue(unpin.contains("\n            unpin_gateway_arp\n") && !unpin.contains("if ["),
+                      "round 16: the pin goes before the VPS route moves on every rebuild, also when only the Mac's address changed: \(unpin)")
         XCTAssertTrue(body.contains("echo \"$GATEWAY\" > \"$GATEWAY_FILE\"\n            check_gateway_pin\n"),
                       "the new gateway is pinned after a network change")
     }
