@@ -2,7 +2,7 @@
 
 Sprint 12 works on N10 of the [execution plan](ssh-vpn-stability-comprehensive-execution-plan.md): the route to the VPS stops working when a USB iPhone is plugged in or unplugged, or on wake, while the default route looks unchanged.
 
-> **Next to run: [Round 15](#round-15-does-a-pinned-arp-entry-survive-configds-flush)**, `Scripts/mac-validate.sh arpflush 0 300 static`. The "what to run" sections of earlier rounds are kept as a record; they are done.
+> **Next to run: [Round 16](#round-16-downloads-with-the-helper-pinning-the-gateway)**, downloads through USB plug and unplug with the rebuilt app. The "what to run" sections of earlier rounds are kept as a record; they are done.
 
 ## Round 12: record the moment the route fails (done)
 
@@ -144,7 +144,7 @@ What decides the fix:
 
 The user also noted that 20 s was too short to unplug before the watch saw it; the watch now asks for 30 s.
 
-## Round 15: does a pinned ARP entry survive configd's flush?
+## Round 15: does a pinned ARP entry survive configd's flush? (done)
 
 configd deletes cloned (learned) ARP entries. A static entry set with `arp -s` is not cloned, so it may survive. If it does, the helper can pin the gateway's entry while connected, and no send ever fails.
 
@@ -166,6 +166,50 @@ What decides the fix:
 - If no probe fails during the watch and the entry still shows `permanent` at the end: the helper pins the gateway's ARP entry while connected. It sets the pin again after each network change and removes it on disconnect.
 - If the pin is removed or the probes still fail: the fix moves into the app. ssh's connection to the VPS goes through a small relay that retries a send refused with `ENETUNREACH` for up to a second, so ssh never sees the error.
 
+## Round 15 findings
+
+2026-12-07 09:29 to 09:35, home Wi-Fi, `arpflush 0 360 static`, build `ace62f5`. iPhone plugged in at 09:29:42 and 09:31:08, unplugged at 09:30:15 and 09:32:04 (the interface list in the report; the user's notes say 9:29, 9:30, 9:31, 9:32).
+
+**The pin held.**
+- `arp -s <gateway> <mac>` worked in its plain form. It added an unscoped `permanent` entry beside the learned, interface-scoped one.
+- Through the four steps:
+  - `host-via-gw`, `host-ifscope`, `vps` and `gateway` never failed.
+  - `bound-if` failed once, for 24 ms, at the first plug. The flush removed the learned, scoped entry, which that probe's scoped path uses.
+  - The pin was still `permanent` at the end.
+- No worker exited with `Network is unreachable` at any step. Before, every USB step killed them.
+- The tunnel stalled twice, at 09:32:35 and 09:34:57 (`independent tunnel liveness probes failed`). These were not routing errors. DNS through the tunnel was already timing out at 09:24, before the pin, and kept timing out after the reconnect. The user also finds this home Wi-Fi unsteady. Round 16's downloads will show whether this is related.
+- The script's exit trap could not remove the pin: sudo's 5-minute timestamp had run out (`sudo -n`). The trap now uses `sudo`, which may ask for the password. **The pin left on the Mac must be removed by hand: `sudo arp -d 192.168.110.1`** (until it is, the helper adopts it and removes it on disconnect).
+
+**Fix (`vpn-helper.sh`).**
+- While connected, the helper pins the gateway's ARP entry at the hardware address it has learned. The log line is `[helper] pinned the gateway's ARP entry (192.168.110.1 at … on en0) …`.
+- It checks the pin every 10 s and after each flush. If the learned, scoped entry shows new hardware at the same address (another router), the pin follows it.
+- On a change of interface or gateway, it removes the pin before the VPS route moves and pins the new gateway after. On disconnect, it removes the pin.
+- While the pin holds, a flush no longer re-adds the VPS route; the log says `the pin holds`. Without a pin, it re-adds the route as in round 13.
+
+## Round 16: downloads with the helper pinning the gateway
+
+The helper script changed: rebuild, and the first connect asks for the admin password.
+
+1. Remove the pin round 15 left: `sudo arp -d 192.168.110.1`. Check with `arp -n 192.168.110.1`: no `permanent`.
+2. Quit SwiftSshVPN, then `git pull`, `./build-app.sh` and `open build/SwiftSshVPN.app`.
+3. Connect in Full VPN mode on one Wi-Fi for the whole round. Check that `arp -n 192.168.110.1` now shows `permanent`.
+4. For each step below, start a download first and do the step within about 10 s, a minute or two apart, noting the minute:
+   ```
+   date +%T; curl --fail -o /dev/null --max-time 90 'https://sin-speed.hetzner.com/1GB.bin'; date +%T
+   ```
+   1. plug the iPhone in by USB with Personal Hotspot on
+   2. unplug it
+   3. plug it in again
+   4. unplug it again
+   5. sleep the Mac for a minute and wake it
+5. Disconnect, and check that `arp -n 192.168.110.1` no longer shows `permanent`.
+6. Run `Scripts/mac-validate.sh cleanup`. Upload the curl output with the times, the cleanup report, `logs/disconnects.log` and the support bundle to `test_results/round16/`.
+
+Expected:
+- The log shows `pinned the gateway's ARP entry` at connect and `the pin holds` at the USB steps.
+- The downloads continue through the USB steps.
+- There is no `Network is unreachable` and no `all OpenSSH workers exited`.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
@@ -174,4 +218,5 @@ What decides the fix:
 | 2026-12-06 | `ace62f5` | Round 13: downloads through USB plug, unplug and sleep | Fail | The watcher re-added the VPS route 83 to 728 ms after each flush; workers carrying a download died in that window 5 times out of 7, and every download was reset. |
 | 2026-12-06 | `ace62f5` | Round 14: arpflush, which route survives a flush | None does | All forms, and the gateway itself, failed together: 48 to 51 ms after `arp -d`, 126 to 127 ms after the real flush. |
 | 2026-12-07 | `ace62f5` | Round 14b: arpflush 5 120 again (run without `static`) | Same as 14 | `arp -d`: 46 to 72 ms. Two USB plugs and unplugs: four flushes, 78 to 241 ms each. Ended with `mac: unbound variable` from the exit trap; fixed, as the trap would otherwise not have removed a pin. |
-| | (this branch) | Round 15: arpflush static, does a pinned entry survive | Not yet run | |
+| 2026-12-07 | `ace62f5` | Round 15: arpflush static, does a pinned entry survive | Pass | Through two USB plugs and unplugs, the VPS and the routes through the gateway never failed; the pin stayed `permanent`; no worker died. |
+| | (this branch) | Round 16: downloads with the helper pinning the gateway | Not yet run | |
