@@ -194,7 +194,7 @@ final class FileTransferModelTests: XCTestCase {
         model.status.show(.running(progress), direction: .upload)
         try await draw(window, size: NSSize(width: 1000, height: 600), to: folder.appendingPathComponent("2-running.png"))
         model.status.show(.interrupted(progress, reason: "The connection was lost: ssh: connect to host 203.0.113.5 port 22: Operation timed out"), direction: .upload)
-        try await draw(window, size: NSSize(width: 760, height: 420), to: folder.appendingPathComponent("3-interrupted-small.png"))
+        try await draw(window, size: NSSize(width: 900, height: 420), to: folder.appendingPathComponent("3-interrupted-small.png"))
         var summary = TransferSummary()
         summary.copied = 11
         summary.skipped = 2

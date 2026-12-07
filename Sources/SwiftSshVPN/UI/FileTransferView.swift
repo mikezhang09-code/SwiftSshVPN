@@ -30,7 +30,7 @@ struct FileTransferWindowView: View {
             Divider()
             TransferStatusView(model: model, status: status)
         }
-        .frame(minWidth: 760, minHeight: 420)
+        .frame(minWidth: 900, minHeight: 420)
         .navigationTitle(model.profile.map { "Files — \($0.name)" } ?? "Files")
         .sheet(item: Binding(
             get: { status.question },
@@ -133,17 +133,17 @@ private struct FilePaneView: View {
                 }
                 .help(row.name)
             }
-            .width(min: 120, ideal: 190)
+            .width(min: 110, ideal: 150)
             TableColumn("Size", value: \.size) { row in
                 Text(row.isFolder ? "—" : FileFormat.bytes(row.size))
                     .foregroundColor(.secondary)
                     .monospacedDigit()
             }
-            .width(min: 55, ideal: 70, max: 100)
+            .width(min: 55, ideal: 62, max: 100)
             TableColumn("Modified", value: \.modified) { row in
                 Text(FileFormat.date(row.modified)).foregroundColor(.secondary)
             }
-            .width(min: 80, ideal: 115, max: 170)
+            .width(min: 80, ideal: 135, max: 170)
         }
         .contextMenu(forSelectionType: FileRow.ID.self) { ids in
             if !ids.isEmpty {
@@ -226,7 +226,7 @@ private struct TransferStatusView: View {
             HStack {
                 Text(title).lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Text(detail).foregroundColor(.secondary).monospacedDigit().lineLimit(1)
+                Text(detail).foregroundColor(.secondary).monospacedDigit().lineLimit(1).help(detail)
             }
             .font(.callout)
             if progress.bytesTotal > 0 {
