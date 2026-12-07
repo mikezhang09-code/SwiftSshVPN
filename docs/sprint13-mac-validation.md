@@ -96,7 +96,7 @@ Expected:
 
 **Upload:** passed, 240 MB in 10 minutes on the hotspot, no worker lost. **Cleanup:** passed twice, no DNS servers left behind.
 
-## Round 18b: what to run
+## Round 18b: what to run (done)
 
 After the soak and its cleanup have finished:
 
@@ -112,6 +112,37 @@ After the soak and its cleanup have finished:
 
 Expected: every switch recovers by itself. `gave up on a command` or `a command took` in the log names what hung in round 18.
 
+## Round 18b findings
+
+2026-12-07 21:27 to 22:29, build `75ba5ba`. "Home" is the Wi-Fi with gateway 192.168.71.1.
+
+**Switches with the iPhone plugged in.** Every one recovered without a reconnect by hand:
+
+| Switch | To | New ssh workers in use | Afterwards |
+|---|---|---|---|
+| 21:30:18 | hotspot | 5 s | steady |
+| 21:32:20 | home | 20 s | lost 21:33:24, back 14 s later |
+| 21:34:08 | hotspot | 5 s | steady |
+| 21:36:06 | home | 17 s | lost 21:37:53, back 27 s later |
+| 21:38:22 | hotspot | 6 s | steady |
+| 21:40:05 | home | 20 s | lost 21:41:18, back 14 s later |
+| 21:42:49 | hotspot | 5 s | steady |
+
+- The helper never stood still. No command was given up on or took 3 s, so what hung in round 18 is still not known, and the new time limits were not needed.
+- Three times the route check failed while the Mac passed through "iPhone USB" (21:34, 21:38, 21:42). The helper kept the tunnel each time and the next check passed.
+- The hotspot was the first one, whose gateway is `6:bf:d5:48:6b:64`: the one that failed at 20:09 in round 18. It carried ssh without trouble this time, so that failure was temporary.
+
+**Home Wi-Fi is slow for ssh with or without a switch.** The VPN was also lost twice there before the first switch (21:28:46 and 21:29:45).
+- ssh took 4 to 12 s to start on home Wi-Fi, and several starts were given up on after 12 s. On the hotspot it took 1 to 2 s every time, with the same VPS and the same build.
+- New connections are slow too, so this points to the network and not to the app's state after a switch. It is not proven: there is no measurement of that network without the VPN.
+- The app may still make it worse. It gives up the whole pool when two test connections get no answer within 2.5 s each, without looking at whether the workers still receive data. The log does not say whether they did. To be looked at separately.
+
+**Wake during a download, on the hotspot:** passed. The Mac woke at 21:46:31 and joined home Wi-Fi; new workers were in use at 21:46:52. The user moved it back to the hotspot at 21:46:57, and new workers were in use at 21:47:04. The first download was reset, as expected when the network changes. The second, started at 21:47:33, ran at once, at 4.7 MB/s on average.
+
+**Idle connection:** passed, 2103 s. The bundle has no event at all from 21:47:04 to its export at 22:25:18. **Cleanup:** passed, 9 of 9.
+
+**Not tested:** no failover happened, so the fix for round 18's second fault has only its unit test. The soak was not repeated.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
@@ -122,3 +153,7 @@ Expected: every switch recovers by itself. `gave up on a command` or `a command 
 | 2026-12-07 | `cdee7f7` | Round 18: cleanup, twice | Passed | 9 of 9 checks, no DNS servers left. |
 | 2026-12-07 | `cdee7f7` | Round 18: soak, 180 min | Failed | A failed failover left the VPN off from 20:09 to 20:37. Memory is fine. Many outages on home Wi-Fi. |
 | 2026-12-07 | `cdee7f7` | Round 18: idletcp | Not tested | Login failed: the script could not be given the key. |
+| 2026-12-07 | `75ba5ba` | Round 18b: 7 Wi-Fi switches with a USB iPhone | Passed | Hotspot 5 to 6 s, home 17 to 20 s. Home Wi-Fi lost the VPN again after each switch, and recovered by itself. |
+| 2026-12-07 | `75ba5ba` | Round 18b: wake during a download, hotspot | Passed | Download works again after the wake. |
+| 2026-12-07 | `75ba5ba` | Round 18b: idletcp, 35 min | Passed | 2103 s idle. |
+| 2026-12-07 | `75ba5ba` | Round 18b: cleanup | Passed | 9 of 9 checks. |
