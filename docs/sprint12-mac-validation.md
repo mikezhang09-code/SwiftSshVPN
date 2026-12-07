@@ -2,7 +2,9 @@
 
 Sprint 12 works on N10 of the [execution plan](ssh-vpn-stability-comprehensive-execution-plan.md): the route to the VPS stops working when a USB iPhone is plugged in or unplugged, or on wake, while the default route looks unchanged.
 
-## Round 12: record the moment the route fails
+> **Next to run: [Round 15](#round-15-does-a-pinned-arp-entry-survive-configds-flush)**, `Scripts/mac-validate.sh arpflush 0 180 static`. The "what to run" sections of earlier rounds are kept as a record; they are done.
+
+## Round 12: record the moment the route fails (done)
 
 This round changes nothing in the app. It records what macOS does to the routing table at the moment ssh starts getting `Network is unreachable`, so that the fix can be chosen from evidence.
 
@@ -60,7 +62,7 @@ Expected: `timeline.txt` shows `connect ENETUNREACH` at some of the steps, and `
 
 Run over the round 12 monitor log, the watcher's filter reports exactly the 7 deletions above and nothing else. On the Mac the re-add should follow the flush within tens of milliseconds, where the first failed connect came 60 to 550 ms after it. A worker that writes in that gap can still die, so downloads should usually survive, not always.
 
-## Round 13: what to run
+## Round 13: what to run (done)
 
 The helper script changed, so the first connect asks for the admin password once.
 
@@ -105,7 +107,7 @@ Build `ace62f5`, 2026-12-06 21:28 to 21:39, home Wi-Fi. USB iPhone plugged in at
 
 **So the route must not depend on the flushed entry.** Round 14 measures which kind of route survives a flush, before choosing.
 
-## Round 14: which route survives a flush
+## Round 14: which route survives a flush (done)
 
 `Scripts/mac-validate.sh arpflush [rounds] [watch_secs]` adds two test routes to TEST-NET-3 addresses (packets to them go to the gateway and are dropped upstream), deletes the gateway's ARP entry with `arp -d` (as configd does), and probes every 20 ms for 3 s:
 
