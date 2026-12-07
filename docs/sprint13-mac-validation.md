@@ -70,7 +70,7 @@ Expected:
 - **Finding 1's fix works.** The moment that ended the VPN in round 15 came 3 times (17:08:27, 17:26:16 and 17:41:42). Each time the helper kept the tunnel, and its next check passed.
 - **Finding 2's fix works in those retries.** The second read of "iPhone USB" still logged `orig_dns=Empty`.
 
-**New fault: the helper stood still for 105 s.** At 17:03:25 it deleted the bypass routes, and its next line, pinning the new gateway, came at 17:05:10, as the Mac left that network. Meanwhile every ssh failed with `Can't assign requested address`, and 12 requests from the app for a rebuild went unanswered. Every rebuild in rounds 16b to 17b took 2 s at most.
+**New fault: the helper stood still for 105 s.** At 17:03:25 it deleted the bypass routes, and its next line, pinning the new gateway, came at 17:05:10, as the Mac left that network. Meanwhile every ssh failed with `Can't assign requested address`, and 11 requests from the app for a rebuild went unanswered. Every rebuild in rounds 16b to 17b took 2 s at most.
 - Between those two lines it restores the DNS servers (`networksetup`), flushes the DNS cache (`dscacheutil`, `killall`) and pings the gateway. The log does not say which one hung.
 - A second gap in the same place, 12 s at 17:26:17, was during a sleep and proves nothing.
 - Fix: each of these commands now has a limit of 2 or 5 s. One that is given up on, or takes 3 s or more, is named in the log. A switch from one Wi-Fi network to another no longer restores the DNS servers only to set them again.
