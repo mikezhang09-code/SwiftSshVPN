@@ -279,7 +279,7 @@ final class HelperScriptTests: XCTestCase {
         // rebuild already re-adds the route late enough (30 of 31 worked in round 7).
         let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
         func position(of needle: String) -> String.Index? { script.range(of: needle)?.lowerBound }
-        let rebuild = try XCTUnwrap(position(of: #"echo "[helper] route rebuild requested by the app"#))
+        let rebuild = try XCTUnwrap(position(of: #"echo "[helper] route rebuild requested"#))
         let changed = try XCTUnwrap(position(of: #"echo "[helper] network changed ("#))
         let disarm = try XCTUnwrap(position(of: "NEXT_ROUTE_FOLLOWUP=0\n            else"))
         let arm = try XCTUnwrap(position(of: #"NEXT_ROUTE_FOLLOWUP="$ROUTE_FOLLOWUP_DELAY_TICKS""#))
@@ -338,6 +338,44 @@ final class HelperScriptTests: XCTestCase {
                       "the gateway is read again at each event, so a network change moves the watch: \(r.output)")
     }
 
+    func testLosingTheUplinksIPv4AddressForcesARebuild() throws {
+        // The pin would otherwise outlive a switch to a network with the same gateway address
+        // that gives the Mac the same address. The lines for other interfaces are from round 12.
+        func removed(_ addresses: String) -> String {
+            """
+            got message of size 84 on Sun Dec  6 20:47:07 2026
+            RTM_DELADDR: address being removed from iface: len 96, metric 0, flags:<UP>
+            sockaddrs: <NETMASK,IFP,IFA,BRD>
+             \(addresses)
+
+            """
+        }
+        let others = workDir.appendingPathComponent("others.txt")
+        try [removed("ffff:ffff:ffff:ffff:: index: 48 en12:6.bf.d5.84.b6.ff invalid"),
+             removed("255.255.255.255 index: 44 utun13 100.76.18.22 100.76.18.22"),
+             removed("255.255.0.0 index: 48 en12:6.bf.d5.84.b6.ff 169.254.179.86 169.254.255.255"),
+             removed("ffff:ffff:ffff:ffff:: index: 14 en0:5e.19.c2.a7.de.3 invalid")]
+            .joined().write(to: others, atomically: true, encoding: .utf8)
+        let uplink = workDir.appendingPathComponent("uplink.txt")
+        try removed("255.255.255.0 index: 14 en0:5e.19.c2.a7.de.3 192.168.110.64 192.168.110.255")
+            .write(to: uplink, atomically: true, encoding: .utf8)
+
+        let r = try run("""
+        echo 192.168.110.1 > "\(workDir.path)/gateway"
+        echo en0 > "\(workDir.path)/iface"
+        echo "others: [$(gateway_flush_events "\(workDir.path)/gateway" "\(workDir.path)/iface" < "\(others.path)")]"
+        echo "uplink: [$(gateway_flush_events "\(workDir.path)/gateway" "\(workDir.path)/iface" < "\(uplink.path)")]"
+        """)
+        XCTAssertEqual(r.status, 0, r.output)
+        XCTAssertTrue(r.output.contains("others: []\n"), "a USB iPhone or another VPN leaving does not count: \(r.output)")
+        XCTAssertTrue(r.output.contains("uplink: [address]\n"), r.output)
+
+        let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
+        let block = try XCTUnwrap(script.range(of: "    if [ -f \"$ADDRESS_LOST_FILE\" ]; then\n"))
+        let body = script[block.upperBound...].prefix(260)
+        XCTAssertTrue(body.contains("FORCE_NET_REFRESH=1") && body.contains(#"NET_CHECK_TICKS="$NET_CHECK_EVERY""#), String(body))
+    }
+
     func testTheGatewaysLearnedAndPinnedHardwareAddressesAreReadApart() throws {
         // `arp -n` on the Mac in round 15, with the pin beside the learned, scoped entry.
         let table = workDir.appendingPathComponent("arp.txt")
@@ -372,7 +410,7 @@ final class HelperScriptTests: XCTestCase {
         let loopStart = try XCTUnwrap(script.range(of: "NEXT_ROUTE_FOLLOWUP=0\nwhile true; do")).lowerBound
         let setup = String(script[..<loopStart])
         let body = String(script[loopStart...])
-        XCTAssertTrue(setup.contains("echo \"$GATEWAY\" > \"$GATEWAY_FILE\"\npin_gateway_arp \"$IFACE\" \"$GATEWAY\"\n"),
+        XCTAssertTrue(setup.contains("echo \"$GATEWAY\" > \"$GATEWAY_FILE\"\necho \"$IFACE\" > \"$IFACE_FILE\"\nrm -f \"$ADDRESS_LOST_FILE\"\npin_gateway_arp \"$IFACE\" \"$GATEWAY\"\n"),
                       "pinned before the watchdog starts")
 
         let cleanup = try XCTUnwrap(script.range(of: "cleanup() {"))
@@ -389,7 +427,7 @@ final class HelperScriptTests: XCTestCase {
                       "with the pin in place a flush leaves the VPS route alone; without it the routes are re-added")
 
         XCTAssertTrue(body.contains("if [ \"$PIN_CHECK_TICKS\" -ge \"$PIN_CHECK_EVERY\" ]; then\n        PIN_CHECK_TICKS=0\n        check_gateway_pin\n"),
-                      "checked regularly, so a router with the same address but new hardware is followed")
+                      "checked regularly, so a pin that disappears is set again")
         XCTAssertTrue(script.contains("PIN_CHECK_EVERY=20\n"))
 
         let change = try XCTUnwrap(body.range(of: "FORCE_NET_REFRESH=0\n            # The pin goes")).lowerBound
@@ -397,7 +435,7 @@ final class HelperScriptTests: XCTestCase {
         let unpin = String(body[change..<move])
         XCTAssertTrue(unpin.contains("\n            unpin_gateway_arp\n") && !unpin.contains("if ["),
                       "round 16: the pin goes before the VPS route moves on every rebuild, also when only the Mac's address changed: \(unpin)")
-        XCTAssertTrue(body.contains("echo \"$GATEWAY\" > \"$GATEWAY_FILE\"\n            check_gateway_pin\n"),
+        XCTAssertTrue(body.contains("echo \"$GATEWAY\" > \"$GATEWAY_FILE\"\n            echo \"$IFACE\" > \"$IFACE_FILE\"\n            check_gateway_pin\n"),
                       "the new gateway is pinned after a network change")
     }
 

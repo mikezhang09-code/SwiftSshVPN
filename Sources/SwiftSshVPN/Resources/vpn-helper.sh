@@ -517,16 +517,20 @@ tick_vps_route_followup() {
 # watchdog does not see this as a network change, so a `route -n monitor` reader signals it
 # (SIGUSR1) and the loop re-adds the routes through the gateway at once.
 GATEWAY_FILE="$CONTROL_DIR/gateway"
+IFACE_FILE="$CONTROL_DIR/gateway_iface"
+ADDRESS_LOST_FILE="$CONTROL_DIR/address_lost"
 GATEWAY_FLUSHED=0
 GATEWAY_WATCH_PID=""
 
-# gateway_flush_events GATEWAY_FILE: reads `route -n monitor` text and prints "flush" when a
+# gateway_flush_events GATEWAY_FILE [IFACE_FILE]: reads `route -n monitor` text and prints "flush" when a
 # process other than the kernel deletes the cloned (ARP) entry for the gateway named in the
 # file, read again at each event. The kernel's own expiry (pid 0) re-resolves by itself and is
-# ignored. Also prints "tick" every 200 lines, so the reader can notice that the helper is gone.
+# ignored. Prints "address" when the interface named in IFACE_FILE loses an IPv4 address, as it
+# does when Wi-Fi leaves a network. Also prints "tick" every 200 lines, so the reader can notice that the helper is gone.
 gateway_flush_events() {
-    /usr/bin/awk -v gwfile="$1" '
+    /usr/bin/awk -v gwfile="$1" -v iffile="${2:-/dev/null}" '
         /^RTM_/ {
+            lost = ($0 ~ /^RTM_DELADDR:/)
             pending = ($0 ~ /^RTM_DELETE:/ && $0 ~ /WASCLONED/ && $0 !~ /pid: 0,/)
         }
         pending && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
@@ -535,6 +539,16 @@ gateway_flush_events() {
             if ((getline gw < gwfile) > 0 && $1 == gw) { print "flush"; fflush() }
             close(gwfile)
         }
+        lost && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+            lost = 0
+            ifc = ""
+            if ((getline ifc < iffile) > 0 && ifc != "") {
+                for (i = 2; i <= NF; i++) {
+                    if ($i == ifc || index($i, ifc ":") == 1) { print "address"; fflush(); break }
+                }
+            }
+            close(iffile)
+        }
         NR % 200 == 0 { print "tick"; fflush() }
     '
 }
@@ -542,9 +556,10 @@ gateway_flush_events() {
 start_gateway_watch() {
     local helper_pid=$$
     (
-        /sbin/route -n monitor 2>/dev/null | gateway_flush_events "$GATEWAY_FILE" | while read -r event; do
+        /sbin/route -n monitor 2>/dev/null | gateway_flush_events "$GATEWAY_FILE" "$IFACE_FILE" | while read -r event; do
             kill -0 "$helper_pid" 2>/dev/null || exit 0
             [ "$event" = "flush" ] && kill -USR1 "$helper_pid" 2>/dev/null
+            [ "$event" = "address" ] && : > "$ADDRESS_LOST_FILE"
         done
     ) &
     GATEWAY_WATCH_PID=$!
@@ -576,10 +591,12 @@ refresh_gateway_routes() {
 # the gateway itself included. Round 15: an entry pinned with `arp -s` is not cloned, configd
 # left it alone through two USB plugs and unplugs, and the VPS stayed reachable throughout.
 # So while connected the helper pins the gateway's ARP entry with the hardware address it has
-# learned, and checks it every PIN_CHECK_EVERY ticks and after each flush. The pin is
-# unscoped; the interface-scoped entry beside it is still learned, and it shows the gateway's
-# current hardware address. If that changes (another router at the same address), the pin
-# follows it.
+# learned, and checks it every PIN_CHECK_EVERY ticks and after each flush.
+# The pin must not outlive the network. After the first flush macOS uses the pin for
+# interface-scoped traffic too and learns no entry beside it (rounds 15 and 16b), so a new
+# router at the same address cannot be noticed from the ARP table. Instead, the interface
+# losing its address forces a rebuild, which removes the pin and learns the gateway afresh,
+# even when the new network has the same gateway and gives the Mac the same address.
 PINNED_GATEWAY=""
 PINNED_MAC=""
 PIN_WARNED=""
@@ -600,8 +617,8 @@ arp_mac_for() {
 learned_gateway_mac() {
     local iface="$1" gw="$2" mac
     mac=$(/usr/sbin/arp -n "$gw" 2>/dev/null | arp_mac_for "$gw" "$iface" learned)
-    if [ -z "$mac" ]; then
-        # Learn it on the interface-scoped path, which the pin does not cover.
+    # With the pin in place a ping would use the pin and learn nothing.
+    if [ -z "$mac" ] && [ "$PINNED_GATEWAY" != "$gw" ]; then
         /sbin/ping -c 1 -t 1 -b "$iface" "$gw" >/dev/null 2>&1 || true
         mac=$(/usr/sbin/arp -n "$gw" 2>/dev/null | arp_mac_for "$gw" "$iface" learned)
     fi
@@ -629,7 +646,6 @@ pin_gateway_arp() {
     [ -n "$iface" ] && [ -n "$gw" ] || return 0
     mac=$(learned_gateway_mac "$iface" "$gw")
     if [ -z "$mac" ]; then
-        # With the pin in place there is nothing to compare it with yet; the next check will.
         if [ "$PINNED_GATEWAY" != "$gw" ] && [ "$PIN_WARNED" != "learn $gw" ]; then
             echo "[helper] could not learn the gateway's hardware address ($gw on $iface); its ARP entry is not pinned"
             PIN_WARNED="learn $gw"
@@ -1211,6 +1227,8 @@ echo "[helper] VPN active on $UTUN_IF"
 WATCHDOG_TICK=0.5
 NET_CHECK_EVERY=4
 echo "$GATEWAY" > "$GATEWAY_FILE"
+echo "$IFACE" > "$IFACE_FILE"
+rm -f "$ADDRESS_LOST_FILE"
 pin_gateway_arp "$IFACE" "$GATEWAY"
 trap 'GATEWAY_FLUSHED=1' USR1
 start_gateway_watch
@@ -1233,6 +1251,13 @@ while true; do
 
     if [ -f "$REFRESH_FILE" ]; then
         rm -f "$REFRESH_FILE"
+        FORCE_NET_REFRESH=1
+        NET_CHECK_TICKS="$NET_CHECK_EVERY"
+    fi
+
+    if [ -f "$ADDRESS_LOST_FILE" ]; then
+        rm -f "$ADDRESS_LOST_FILE"
+        echo "[helper] $IFACE lost its address; rebuilding the routes and the pin once it has one"
         FORCE_NET_REFRESH=1
         NET_CHECK_TICKS="$NET_CHECK_EVERY"
     fi
@@ -1279,7 +1304,7 @@ while true; do
         if [ -n "$CUR_IFACE" ] && [ -n "$CUR_GATEWAY" ] && [ -n "$CUR_ADDR" ] && \
            { [ "$FORCE_NET_REFRESH" -eq 1 ] || [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ] || [ "$CUR_ADDR" != "$IFACE_ADDR" ]; }; then
             if [ "$FORCE_NET_REFRESH" -eq 1 ] && [ "$CUR_IFACE" = "$IFACE" ] && [ "$CUR_GATEWAY" = "$GATEWAY" ] && [ "$CUR_ADDR" = "$IFACE_ADDR" ]; then
-                echo "[helper] route rebuild requested by the app ($IFACE/$GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
+                echo "[helper] route rebuild requested ($IFACE/$GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
                 NEXT_ROUTE_FOLLOWUP=0
             else
                 echo "[helper] network changed ($IFACE/$GATEWAY addr=${IFACE_ADDR:-none} -> $CUR_IFACE/$CUR_GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
@@ -1301,6 +1326,7 @@ while true; do
             GATEWAY6="$CUR_GATEWAY6"
             SERVICE="$CUR_SERVICE"
             echo "$GATEWAY" > "$GATEWAY_FILE"
+            echo "$IFACE" > "$IFACE_FILE"
             check_gateway_pin
             apply_physical_bindings "keep_vps"
             if ! verify_full_vpn_routing; then
