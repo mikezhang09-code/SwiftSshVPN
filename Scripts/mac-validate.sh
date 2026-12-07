@@ -23,6 +23,12 @@
 #   Scripts/mac-validate.sh arpflush [rounds] [watch_secs] [static]
 #                                             VPN connected: which kind of route survives the
 #                                             gateway's ARP entry being deleted
+#   Scripts/mac-validate.sh idletcp user@host [minutes]
+#                                             VPN connected: one ssh session to another server of
+#                                             yours stays silent for that long (default 35) and
+#                                             must still work at the end
+#   Scripts/mac-validate.sh upload [minutes]  VPN connected: upload without a pause (default 10);
+#                                             no SSH worker may exit
 #
 # Each run prints PASS/FAIL/WARN/INFO lines and saves a copy on the Desktop. Commands that need
 # root ask for your password once through sudo. Written for macOS's bash 3.2.
@@ -908,8 +914,11 @@ cmd_cleanup() {
     check "no IPv6 tunnel routes (::/1, 8000::/1) left" "0" \
         "$(/usr/sbin/netstat -rn -f inet6 2>/dev/null | awk '($1 == "::/1" || $1 == "8000::/1") && $NF ~ /^utun/' | wc -l | tr -d ' ')"
     if [ -n "$vps" ]; then
+        # The helper's route is static (S in the flags). macOS also clones host routes for ordinary
+        # traffic (W, no S), for example on Tailscale's utun when the exit node is this same VPS.
+        # Those come and go by themselves and are only listed.
         check "no host route for the VPS $vps left" "0" \
-            "$(/usr/sbin/netstat -rn -f inet 2>/dev/null | awk -v ip="$vps" '$1 == ip' | wc -l | tr -d ' ')"
+            "$(/usr/sbin/netstat -rn -f inet 2>/dev/null | awk -v ip="$vps" '$1 == ip && $3 ~ /S/' | wc -l | tr -d ' ')"
         /usr/sbin/netstat -rn -f inet 2>/dev/null | awk -v ip="$vps" '$1 == ip {print "INFO  left: " $0}'
     else
         info "VPS address unknown (run 'routes' while connected first); skipped its host route check"
@@ -918,10 +927,16 @@ cmd_cleanup() {
     check "no hev-socks5-tunnel process left" "0" "$(pgrep -f "$HEV_PATTERN" | wc -l | tr -d ' ')"
     check "no SSH workers left" "0" "$(ssh_worker_pids | wc -w | tr -d ' ')"
 
-    local svc
-    networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\*' | while read -r svc; do
-        info "DNS for $svc: $(networksetup -getdnsservers "$svc" 2>/dev/null | tr '\n' ' ')"
-    done
+    check "no DNS servers left to restore" "0" \
+        "$(sudo cat /var/db/swiftsshvpn/dns_journal 2>/dev/null | wc -l | tr -d ' ')"
+    local svc dns
+    while read -r svc; do
+        dns="$(networksetup -getdnsservers "$svc" 2>/dev/null | tr '\n' ' ')"
+        info "DNS for $svc: $dns"
+        if [ "$dns" = "1.1.1.1 8.8.8.8 " ]; then
+            warn "$svc has the VPN's default DNS servers; if you did not set them yourself: networksetup -setdnsservers \"$svc\" Empty"
+        fi
+    done < <(networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\*')
 
     local ts
     ts="$(tailscale_bin)"
@@ -1347,12 +1362,75 @@ PY
 }
 
 # ---------------------------------------------------------------------------------------------
+# idletcp user@host [minutes]: release gate "an idle tunneled TCP session survives 30 minutes".
+# The server must not be the VPS the VPN uses (its traffic bypasses the tunnel), and its sshd
+# must not send keepalives itself (ClientAliveInterval 0, the OpenSSH default).
+cmd_idletcp() {
+    local target="${1:-}" minutes="${2:-35}" host out start took
+    if [ -z "$target" ]; then
+        echo "Usage: Scripts/mac-validate.sh idletcp user@host [minutes]"
+        exit 1
+    fi
+    need_vpn
+    host="$(ssh -G "$target" 2>/dev/null | awk '$1 == "hostname" {print $2; exit}')"
+    check "$target goes through the tunnel" "$UTUN" "$(route_if "${host:-$target}")"
+    [ "$FAIL" -eq 0 ] || { echo "Use a server other than the VPN's own VPS."; summary; return; }
+    info "one ssh session to $target, silent for $minutes min; keep the Mac awake and on the same network"
+    start="$(date +%s)"
+    out="$(caffeinate -i ssh -o ServerAliveInterval=0 -o TCPKeepAlive=no -o ControlMaster=no -o ControlPath=none \
+        "$target" "sleep $((minutes * 60)); echo still-alive")"
+    took=$(($(date +%s) - start))
+    if [ "$out" = "still-alive" ]; then
+        pass "the idle session still worked after $took s"
+    else
+        fail "the idle session ended after $took s of $((minutes * 60))"
+    fi
+    summary
+}
+
+# ---------------------------------------------------------------------------------------------
+# upload [minutes]: release gate "no worker exits during a saturating upload". A full uplink
+# delays SSH's keepalive replies, which must not make ssh give up.
+cmd_upload() {
+    local minutes="${1:-10}" before after pid gone=0 end n=0 bad=0 line code speed total=0
+    need_vpn
+    before="$(ssh_worker_pids)"
+    info "SSH workers: $before"
+    info "uploading for $minutes min to speed.cloudflare.com; Ctrl-C stops early without a result"
+    end=$(($(date +%s) + minutes * 60))
+    while [ "$(date +%s)" -lt "$end" ]; do
+        line="$(head -c 20000000 /dev/zero | curl -s -m 300 -o /dev/null -w '%{http_code} %{speed_upload}' \
+            -H 'Content-Type: application/octet-stream' --data-binary @- https://speed.cloudflare.com/__up)"
+        code="${line%% *}"
+        speed="${line##* }"
+        speed="${speed%%.*}"
+        n=$((n + 1))
+        if [ "$code" = "200" ]; then
+            total=$((total + 20))
+            info "$(date +%T) 20 MB at $((speed * 8 / 1000)) kbit/s"
+        else
+            bad=$((bad + 1))
+            info "$(date +%T) upload failed (HTTP ${code:-none})"
+            sleep 2
+        fi
+    done
+    after=" $(ssh_worker_pids) "
+    for pid in $before; do
+        case "$after" in *" $pid "*) ;; *) gone=$((gone + 1)) ;; esac
+    done
+    info "$total MB uploaded in $n requests"
+    check "SSH workers that exited during the upload" "0" "$gone"
+    check "uploads that failed" "0" "$bad"
+    summary
+}
+
+# ---------------------------------------------------------------------------------------------
 CMD="${1:-}"
 [ $# -gt 0 ] && shift
 case "$CMD" in
-    routes|leak|fault|soak|dns|cleanup|idle|routewatch|arpflush) ;;
+    routes|leak|fault|soak|dns|cleanup|idle|routewatch|arpflush|idletcp|upload) ;;
     *)
-        sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'
         exit 1
         ;;
 esac

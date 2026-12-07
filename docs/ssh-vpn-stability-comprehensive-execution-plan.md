@@ -1,6 +1,6 @@
 # SwiftSshVPN comprehensive stability execution plan
 
-## Remaining work after Mac round 10b (2026-12-06)
+## Remaining work after Mac round 17b (2026-12-07)
 
 This section is the current priority list. It merges a source review of `7fcf39e` with the round 4 and round 5 Mac results ([sprint4-mac-validation.md](sprint4-mac-validation.md)). Everything after it is the historical record. The original findings and "still requiring" lists describe the `c8f67a6` baseline, and the sprint sections record what was built and tested since. Do not treat those older lists as work still undone.
 
@@ -8,14 +8,14 @@ This section is the current priority list. It merges a source review of `7fcf39e
 
 | Area | State | Still open |
 |---|---|---|
-| SSH keepalive, idle TCP | Keepalive 10 s × 3; hev read-write timeout 600 s | hev still uses one timeout for TCP and UDP (the app now ends UDP associations itself, see DNS) |
+| SSH keepalive, idle TCP | Keepalive 10 s × 3; hev read-write timeout 60 min (N11; was 10 min) | hev still uses one timeout for TCP and UDP (the app ends UDP associations itself, see DNS). The 30-minute idle test has not run |
 | Recovery and failover | Local network faults (no source address, unreachable, no uplink, path changing) never count toward failover; ssh's last error line is kept. Round 5 overnight: no failover through six dark wakes | None |
 | Helper | Run-owned lifecycle, shared repair budget; cleanup after a hev crash takes 0.5 s (round 4); the helper-only repair waits for confirmed protection (PR #12, seen working in round 6); the daemon keeps PF loaded through its own restart (`2a6bb07`, round 6b clean) | A daemon restart rebuilds the run instead of adopting it |
-| Routes | Bulk installer (5,503 prefixes in 48 ms on the Mac); `refresh_routes` after EADDRNOTAVAIL or ENETUNREACH (round 10b: recovery in 5 to 16 s) | The VPS route stops working when a USB iPhone is plugged in or unplugged, or on wake, with no visible network change (N10) |
+| Routes | Bulk installer (5,503 prefixes in 48 ms on the Mac); `refresh_routes` after EADDRNOTAVAIL or ENETUNREACH (round 10b: recovery in 5 to 16 s) | The gateway pin (N10, merged) still needs a soak and a wake during a download |
 | DNS | Cause of the DNS-only outages found in round 4: hev's lwIP has 1,024 UDP slots, held per DNS flow for 10 min. `1dd9c4b` ends each UDP association after 30 s; round 5 had no DNS-only outage | PR #12 bounds forwarding and answers SERVFAIL (N2). Round 6: the table still filled once, after an address change with a 20 s outage. PR #13 (N4) shortens switch outages and associations. Round 7: switches that dropped the interface took 22 to 29 s and hev once reached 1,696 UDP. Round 7b, after the fixes on PR #13: switches recover in 3 to 7 s and hev peaked at 950 UDP |
 | hev file limit | Raised to 10,240; round 4 saw hev at 3,096 open files | None |
 | Observability | Run and episode IDs, disconnect snapshots, per-minute log budget, soak `diag` layers, hev socket counts | DNS queue depth, in-flight queries and oldest query age are not exported |
-| Benchmarks | In-app benchmark and `Scripts/benchmark.py` | Neither measures the Full VPN path (N6) |
+| Benchmarks | In-app benchmark and `Scripts/benchmark.py` | None: N6 measured the Full VPN path |
 
 The TCP relay already has a high-water mark, reusable scratch buffers, bounded work per read, TCP_NODELAY and sharded traffic accounting. Do not propose those again.
 
@@ -183,6 +183,8 @@ The UDP gateway's `sendRawFrame` has no queue limit. The SOCKS UDP receive loop 
 
 ### N10 — P1: The VPS route stops working without a visible network change
 
+**Done: merged as #19 (`27c3bbf`).** What is still to show moved to N11.
+
 **Found in rounds 10 and 10b ([sprint10-mac-validation.md](sprint10-mac-validation.md)).** Plugging an iPhone in by USB, unplugging it, and waking from sleep each made every ssh to the VPS fail with "Network is unreachable". This happened on an iPhone hotspot and on home Wi-Fi alike. The default route kept its interface, gateway and address, so neither the path monitor nor the helper saw a change. The running workers died on their next write, so downloads were cut.
 
 **Fixed so far (#17):** ENETUNREACH now asks the helper to rebuild the VPS route, as EADDRNOTAVAIL does. Round 10b recovered in 5 to 16 s each time, where round 10 needed a manual reconnect (41 to 110 s).
@@ -196,6 +198,19 @@ The UDP gateway's `sendRawFrame` has no queue limit. The SOCKS UDP receive loop 
 **Done when:** plugging in or unplugging a USB iPhone and a wake on the same network leave running downloads intact, or cut them for under 2 s, across 10 repetitions; the release-gate soaks still pass.
 
 **Still to show after round 17b:** 4 of 4 downloads survived USB steps with curl output to prove it, and no worker exited at 2 more steps, so 10 repetitions are not reached. A wake on the same network during a download was not tested with the pin (the Mac changed networks on wake in round 16b), and no soak has run with it.
+
+### N11 — P1: Release gates
+
+**Implemented on `sprint13/release-gates` ([sprint13-mac-validation.md](sprint13-mac-validation.md)); Mac round 18 to run.** The review of the release gates against tests and Mac results found:
+- A route check that failed twice within 0.25 s during a network change ended the whole VPN (round 15). The helper now waits up to 16 s while only the VPS route is wrong.
+- The helper could take its own DNS servers for the original ones. They are now kept in a journal until restored.
+- The 30-minute idle gate could not pass with the 10-minute default, now 60 minutes.
+
+Still open:
+- **A helper failure while ssh is down still disconnects with an error** (A4.4, not done in Sprint 1). Finding 1 was one way to reach it; a hev crash during a reconnect is another.
+- **A Mac on one iPhone by USB and by its hotspot at once**, with USB as the first service, has the same gateway address on two interfaces. The VPS route may then never match the default route, and the helper gives up after 16 s.
+
+**Done when:** round 18 passes and the open gates below are ticked or explicitly waived.
 
 ### Defer
 
@@ -843,30 +858,32 @@ Website diagnostics should remain bounded and must not be used as throughput ben
 
 ## Release gates
 
-- [ ] Baseline and post-change measurements are recorded in `docs/` with commit hashes.
-- [ ] Worker exits during a saturating throttled upload are zero over 10 minutes.
-- [ ] An idle tunneled TCP session survives 30 minutes in Full VPN.
-- [ ] Jump-host profiles bypass utun and pass the kill switch for every transport endpoint.
-- [ ] A PF enable is confirmed by exit status and PF status, never assumed.
-- [ ] DNS resolver delays alone never quarantine a worker or escalate the pool.
-- [ ] Bulk bypass-route installation and network-switch refresh meet the P1 timing target.
-- [ ] Client-originated stop and kill-switch mutations always carry valid ownership identity.
-- [ ] Stale stop and kill-switch requests have no system side effects.
-- [ ] Helper restart reconciles PF and active-run state before cleanup.
-- [ ] Required kill-switch activation failure fails closed.
-- [ ] SIGTERM cleanup uses the serialized lifecycle path.
-- [ ] Liveness probes reject stale pool and worker generations.
-- [ ] Remote rejection clears stale active worker-failure state.
-- [ ] Supervisor registrations and published proxy ports remain consistent.
-- [ ] IPv6 readiness reflects actual route installation and policy.
-- [ ] Route probes respect configured bypass CIDRs.
-- [ ] Tailscale journal recovery preserves explicit user changes.
-- [ ] Helper run IDs and recovery episode IDs appear in support diagnostics.
-- [ ] Disconnect and retired-flow metrics are accurate.
+Reviewed in Sprint 13 (2026-12-07). A ticked gate names its evidence; an open one says what is missing.
+
+- [ ] Baseline and post-change measurements are recorded in `docs/` with commit hashes (benchmarks are in [sprint9-benchmarks.md](sprint9-benchmarks.md); the baseline before Sprint 0 was never recorded, so this can only be waived).
+- [ ] Worker exits during a saturating throttled upload are zero over 10 minutes (round 18, `mac-validate.sh upload`).
+- [ ] An idle tunneled TCP session survives 30 minutes in Full VPN (round 18, `mac-validate.sh idletcp`).
+- [ ] Jump-host profiles bypass utun and pass the kill switch for every transport endpoint (deferred: ProxyJump is not used in Full VPN).
+- [x] A PF enable is confirmed by exit status and PF status, never assumed (`testPfEnableRequiresSuccessfulExitAndTokenOrConfirmedStatus`).
+- [x] DNS resolver delays alone never quarantine a worker or escalate the pool (`testDnsStallsAloneDoNotQuarantineOrSuspectWorkers`).
+- [x] Bulk bypass-route installation and network-switch refresh meet the P1 timing target (5,503 prefixes in 48 ms on the Mac (Sprint 2)).
+- [x] Client-originated stop and kill-switch mutations always carry valid ownership identity (`testClientNeverSendsUnscopedStop`, `testKillSwitchChangeRequiresOwningRun`).
+- [x] Stale stop and kill-switch requests have no system side effects (`testHelperRunOwnershipPreventsStalePollOrStopFromAffectingNewRun`, `testKillSwitchOwnershipPreservesActiveRunAgainstStaleStop`).
+- [x] Helper restart reconciles PF and active-run state before cleanup (`testStartupRecoveryDecisions`; leak capture through a restart clean in round 6b).
+- [ ] Required kill-switch activation failure fails closed (start and reconnect do; A4.4 is open (N11)).
+- [x] SIGTERM cleanup uses the serialized lifecycle path (Sprint 1 (A2); round 6b).
+- [x] Liveness probes reject stale pool and worker generations (`testPoolProbeCurrencyRequiresSameAttemptEpochAndMaintainableState`, `testStaleGenerationResultsDoNotTouchAReusedPort`).
+- [x] Remote rejection clears stale active worker-failure state (`testRemoteRejectionClearsStaleFailureHistory`).
+- [x] Supervisor registrations and published proxy ports remain consistent (`testSupervisorAndPoolStayInStepAcrossReplacement`).
+- [x] IPv6 readiness reflects actual route installation and policy (`testIpv6ReadinessRequiresBothRoutesOnlyWhenIpv6CanLeak`; seen on the Mac 2026-12-02).
+- [x] Route probes respect configured bypass CIDRs (`testIpv4InCidrFileMatchesConfiguredBypassPrefixes`).
+- [x] Tailscale journal recovery preserves explicit user changes (`testUserSelectedDifferentExitNodeIsPreserved`; round 4).
+- [x] Helper run IDs and recovery episode IDs appear in support diagnostics (`testEventsCarryHelperRunAndRecoveryEpisodeAndOldEventsStillDecode`; support bundles).
+- [x] Disconnect and retired-flow metrics are accurate (`testEachOutageCountsOneDisconnectHoweverManyCallbacksReportIt`, `testRetiredWorkersDrainByTheirOwnLeases`).
 - [x] Swift build and tests pass on macOS CI (green through `c8f67a6`; keep green).
-- [ ] Shell syntax and resource validation pass.
-- [ ] macOS PF, route, restart, and packet-leakage tests pass.
-- [ ] Extended soak testing shows no unbounded recovery loop or orphan resource.
+- [x] Shell syntax and resource validation pass (CI).
+- [ ] macOS PF, route, restart, and packet-leakage tests pass (passed in rounds 2 to 6b on earlier builds; repeat on the release build).
+- [ ] Extended soak testing shows no unbounded recovery loop or orphan resource (180 minutes passed in round 5; repeat with the gateway pin in round 18).
 
 ## Suggested implementation sequence
 

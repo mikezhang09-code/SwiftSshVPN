@@ -667,20 +667,108 @@ check_gateway_pin() {
     pin_gateway_arp "$IFACE" "$GATEWAY"
 }
 
+# The DNS servers a network service had before the helper set its own. They are kept in a file,
+# one "service<TAB>original<TAB>set by us" line per service, until they are restored. Without it,
+# reading the servers a second time before restoring them (the retry after a failed route check,
+# or the next connect after a crash) took the helper's own servers for the original ones, and
+# disconnecting then "restored" those for good. The setting survives a reboot, so the file is
+# not in /var/run.
+DNS_JOURNAL_FILE="${DNS_JOURNAL_FILE:-/var/db/swiftsshvpn/dns_journal}"
+NETWORKSETUP="${NETWORKSETUP:-/usr/sbin/networksetup}"
+
+# read_service_dns SERVICE: prints its DNS servers on one line, or "Empty" when none are set.
+# Fails when the service does not exist.
+read_service_dns() {
+    local raw
+    raw="$("$NETWORKSETUP" -getdnsservers "$1" 2>/dev/null)" || return 1
+    case "$raw" in
+        *"There aren't any DNS Servers"*) echo "Empty"; return 0 ;;
+    esac
+    printf '%s\n' "$raw" | awk '
+        NF == 0 { next }
+        NF > 1 || $1 !~ /^[0-9a-fA-F:.]+(%[0-9a-zA-Z]+)?$/ { bad = 1; exit }
+        { out = out (out == "" ? "" : " ") $1 }
+        END { if (bad || out == "") exit 1; print out }
+    '
+}
+
+# dns_journal_field SERVICE 2|3: prints the saved original (2) or the servers we set (3).
+dns_journal_field() {
+    [ -f "$DNS_JOURNAL_FILE" ] || return 0
+    SVC="$1" awk -F '\t' -v field="$2" '$1 == ENVIRON["SVC"] { print $field; exit }' "$DNS_JOURNAL_FILE"
+}
+
+# dns_journal_write SERVICE [ORIGINAL SET]: replaces the service's line, or removes it.
+dns_journal_write() {
+    local dir tmp
+    dir="$(/usr/bin/dirname "$DNS_JOURNAL_FILE")"
+    [ -d "$dir" ] || /bin/mkdir -p -m 700 "$dir" 2>/dev/null || return 1
+    tmp="$DNS_JOURNAL_FILE.new"
+    {
+        [ -f "$DNS_JOURNAL_FILE" ] && SVC="$1" awk -F '\t' '$1 != ENVIRON["SVC"]' "$DNS_JOURNAL_FILE"
+        [ $# -ge 3 ] && printf '%s\t%s\t%s\n' "$1" "$2" "$3"
+        :
+    } > "$tmp" 2>/dev/null || return 1
+    if [ -s "$tmp" ]; then
+        /bin/mv -f "$tmp" "$DNS_JOURNAL_FILE"
+    else
+        /bin/rm -f "$tmp" "$DNS_JOURNAL_FILE"
+    fi
+}
+
+# remember_original_dns SERVICE: sets ORIG_DNS. When the service still has the servers an earlier
+# call set, the original saved then is kept; otherwise what it has now is the original.
+remember_original_dns() {
+    local current saved ours
+    ours="$(echo $DNS_SERVERS)"
+    current="$(read_service_dns "$1")" || current="Empty"
+    saved="$(dns_journal_field "$1" 2)"
+    if [ -n "$saved" ] && [ "$current" = "$(dns_journal_field "$1" 3)" ]; then
+        ORIG_DNS="$saved"
+    else
+        ORIG_DNS="$current"
+    fi
+    dns_journal_write "$1" "$ORIG_DNS" "$ours" \
+        || echo "[helper] Warning: could not save the original DNS servers of $1"
+}
+
+# restore_service_dns SERVICE ORIGINAL: the saved line goes only once the servers read back right.
+restore_service_dns() {
+    # shellcheck disable=SC2086
+    "$NETWORKSETUP" -setdnsservers "$1" $2 >/dev/null 2>&1 || true
+    if [ "$(read_service_dns "$1")" = "$2" ]; then
+        dns_journal_write "$1" || true
+        return 0
+    fi
+    echo "[helper] Warning: could not restore the DNS servers of $1 ($2); trying again on the next connect"
+    return 1
+}
+
+# Lines left by a run that ended without restoring. A service that no longer has our servers was
+# changed since, and is left alone; one that does not exist now keeps its line.
+restore_leftover_dns() {
+    [ -s "$DNS_JOURNAL_FILE" ] || return 0
+    local entries svc orig ours current
+    entries="$(cat "$DNS_JOURNAL_FILE")"
+    while IFS=$'\t' read -r svc orig ours; do
+        [ -n "$svc" ] && [ -n "$orig" ] || continue
+        current="$(read_service_dns "$svc")" || continue
+        if [ "$current" = "$ours" ]; then
+            restore_service_dns "$svc" "$orig" \
+                && echo "[helper] restored the DNS servers of $svc ($orig), left over from an earlier run"
+        else
+            dns_journal_write "$svc" || true
+        fi
+    done <<< "$entries"
+}
+
 apply_physical_bindings() {
     local mode="${1:-full}"
-    local raw_dns
 
     ORIG_DNS=""
     HAS_ORIG_DNS=0
     if [ -n "$SERVICE" ]; then
-        raw_dns="$(/usr/sbin/networksetup -getdnsservers "$SERVICE" 2>/dev/null || true)"
-        if echo "$raw_dns" | grep -qi "There aren't any DNS Servers"; then
-            ORIG_DNS="Empty"
-        else
-            ORIG_DNS="$(echo "$raw_dns" | tr '\n' ' ' | xargs)"
-            [ -z "$ORIG_DNS" ] && ORIG_DNS="Empty"
-        fi
+        remember_original_dns "$SERVICE"
         HAS_ORIG_DNS=1
     fi
 
@@ -741,7 +829,7 @@ apply_physical_bindings() {
 
     if [ -n "$SERVICE" ]; then
         # shellcheck disable=SC2086
-        if /usr/sbin/networksetup -setdnsservers "$SERVICE" $DNS_SERVERS >/dev/null 2>&1; then
+        if "$NETWORKSETUP" -setdnsservers "$SERVICE" $DNS_SERVERS >/dev/null 2>&1; then
             DNS_CHANGED=1
         else
             echo "[helper] Warning: failed to set DNS servers ($DNS_SERVERS) on service $SERVICE"
@@ -795,6 +883,8 @@ ipv6_readiness() {
     return 0
 }
 
+# Returns 0 when every route is right, 2 when only the VPS route leaves on another interface
+# (SSH may fail, but nothing bypasses the tunnel), and 1 when traffic could bypass the tunnel.
 verify_full_vpn_routing() {
     local bypass_line traffic_line dns_line ipv6_line
     local bypass_if traffic_if dns_if ipv6_if="" ipv6_state ipv6_ok=0 has_v6=0 traffic_ok=0
@@ -845,7 +935,24 @@ verify_full_vpn_routing() {
     fi
 
     echo "[helper] Warning: route verification mismatch (vps=$VPS_IP->${bypass_if:-none} expected=${IFACE:-none}; traffic(${general_probe:-none})->${traffic_if:-none} expected=${UTUN_IF:-none}; dns($dns_probe)->${dns_if:-none}; $ipv6_state)"
+    if [ "$traffic_ok" -eq 1 ] && [ "$dns_if" = "$UTUN_IF" ] && [ "$ipv6_ok" -eq 1 ]; then
+        return 2
+    fi
     return 1
+}
+
+# Round 15 on the Mac: during a Wi-Fi switch with a USB iPhone plugged in, the default route was
+# on the iPhone (en9) for a moment while the VPS route already resolved to Wi-Fi (en0). Two checks
+# 0.25 s apart both failed, the helper exited, and with ssh down too the app gave up and the VPN
+# disconnected. So while only the VPS route is wrong, the routes are rebuilt for whatever network
+# is there at the next network check, up to ROUTE_SETTLE_MAX times 2 s apart.
+ROUTE_SETTLE_MAX=8
+ROUTE_SETTLE_CHECKS=0
+
+# may_keep_settling VERIFY_RESULT: succeeds, and counts one more check, while waiting is allowed.
+may_keep_settling() {
+    [ "$1" -eq 2 ] && [ "$ROUTE_SETTLE_CHECKS" -lt "$ROUTE_SETTLE_MAX" ] || return 1
+    ROUTE_SETTLE_CHECKS=$((ROUTE_SETTLE_CHECKS + 1))
 }
 
 # Bulk route tool: the helper binary's `--routes` mode writes every prefix through one
@@ -1011,12 +1118,7 @@ remove_physical_bindings() {
     fi
 
     if [ "$DNS_CHANGED" -eq 1 ] && [ "$HAS_ORIG_DNS" -eq 1 ] && [ -n "$SERVICE" ]; then
-        if [ "$ORIG_DNS" = "Empty" ]; then
-            /usr/sbin/networksetup -setdnsservers "$SERVICE" Empty >/dev/null 2>&1 || true
-        else
-            # shellcheck disable=SC2086
-            /usr/sbin/networksetup -setdnsservers "$SERVICE" $ORIG_DNS >/dev/null 2>&1 || true
-        fi
+        restore_service_dns "$SERVICE" "$ORIG_DNS" || true
         DNS_CHANGED=0
         /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
         /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
@@ -1064,14 +1166,16 @@ cleanup() {
     fi
 
     remove_physical_bindings
-    restore_tailscale_magicdns
-    restore_tailscale_exit_node
 
+    # Before Tailscale: its CLI can take seconds, the daemon kills this script 3.5 s after asking
+    # it to stop, and a hev left running keeps its utun. Tailscale has its own journal.
     if [ -n "$HEV_PID" ] && kill -0 "$HEV_PID" 2>/dev/null; then
         kill -TERM "$HEV_PID" 2>/dev/null || true
         sleep 0.3
         kill -KILL "$HEV_PID" 2>/dev/null || true
     fi
+    restore_tailscale_magicdns
+    restore_tailscale_exit_node
 
     echo "stopped" > "$STATUS_FILE"
     echo "[helper] cleanup complete"
@@ -1080,6 +1184,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 load_tailscale_journal
+restore_leftover_dns
 
 resolve_physical_network
 IFACE="$CUR_IFACE"
@@ -1104,7 +1209,7 @@ HEV_MULTI_QUEUE="${HEV_MULTI_QUEUE:-false}"
 HEV_TASK_STACK_SIZE="${HEV_TASK_STACK_SIZE:-606208}"
 HEV_TCP_BUFFER_SIZE="${HEV_TCP_BUFFER_SIZE:-524288}"
 HEV_CONNECT_TIMEOUT="${HEV_CONNECT_TIMEOUT:-15000}"
-HEV_RW_TIMEOUT="${HEV_RW_TIMEOUT:-600000}"
+HEV_RW_TIMEOUT="${HEV_RW_TIMEOUT:-3600000}"
 # launchd starts daemons, and so this script and hev, with a soft limit of 256 open files.
 # hev holds one descriptor per TCP flow and two per UDP session (DNS included), so a burst
 # of DNS retries after a network change can use them all. (The app ends each UDP session
@@ -1281,7 +1386,11 @@ while true; do
         if [ -n "$CUR_IFACE" ] && [ -n "$CUR_GATEWAY" ] && [ -n "$CUR_ADDR" ] && \
            { [ "$FORCE_NET_REFRESH" -eq 1 ] || [ "$CUR_IFACE" != "$IFACE" ] || [ "$CUR_GATEWAY" != "$GATEWAY" ] || [ "$CUR_ADDR" != "$IFACE_ADDR" ]; }; then
             if [ "$FORCE_NET_REFRESH" -eq 1 ] && [ "$CUR_IFACE" = "$IFACE" ] && [ "$CUR_GATEWAY" = "$GATEWAY" ] && [ "$CUR_ADDR" = "$IFACE_ADDR" ]; then
-                echo "[helper] route rebuild requested by the app ($IFACE/$GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
+                if [ "$ROUTE_SETTLE_CHECKS" -gt 0 ]; then
+                    echo "[helper] checking the VPS route again ($ROUTE_SETTLE_CHECKS of $ROUTE_SETTLE_MAX, $IFACE/$GATEWAY addr=$CUR_ADDR)"
+                else
+                    echo "[helper] route rebuild requested by the app ($IFACE/$GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
+                fi
                 NEXT_ROUTE_FOLLOWUP=0
             else
                 echo "[helper] network changed ($IFACE/$GATEWAY addr=${IFACE_ADDR:-none} -> $CUR_IFACE/$CUR_GATEWAY addr=$CUR_ADDR); refreshing bypass & DNS"
@@ -1305,18 +1414,27 @@ while true; do
             echo "$GATEWAY" > "$GATEWAY_FILE"
             check_gateway_pin
             apply_physical_bindings "keep_vps"
-            if ! verify_full_vpn_routing; then
+            verify_full_vpn_routing
+            VERIFY_RESULT=$?
+            if [ "$VERIFY_RESULT" -ne 0 ]; then
                 echo "[helper] Retrying network-switch route verification..."
                 sleep 0.25
                 switch_vps_bypass_route "$IFACE" "$GATEWAY" "$GATEWAY6"
                 apply_physical_bindings "keep_vps"
-                if ! verify_full_vpn_routing; then
-                    echo "error:Route verification failed after network refresh" > "$STATUS_FILE"
-                    break
-                fi
+                verify_full_vpn_routing
+                VERIFY_RESULT=$?
             fi
-            echo "[helper] network refresh complete ($IFACE/$GATEWAY)"
-            ROUTE_FOLLOWUP_TICKS="$NEXT_ROUTE_FOLLOWUP"
+            if [ "$VERIFY_RESULT" -eq 0 ]; then
+                ROUTE_SETTLE_CHECKS=0
+                echo "[helper] network refresh complete ($IFACE/$GATEWAY)"
+                ROUTE_FOLLOWUP_TICKS="$NEXT_ROUTE_FOLLOWUP"
+            elif may_keep_settling "$VERIFY_RESULT"; then
+                echo "[helper] the VPS route does not match the network yet; keeping the tunnel and checking again in 2 s"
+                FORCE_NET_REFRESH=1
+            else
+                echo "error:Route verification failed after network refresh" > "$STATUS_FILE"
+                break
+            fi
         fi
     fi
 
