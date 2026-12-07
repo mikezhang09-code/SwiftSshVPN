@@ -422,6 +422,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private var pathDebouncer = NetworkPathDebouncer()
     private var debouncedRefreshTask: Task<Void, Never>?
     private var attemptStartedAt = Date()
+    /// Connections that failed since a failover began. Nil when the user started the connection.
+    private var failoverFailures: Int?
+    private var failoverRetryTask: Task<Void, Never>?
     /// True while a fresh worker pool is starting alongside the existing one after a network change.
     private var isRefreshingPool = false
     private var poolEpoch: UInt64 { supervisor.poolEpoch }
@@ -874,6 +877,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         pathDebouncer.reset()
         reconnectTask?.cancel()
         reconnectTask = nil
+        failoverRetryTask?.cancel()
+        failoverRetryTask = nil
+        failoverFailures = nil
         cancelPendingPrompts(reason: nextState.statusText)
         // Release any CSSH reconnect attempt still parked on its connect outcome, and make sure
         // its delegate callbacks can no longer be mistaken for the live session.
@@ -1056,6 +1062,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 self.startLibsshReconnectLoop(config: config, attemptId: self.connectionAttemptId)
                 return
             }
+            if self.continueFailover(afterFailure: reason) { return }
             self.disconnectSync(nextState: .error(reason))
         }
     }
@@ -1893,9 +1900,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                        self.store.profiles.count > 1,
                        let nextProfile = self.nextFailoverProfile(after: self.activeProfile?.id) {
                         self.appendLog("[VPN] Auto-failing over to backup VPS: \(nextProfile.name) (\(nextProfile.hostname))")
-                        self.store.selectedProfileId = nextProfile.id
-                        self.disconnectSync(nextState: .disconnected)
-                        self.connect(profile: nextProfile)
+                        self.failOver(to: nextProfile, failures: 0)
                         return
                     }
                 }
@@ -2166,9 +2171,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                                self.store.profiles.count > 1,
                                let nextProfile = self.nextFailoverProfile(after: self.activeProfile?.id) {
                                 self.appendLog("[VPN] CSSH auth failed (\(reason)); failing over to \(nextProfile.name)")
-                                self.store.selectedProfileId = nextProfile.id
-                                self.disconnectSync(nextState: .disconnected)
-                                self.connect(profile: nextProfile)
+                                self.failOver(to: nextProfile, failures: 0)
                                 return
                             }
                             self.appendLog("[CSSH] Reconnect stopped due to authentication failure: \(reason)")
@@ -2194,9 +2197,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                        self.store.profiles.count > 1,
                        let nextProfile = self.nextFailoverProfile(after: self.activeProfile?.id) {
                         self.appendLog("[VPN] Auto-failing over to backup VPS: \(nextProfile.name) (\(nextProfile.hostname))")
-                        self.store.selectedProfileId = nextProfile.id
-                        self.disconnectSync(nextState: .disconnected)
-                        self.connect(profile: nextProfile)
+                        self.failOver(to: nextProfile, failures: 0)
                         return
                     }
                 }
@@ -2313,6 +2314,46 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         } catch {
             appendLog("[CSSH] Reconnected but could not rebind local proxies: \(error.localizedDescription)")
             disconnectSync(nextState: .error(error.localizedDescription))
+        }
+    }
+
+    private func failOver(to profile: VPNProfile, failures: Int) {
+        store.selectedProfileId = profile.id
+        disconnectSync(nextState: .disconnected)
+        connect(profile: profile)
+        // After `connect`, which clears it: a connection the user starts is not a failover.
+        failoverFailures = failures
+    }
+
+    /// Keeps trying when the VPS that a failover chose cannot be reached either. Round 18: the
+    /// backup reset the first handshake, the app stopped there, and the Mac stayed without the
+    /// VPN for 25 minutes until the user connected by hand.
+    private func continueFailover(afterFailure reason: String) -> Bool {
+        guard case .connecting = state,
+              let failures = failoverFailures,
+              store.autoFailover,
+              let current = activeProfile,
+              let delay = Self.failoverRetryDelay(failures: failures, reason: reason) else { return false }
+        // A fault of this Mac's own network says nothing about the VPS, so stay with it.
+        let next = Self.localNetworkFault(reason) != nil ? current : nextFailoverProfile(after: current.id) ?? current
+        appendLog("[VPN] \(current.name) could not be reached either; trying \(next.name) in \(delay) s")
+        disconnectSync(nextState: .reconnecting("Trying \(next.name) in \(delay)s..."))
+        failoverRetryTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            self.failOver(to: next, failures: failures + 1)
+        }
+        return true
+    }
+
+    /// Seconds to wait after a failover's connection failed, or nil when it must not go on
+    /// without the user.
+    nonisolated static func failoverRetryDelay(failures: Int, reason: String) -> UInt64? {
+        switch classifyLibsshFailure(reason: reason) {
+        case .hostKeyMismatch, .userCancelled:
+            return nil
+        case .authenticationFailed, .networkFailure, .timedOut:
+            return reconnectDelaySeconds(attempt: failures + 1, maxDelaySeconds: 60)
         }
     }
 

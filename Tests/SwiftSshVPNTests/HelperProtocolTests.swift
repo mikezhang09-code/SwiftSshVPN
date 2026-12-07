@@ -150,7 +150,7 @@ final class HelperProtocolTests: XCTestCase {
         XCTAssertEqual(def.taskStackSize, 606_208)
         XCTAssertEqual(def.tcpBufferSize, 524_288)
         XCTAssertEqual(def.connectTimeoutMs, 15_000)
-        XCTAssertEqual(def.readWriteTimeoutMs, 600_000)
+        XCTAssertEqual(def.readWriteTimeoutMs, 3_600_000)
 
         let extreme = HevTunnelConfig(
             mtu: 100,
@@ -173,9 +173,10 @@ final class HelperProtocolTests: XCTestCase {
         func decode(_ json: String) throws -> HevTunnelConfig {
             try JSONDecoder().decode(HevTunnelConfig.self, from: Data(json.utf8))
         }
-        // Profiles saved by earlier builds all carry the old 120 s default.
-        XCTAssertEqual(try decode(#"{"readWriteTimeoutMs":120000}"#).readWriteTimeoutMs, 600_000)
-        XCTAssertEqual(try decode("{}").readWriteTimeoutMs, 600_000)
+        // Profiles saved by earlier builds carry the 2- or 10-minute default of their time.
+        XCTAssertEqual(try decode(#"{"readWriteTimeoutMs":120000}"#).readWriteTimeoutMs, 3_600_000)
+        XCTAssertEqual(try decode(#"{"readWriteTimeoutMs":600000}"#).readWriteTimeoutMs, 3_600_000)
+        XCTAssertEqual(try decode("{}").readWriteTimeoutMs, 3_600_000)
         // Any other stored value is kept (clamped).
         XCTAssertEqual(try decode(#"{"readWriteTimeoutMs":1800000}"#).readWriteTimeoutMs, 1_800_000)
         XCTAssertEqual(try decode(#"{"readWriteTimeoutMs":99999999}"#).readWriteTimeoutMs, 3_600_000)
@@ -185,6 +186,10 @@ final class HelperProtocolTests: XCTestCase {
             from: JSONEncoder().encode(HevTunnelConfig(readWriteTimeoutMs: 900_000))
         )
         XCTAssertEqual(roundTripped.readWriteTimeoutMs, 900_000)
+
+        // Once saved by this build, 10 minutes is the user's choice and stays.
+        let chosen = HevTunnelConfig(readWriteTimeoutMs: 600_000)
+        XCTAssertEqual(try JSONDecoder().decode(HevTunnelConfig.self, from: JSONEncoder().encode(chosen)), chosen)
     }
 
     func testOpenFileSoftLimitOnlyRaisesUpToDarwinMax() {
