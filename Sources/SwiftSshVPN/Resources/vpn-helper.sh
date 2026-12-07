@@ -509,6 +509,164 @@ tick_vps_route_followup() {
     echo "[helper] added the VPS route again now that the network change has settled ($IFACE/$GATEWAY)"
 }
 
+# configd flushes an interface's ARP entries when another interface comes or goes (a USB iPhone
+# plugged in or unplugged) and on wake, with the default route unchanged. Round 12 on the Mac:
+# each of 7 times it deleted the gateway's entry, connects to the VPS failed with ENETUNREACH
+# within 0.1 to 0.6 s, while `route get` still showed the VPS route up, and kept failing until
+# the route was deleted and added again; running ssh workers died on their next write. The
+# watchdog does not see this as a network change, so a `route -n monitor` reader signals it
+# (SIGUSR1) and the loop re-adds the routes through the gateway at once.
+GATEWAY_FILE="$CONTROL_DIR/gateway"
+GATEWAY_FLUSHED=0
+GATEWAY_WATCH_PID=""
+
+# gateway_flush_events GATEWAY_FILE: reads `route -n monitor` text and prints "flush" when a
+# process other than the kernel deletes the cloned (ARP) entry for the gateway named in the
+# file, read again at each event. The kernel's own expiry (pid 0) re-resolves by itself and is
+# ignored. Also prints "tick" every 200 lines, so the reader can notice that the helper is gone.
+gateway_flush_events() {
+    /usr/bin/awk -v gwfile="$1" '
+        /^RTM_/ {
+            pending = ($0 ~ /^RTM_DELETE:/ && $0 ~ /WASCLONED/ && $0 !~ /pid: 0,/)
+        }
+        pending && $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
+            pending = 0
+            gw = ""
+            if ((getline gw < gwfile) > 0 && $1 == gw) { print "flush"; fflush() }
+            close(gwfile)
+        }
+        NR % 200 == 0 { print "tick"; fflush() }
+    '
+}
+
+start_gateway_watch() {
+    local helper_pid=$$
+    (
+        /sbin/route -n monitor 2>/dev/null | gateway_flush_events "$GATEWAY_FILE" | while read -r event; do
+            kill -0 "$helper_pid" 2>/dev/null || exit 0
+            [ "$event" = "flush" ] && kill -USR1 "$helper_pid" 2>/dev/null
+        done
+    ) &
+    GATEWAY_WATCH_PID=$!
+}
+
+stop_gateway_watch() {
+    [ -n "$GATEWAY_WATCH_PID" ] || return 0
+    /usr/bin/pkill -TERM -P "$GATEWAY_WATCH_PID" 2>/dev/null || true
+    kill -TERM "$GATEWAY_WATCH_PID" 2>/dev/null || true
+    GATEWAY_WATCH_PID=""
+}
+
+# Re-adds the routes whose next hop is the gateway: the VPS route first, which carries SSH, then
+# the scoped split routes that IP_BOUND_IF sockets use.
+refresh_gateway_routes() {
+    switch_vps_bypass_route "$IFACE" "$GATEWAY" "$GATEWAY6"
+    if [ "$IFSCOPE_ROUTES_ADDED" -eq 1 ] && [ -n "$GATEWAY" ]; then
+        /sbin/route -n delete -ifscope "$IFACE" -net 0.0.0.0/1 >/dev/null 2>&1 || true
+        /sbin/route -n delete -ifscope "$IFACE" -net 128.0.0.0/1 >/dev/null 2>&1 || true
+        /sbin/route -n add -ifscope "$IFACE" -net 0.0.0.0/1 "$GATEWAY" >/dev/null 2>&1 && \
+            /sbin/route -n add -ifscope "$IFACE" -net 128.0.0.0/1 "$GATEWAY" >/dev/null 2>&1 || \
+            echo "[helper] Warning: failed to re-add -ifscope $IFACE split routes via $GATEWAY"
+    fi
+}
+
+# Re-adding the routes after a flush comes too late. Round 13: 83 to 728 ms after the flush,
+# and workers carrying a download died in that window 5 times out of 7. Round 14: while the
+# entry is learned again, every send through the gateway fails at once, whatever the route,
+# the gateway itself included. Round 15: an entry pinned with `arp -s` is not cloned, configd
+# left it alone through two USB plugs and unplugs, and the VPS stayed reachable throughout.
+# So while connected the helper pins the gateway's ARP entry with the hardware address it has
+# learned, and checks it every PIN_CHECK_EVERY ticks and after each flush.
+# The pin must not outlive the network. After the first flush macOS uses the pin for
+# interface-scoped traffic too and learns no entry beside it (rounds 15 and 16b), so a new
+# router at the same address cannot be noticed from the ARP table. Instead, the app asks for a
+# rebuild (REFRESH_FILE) whenever the Mac returns from having no uplink, as on every Wi-Fi
+# switch. That removes the pin and learns the gateway afresh, even when the new network has the
+# same gateway and gives the Mac the same address.
+PINNED_GATEWAY=""
+PINNED_MAC=""
+PIN_WARNED=""
+PIN_CHECK_EVERY=20
+PIN_CHECK_TICKS=0
+
+# arp_mac_for GATEWAY IFACE learned|pinned: reads `arp -n` text and prints the hardware address
+# of the gateway's entry on IFACE: a learned one, or the pinned (permanent) one.
+arp_mac_for() {
+    /usr/bin/awk -v gw="($1)" -v ifc="$2" -v want="$3" '
+        $2 == gw && $3 == "at" && $4 ~ /^[0-9a-fA-F]+(:[0-9a-fA-F]+)+$/ && $5 == "on" && $6 == ifc {
+            permanent = ($0 ~ / permanent /)
+            if ((want == "pinned") == permanent) { print $4; exit }
+        }
+    '
+}
+
+learned_gateway_mac() {
+    local iface="$1" gw="$2" mac
+    mac=$(/usr/sbin/arp -n "$gw" 2>/dev/null | arp_mac_for "$gw" "$iface" learned)
+    # With the pin in place a ping would use the pin and learn nothing.
+    if [ -z "$mac" ] && [ "$PINNED_GATEWAY" != "$gw" ]; then
+        /sbin/ping -c 1 -t 1 -b "$iface" "$gw" >/dev/null 2>&1 || true
+        mac=$(/usr/sbin/arp -n "$gw" 2>/dev/null | arp_mac_for "$gw" "$iface" learned)
+    fi
+    echo "$mac"
+}
+
+unpin_gateway_arp() {
+    [ -n "$PINNED_GATEWAY" ] || return 0
+    local i
+    # Both the pin and the learned entry go: after a switch between two phones' hotspots, both
+    # at 172.20.10.1, a learned entry left over would name the previous phone.
+    for i in 1 2 3; do
+        /usr/sbin/arp -d "$PINNED_GATEWAY" >/dev/null 2>&1 || true
+        /usr/sbin/arp -n "$PINNED_GATEWAY" 2>/dev/null | /usr/bin/grep -q " at " || break
+    done
+    echo "[helper] removed the pin on the gateway's ARP entry ($PINNED_GATEWAY)"
+    PINNED_GATEWAY=""
+    PINNED_MAC=""
+}
+
+# pin_gateway_arp IFACE GATEWAY: pins the gateway at its learned hardware address; nothing to do
+# when it is pinned there already.
+pin_gateway_arp() {
+    local iface="$1" gw="$2" mac pinned
+    [ -n "$iface" ] && [ -n "$gw" ] || return 0
+    mac=$(learned_gateway_mac "$iface" "$gw")
+    if [ -z "$mac" ]; then
+        if [ "$PINNED_GATEWAY" != "$gw" ] && [ "$PIN_WARNED" != "learn $gw" ]; then
+            echo "[helper] could not learn the gateway's hardware address ($gw on $iface); its ARP entry is not pinned"
+            PIN_WARNED="learn $gw"
+        fi
+        return 0
+    fi
+    [ "$PINNED_GATEWAY" = "$gw" ] && [ "$PINNED_MAC" = "$mac" ] && return 0
+    if [ -n "$PINNED_GATEWAY" ]; then
+        echo "[helper] the gateway's hardware address changed ($PINNED_GATEWAY at $PINNED_MAC -> $gw at $mac)"
+    fi
+    unpin_gateway_arp
+    # A pin left by an earlier session makes `arp -s` fail; what counts is the entry after it.
+    /usr/sbin/arp -s "$gw" "$mac" >/dev/null 2>&1 || true
+    pinned=$(/usr/sbin/arp -n "$gw" 2>/dev/null | arp_mac_for "$gw" "$iface" pinned)
+    if [ "$pinned" = "$mac" ]; then
+        PINNED_GATEWAY="$gw"
+        PINNED_MAC="$mac"
+        PIN_WARNED=""
+        echo "[helper] pinned the gateway's ARP entry ($gw at $mac on $iface) so configd's flushes leave the VPS route working"
+    elif [ "$PIN_WARNED" != "pin $gw $mac" ]; then
+        echo "[helper] Warning: could not pin the gateway's ARP entry ($gw at $mac on $iface)"
+        PIN_WARNED="pin $gw $mac"
+    fi
+}
+
+# Every PIN_CHECK_EVERY ticks and after each flush: the pin is still there and still right.
+check_gateway_pin() {
+    if [ -n "$PINNED_GATEWAY" ] && [ -z "$(/usr/sbin/arp -n "$PINNED_GATEWAY" 2>/dev/null | arp_mac_for "$PINNED_GATEWAY" "$IFACE" pinned)" ]; then
+        echo "[helper] the pin on the gateway's ARP entry is gone ($PINNED_GATEWAY); pinning it again"
+        PINNED_GATEWAY=""
+        PINNED_MAC=""
+    fi
+    pin_gateway_arp "$IFACE" "$GATEWAY"
+}
+
 apply_physical_bindings() {
     local mode="${1:-full}"
     local raw_dns
@@ -871,6 +1029,8 @@ cleanup() {
     fi
     CLEANED=1
     echo "[helper] cleaning up..."
+    stop_gateway_watch
+    unpin_gateway_arp
 
     # When hev dies its utun goes with it, and the kernel drops every route bound to that
     # interface. `route ... -interface utunN` then cannot find the interface and falls back to
@@ -1052,6 +1212,10 @@ echo "[helper] VPN active on $UTUN_IF"
 # NET_CHECK_EVERY ticks, every 2 s as before.
 WATCHDOG_TICK=0.5
 NET_CHECK_EVERY=4
+echo "$GATEWAY" > "$GATEWAY_FILE"
+pin_gateway_arp "$IFACE" "$GATEWAY"
+trap 'GATEWAY_FLUSHED=1' USR1
+start_gateway_watch
 NET_CHECK_TICKS=0
 FORCE_NET_REFRESH=0
 NEXT_ROUTE_FOLLOWUP=0
@@ -1075,7 +1239,34 @@ while true; do
         NET_CHECK_TICKS="$NET_CHECK_EVERY"
     fi
 
+    if [ "$GATEWAY_FLUSHED" -eq 1 ]; then
+        GATEWAY_FLUSHED=0
+        # Only when the network is otherwise unchanged (a USB device, a wake on the same
+        # network). A real change, or one still settling, goes through the network check below,
+        # now rather than at its next turn.
+        resolve_physical_network_quick
+        if [ -n "$GATEWAY" ] && [ "$CUR_IFACE" = "$IFACE" ] && [ "$CUR_GATEWAY" = "$GATEWAY" ] && [ "$CUR_ADDR" = "$IFACE_ADDR" ]; then
+            check_gateway_pin
+            if [ "$PINNED_GATEWAY" = "$GATEWAY" ]; then
+                # The flush took only the learned, interface-scoped entry, which comes back by
+                # itself; re-adding the VPS route would open a gap of its own.
+                echo "[helper] the gateway's learned ARP entry on $IFACE was flushed ($GATEWAY); the pin holds"
+            else
+                refresh_gateway_routes
+                echo "[helper] the gateway's ARP entry on $IFACE was flushed ($GATEWAY); added the routes through it again"
+            fi
+        else
+            NET_CHECK_TICKS="$NET_CHECK_EVERY"
+        fi
+    fi
+
     tick_vps_route_followup
+
+    PIN_CHECK_TICKS=$((PIN_CHECK_TICKS + 1))
+    if [ "$PIN_CHECK_TICKS" -ge "$PIN_CHECK_EVERY" ]; then
+        PIN_CHECK_TICKS=0
+        check_gateway_pin
+    fi
 
     NET_CHECK_TICKS=$((NET_CHECK_TICKS + 1))
     if [ "$NET_CHECK_TICKS" -ge "$NET_CHECK_EVERY" ]; then
@@ -1097,6 +1288,12 @@ while true; do
                 NEXT_ROUTE_FOLLOWUP="$ROUTE_FOLLOWUP_DELAY_TICKS"
             fi
             FORCE_NET_REFRESH=0
+            # The pin goes before the VPS route moves, on every rebuild, and is set again below.
+            # Round 16: the Mac's address changed on the same gateway, the pin was kept, and for
+            # 105 s every ssh failed with "Can't assign requested address" through 11 rebuilds,
+            # until the user disconnected. Without a pin, three such changes in round 10 recovered
+            # in 3 to 11 s.
+            unpin_gateway_arp
             # Switch the VPS host route first so SSH packets never loop into utun while bulk routes refresh
             switch_vps_bypass_route "$CUR_IFACE" "$CUR_GATEWAY" "$CUR_GATEWAY6"
             remove_physical_bindings "keep_vps"
@@ -1105,6 +1302,8 @@ while true; do
             GATEWAY="$CUR_GATEWAY"
             GATEWAY6="$CUR_GATEWAY6"
             SERVICE="$CUR_SERVICE"
+            echo "$GATEWAY" > "$GATEWAY_FILE"
+            check_gateway_pin
             apply_physical_bindings "keep_vps"
             if ! verify_full_vpn_routing; then
                 echo "[helper] Retrying network-switch route verification..."
@@ -1121,5 +1320,7 @@ while true; do
         fi
     fi
 
-    sleep "$WATCHDOG_TICK"
+    # In the background so that SIGUSR1 (a gateway flush) ends the wait at once.
+    sleep "$WATCHDOG_TICK" &
+    wait $! 2>/dev/null
 done

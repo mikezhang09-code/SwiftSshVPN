@@ -290,6 +290,151 @@ final class HelperScriptTests: XCTestCase {
         XCTAssertNotNil(script.range(of: "\n    tick_vps_route_followup\n"), "the watchdog loop ticks the follow-up")
     }
 
+    // MARK: - Gateway ARP flush (round 12)
+
+    /// `route -n monitor` text as the Mac printed it in round 12.
+    private static func monitorMessage(type: String, pid: Int, flags: String, address: String) -> String {
+        """
+        got message of size 164 on Sun Dec  6 20:46:07 2026
+        \(type): len 164, pid: \(pid), seq 1461, errno 0, ifscope 14, flags:<\(flags)>
+        locks:  inits:\u{20}
+        sockaddrs: <DST,GATEWAY,IFP,IFA>
+         \(address) index: 14 70.42.d3.79.6f.b1 index: 14 en0:5e.19.c2.a7.de.3 192.168.110.64
+
+        """
+    }
+
+    func testOnlyConfigdFlushingTheGatewaysArpEntryIsReported() throws {
+        // Round 12: configd (pid 351) deleted the gateway's ARP entry each time a USB iPhone came
+        // or went and on wake, and every time connects to the VPS then failed with ENETUNREACH.
+        let flush = Self.monitorMessage(type: "RTM_DELETE: Delete Route", pid: 351,
+                                        flags: "HOST,DONE,WASCLONED,IFSCOPE,CONDEMNED", address: "192.168.110.1")
+        let kernelExpiry = Self.monitorMessage(type: "RTM_DELETE: Delete Route", pid: 0,
+                                               flags: "HOST,DONE,WASCLONED,IFSCOPE", address: "192.168.110.1")
+        let otherHost = Self.monitorMessage(type: "RTM_DELETE: Delete Route", pid: 351,
+                                            flags: "HOST,DONE,WASCLONED,IFSCOPE,CONDEMNED", address: "192.168.110.9")
+        let staticRoute = Self.monitorMessage(type: "RTM_DELETE: Delete Route", pid: 4242,
+                                              flags: "GATEWAY,HOST,DONE,STATIC,CONDEMNED", address: "192.168.110.1")
+        let added = Self.monitorMessage(type: "RTM_ADD: Add Route", pid: 351,
+                                        flags: "UP,HOST,DONE,WASCLONED,IFSCOPE", address: "192.168.110.1")
+        let afterSwitch = Self.monitorMessage(type: "RTM_DELETE: Delete Route", pid: 351,
+                                              flags: "HOST,DONE,WASCLONED,IFSCOPE,CONDEMNED", address: "172.20.10.1")
+        let input = workDir.appendingPathComponent("monitor.txt")
+        try [kernelExpiry, otherHost, staticRoute, added, flush].joined().write(to: input, atomically: true, encoding: .utf8)
+        let second = workDir.appendingPathComponent("monitor2.txt")
+        try [flush, afterSwitch].joined().write(to: second, atomically: true, encoding: .utf8)
+
+        let r = try run("""
+        gwfile="\(workDir.path)/gateway"
+        echo 192.168.110.1 > "$gwfile"
+        echo "first: $(gateway_flush_events "$gwfile" < "\(input.path)" | tr '\n' ' ')"
+        echo 172.20.10.1 > "$gwfile"
+        echo "second: $(gateway_flush_events "$gwfile" < "\(second.path)" | tr '\n' ' ')"
+        """)
+        XCTAssertEqual(r.status, 0, r.output)
+        XCTAssertTrue(r.output.contains("first: flush \n"),
+                      "only configd's delete of the gateway's ARP entry counts: \(r.output)")
+        XCTAssertTrue(r.output.contains("second: flush \n"),
+                      "the gateway is read again at each event, so a network change moves the watch: \(r.output)")
+    }
+
+    func testTheGatewaysLearnedAndPinnedHardwareAddressesAreReadApart() throws {
+        // `arp -n` on the Mac in round 15, with the pin beside the learned, scoped entry.
+        let table = workDir.appendingPathComponent("arp.txt")
+        try """
+        ? (192.168.110.10) at 1:2:3:4:5:6 on en0 ifscope [ethernet]
+        ? (192.168.110.1) at 70:42:d3:79:6f:b1 on en0 permanent [ethernet]
+        ? (192.168.110.1) at 70:42:d3:79:6f:b2 on en0 ifscope [ethernet]
+        ? (192.168.110.1) at 9:9:9:9:9:9 on en12 ifscope [ethernet]
+
+        """.write(to: table, atomically: true, encoding: .utf8)
+        let incomplete = workDir.appendingPathComponent("incomplete.txt")
+        try "? (192.168.110.1) at (incomplete) on en0 ifscope [ethernet]\n"
+            .write(to: incomplete, atomically: true, encoding: .utf8)
+
+        let r = try run("""
+        echo "learned=$(arp_mac_for 192.168.110.1 en0 learned < "\(table.path)")"
+        echo "pinned=$(arp_mac_for 192.168.110.1 en0 pinned < "\(table.path)")"
+        echo "other=$(arp_mac_for 192.168.110.1 en12 learned < "\(table.path)")"
+        echo "none=$(arp_mac_for 192.168.110.1 en12 pinned < "\(table.path)")"
+        echo "incomplete=$(arp_mac_for 192.168.110.1 en0 learned < "\(incomplete.path)")"
+        """)
+        XCTAssertEqual(r.status, 0, r.output)
+        XCTAssertTrue(r.output.contains("learned=70:42:d3:79:6f:b2\n"), r.output)
+        XCTAssertTrue(r.output.contains("pinned=70:42:d3:79:6f:b1\n"), r.output)
+        XCTAssertTrue(r.output.contains("other=9:9:9:9:9:9\n"), "only the named interface counts: \(r.output)")
+        XCTAssertTrue(r.output.contains("none=\n"), r.output)
+        XCTAssertTrue(r.output.contains("incomplete=\n"), "an unresolved entry has no address: \(r.output)")
+    }
+
+    func testTheGatewaysArpEntryIsPinnedWhileConnected() throws {
+        let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
+        let loopStart = try XCTUnwrap(script.range(of: "NEXT_ROUTE_FOLLOWUP=0\nwhile true; do")).lowerBound
+        let setup = String(script[..<loopStart])
+        let body = String(script[loopStart...])
+        XCTAssertTrue(setup.contains("echo \"$GATEWAY\" > \"$GATEWAY_FILE\"\npin_gateway_arp \"$IFACE\" \"$GATEWAY\"\n"),
+                      "pinned before the watchdog starts")
+
+        let cleanup = try XCTUnwrap(script.range(of: "cleanup() {"))
+        XCTAssertTrue(script[cleanup.upperBound...].prefix(250).contains("stop_gateway_watch\n    unpin_gateway_arp\n"),
+                      "the pin goes on disconnect")
+
+        let handler = try XCTUnwrap(body.range(of: #"if [ "$GATEWAY_FLUSHED" -eq 1 ]; then"#)).lowerBound
+        let followup = try XCTUnwrap(body.range(of: "\n    tick_vps_route_followup\n")).lowerBound
+        let flush = String(body[handler..<followup])
+        let check = try XCTUnwrap(flush.range(of: "check_gateway_pin")).lowerBound
+        let pinned = try XCTUnwrap(flush.range(of: #"if [ "$PINNED_GATEWAY" = "$GATEWAY" ]; then"#)).lowerBound
+        let readd = try XCTUnwrap(flush.range(of: "refresh_gateway_routes")).lowerBound
+        XCTAssertTrue(check < pinned && pinned < readd,
+                      "with the pin in place a flush leaves the VPS route alone; without it the routes are re-added")
+
+        XCTAssertTrue(body.contains("if [ \"$PIN_CHECK_TICKS\" -ge \"$PIN_CHECK_EVERY\" ]; then\n        PIN_CHECK_TICKS=0\n        check_gateway_pin\n"),
+                      "checked regularly, so a pin that disappears is set again")
+        XCTAssertTrue(script.contains("PIN_CHECK_EVERY=20\n"))
+
+        let change = try XCTUnwrap(body.range(of: "FORCE_NET_REFRESH=0\n            # The pin goes")).lowerBound
+        let move = try XCTUnwrap(body.range(of: "switch_vps_bypass_route \"$CUR_IFACE\"")).lowerBound
+        let unpin = String(body[change..<move])
+        XCTAssertTrue(unpin.contains("\n            unpin_gateway_arp\n") && !unpin.contains("if ["),
+                      "round 16: the pin goes before the VPS route moves on every rebuild, also when only the Mac's address changed: \(unpin)")
+        XCTAssertTrue(body.contains("echo \"$GATEWAY\" > \"$GATEWAY_FILE\"\n            check_gateway_pin\n"),
+                      "the new gateway is pinned after a network change")
+    }
+
+    func testAGatewayFlushReAddsTheRoutesAtOnceOnlyOnAnUnchangedNetwork() throws {
+        // The main loop is not extracted; check the wiring in its text.
+        let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
+        let loopStart = try XCTUnwrap(script.range(of: "NEXT_ROUTE_FOLLOWUP=0\nwhile true; do")).lowerBound
+        let setup = String(script[..<loopStart])
+        let body = String(script[loopStart...])
+        XCTAssertTrue(setup.contains("trap 'GATEWAY_FLUSHED=1' USR1\nstart_gateway_watch"),
+                      "the signal is trapped before the watcher can send it")
+        XCTAssertTrue(setup.contains(#"echo "$GATEWAY" > "$GATEWAY_FILE""#), "the watcher knows the first gateway")
+        XCTAssertTrue(body.contains(#"echo "$GATEWAY" > "$GATEWAY_FILE""#), "and each new one after a network change")
+        XCTAssertTrue(body.contains("    sleep \"$WATCHDOG_TICK\" &\n    wait $! 2>/dev/null\n"),
+                      "the tick waits in the background so the signal ends it at once")
+
+        let handler = try XCTUnwrap(body.range(of: #"if [ "$GATEWAY_FLUSHED" -eq 1 ]; then"#)).lowerBound
+        let followup = try XCTUnwrap(body.range(of: "\n    tick_vps_route_followup\n")).lowerBound
+        XCTAssertTrue(handler < followup, "the flush is handled first in each turn")
+        let block = String(body[handler..<followup])
+        XCTAssertTrue(block.contains("resolve_physical_network_quick"), block)
+        XCTAssertTrue(block.contains(#"[ "$CUR_IFACE" = "$IFACE" ] && [ "$CUR_GATEWAY" = "$GATEWAY" ] && [ "$CUR_ADDR" = "$IFACE_ADDR" ]"#),
+                      "the fast re-add only when the network is otherwise unchanged")
+        XCTAssertTrue(block.contains("refresh_gateway_routes"), block)
+        XCTAssertTrue(block.contains(#"NET_CHECK_TICKS="$NET_CHECK_EVERY""#), "otherwise the network check runs now")
+        XCTAssertFalse(block.contains("network refresh complete"),
+                       "that line makes the app start fresh workers; a flush must not trigger it")
+
+        let refresh = try XCTUnwrap(script.range(of: "refresh_gateway_routes() {"))
+        let refreshBody = String(script[refresh.upperBound...].prefix(400))
+        XCTAssertTrue(refreshBody.hasPrefix("\n    switch_vps_bypass_route "), "the VPS route, which carries SSH, comes first")
+
+        let cleanup = try XCTUnwrap(script.range(of: "cleanup() {"))
+        XCTAssertTrue(script[cleanup.upperBound...].prefix(200).contains("stop_gateway_watch"),
+                      "cleanup stops the watcher before it changes routes")
+    }
+
     func testWatchdogChecksTheNetworkCheaplyAndReadsServicesOnlyOnAChange() throws {
         // Round 11: the helper's commands cost about 75 ms of CPU a second while idle, mostly
         // networksetup and the per-line greps run every 2 s. The loop text is checked here.

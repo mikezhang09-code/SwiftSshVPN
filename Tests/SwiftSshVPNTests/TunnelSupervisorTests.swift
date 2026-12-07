@@ -575,6 +575,18 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertNil(VPNManager.localNetworkState(path: nil, lastPathChangeAt: nil, attemptStartedAt: start))
     }
 
+    func testOnlyReturningFromNoUplinkAsksForAFreshGatewayPin() {
+        func path(_ interfaces: Set<String>, up: Bool = true) -> NetworkPathSnapshot {
+            NetworkPathSnapshot(isUp: up, interfaces: interfaces, isExpensive: false, isConstrained: false, routeFingerprint: nil)
+        }
+        // With the VPN up the path stays "satisfied" through the utun, so no uplink reads as "up:".
+        XCTAssertTrue(NetworkPathSnapshot.returnedFromNoUplink(from: path([]), to: path(["en0"])))
+        XCTAssertTrue(NetworkPathSnapshot.returnedFromNoUplink(from: path([], up: false), to: path(["en0"])))
+        XCTAssertFalse(NetworkPathSnapshot.returnedFromNoUplink(from: path(["en0"]), to: path([])))
+        XCTAssertFalse(NetworkPathSnapshot.returnedFromNoUplink(from: path(["en0"]), to: path(["en0", "en12"])),
+                       "a USB iPhone beside a working Wi-Fi keeps the pin")
+    }
+
     func testUnreachableNetworkAndMissingSourceAddressAskForARouteRebuild() {
         // Round 10: plugging an iPhone in by USB left every ssh to the VPS failing with
         // "Network is unreachable" while the path looked unchanged; only rebuilding the VPS
