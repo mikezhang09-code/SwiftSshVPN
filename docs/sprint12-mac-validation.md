@@ -2,7 +2,7 @@
 
 Sprint 12 works on N10 of the [execution plan](ssh-vpn-stability-comprehensive-execution-plan.md): the route to the VPS stops working when a USB iPhone is plugged in or unplugged, or on wake, while the default route looks unchanged.
 
-> **Next to run: [Round 17b](#round-17b-what-to-run)**, a short repeat check of Wi-Fi off and on, with the rebuilt app. The "what to run" sections of earlier rounds are kept as a record; they are done.
+> **Nothing left to run before the merge.** The "what to run" sections are kept as a record.
 
 ## Round 12: record the moment the route fails (done)
 
@@ -285,7 +285,7 @@ Expected: after step 3 the log shows `en0 lost its address` and then `pinned the
   - Fix: that check is gone. The app already sees the uplink go and come back: it logged `Path changed (up:)` and then `up:en0` at every Wi-Fi switch in rounds 16b and 17 and at this step, and nothing at the USB steps. It now asks the helper for a rebuild, and so a fresh pin, when the uplink comes back.
 - **Cleanup: one FAIL.** A host route for the VPS was left. The report did not say which, so its cause is open: the helper's own route, or one made by the Tailscale exit node, whose egress is the VPS's address. `cleanup` now prints the route.
 
-## Round 17b: what to run
+## Round 17b: what to run (done)
 
 1. Rebuild and reconnect as before, on home Wi-Fi.
 2. Without disconnecting the VPN, turn Wi-Fi off, wait 10 s and turn it on. Let the Mac rejoin home Wi-Fi and wait a minute.
@@ -293,6 +293,18 @@ Expected: after step 3 the log shows `en0 lost its address` and then `pinned the
 4. Upload the support bundle, `logs/disconnects.log` and the cleanup report to `test_results/round17b/`.
 
 Expected: `Asked the helper to rebuild bypass routes (the uplink came back)`, then `removed the pin` and `pinned the gateway's ARP entry`. Cleanup passes, or prints the route that is left.
+
+## Round 17b findings
+
+2026-12-07 13:06 to 13:11, build `9e331eb`, home Wi-Fi. The log shows Wi-Fi going and coming back twice.
+
+| Uplink gone | Back | Mac's address | Fresh pin | VPN back |
+|---|---|---|---|---|
+| 13:07:17 | 13:07:45 | .190 to .64, same gateway (the case that failed for 105 s in round 16) | 13:07:46 | 13:08:00, 15 s after the uplink |
+| 13:08:46 | 13:09:25 | .64 both times, same gateway (the case the helper cannot see by itself) | 13:09:26 | 13:09:33, 8 s after the uplink |
+
+- Both times the log shows `the uplink came back`, `removed the pin` and `pinned the gateway's ARP entry`.
+- Cleanup, 29 s after disconnecting: 8 passed, 0 failed. The VPS route left in round 17 did not come back. That report was taken 7 s after disconnecting, and the route was gone when checked later. What made it was not found.
 
 ## Results
 
@@ -306,4 +318,4 @@ Expected: `Asked the helper to rebuild bypass routes (the uplink came back)`, th
 | 2026-12-07 | `e0d3acb` | Round 16: downloads with the helper pinning the gateway | Fail, stopped | A new address on the same gateway left ssh failing for 105 s, as the pin was kept. Downloads through USB steps not shown. |
 | 2026-12-07 | `6ae8bab` | Round 16b: USB steps and hotspot switches with the pin reset on every rebuild | Pass | 4 of 4 downloads survived the USB steps; hotspot switches recovered in 4.6 and 6.2 s. |
 | 2026-12-07 | `a275a7d` | Round 17: Wi-Fi off and on, same network | Partly | Recovered in 12 s, but without a fresh pin: the address check did not fire. A VPS host route was left after disconnect. |
-| | (this branch) | Round 17b: Wi-Fi off and on, and cleanup | Not yet run | |
+| 2026-12-07 | `9e331eb` | Round 17b: Wi-Fi off and on, and cleanup | Pass | Fresh pin both times; the VPN was back 15 s and 8 s after the uplink. Cleanup 8 of 8. |
