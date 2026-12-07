@@ -2,7 +2,7 @@
 
 Sprint 12 works on N10 of the [execution plan](ssh-vpn-stability-comprehensive-execution-plan.md): the route to the VPS stops working when a USB iPhone is plugged in or unplugged, or on wake, while the default route looks unchanged.
 
-> **Next to run: [Round 15](#round-15-does-a-pinned-arp-entry-survive-configds-flush)**, `Scripts/mac-validate.sh arpflush 0 180 static`. The "what to run" sections of earlier rounds are kept as a record; they are done.
+> **Next to run: [Round 15](#round-15-does-a-pinned-arp-entry-survive-configds-flush)**, `Scripts/mac-validate.sh arpflush 0 300 static`. The "what to run" sections of earlier rounds are kept as a record; they are done.
 
 ## Round 12: record the moment the route fails (done)
 
@@ -148,10 +148,10 @@ The user also noted that 20 s was too short to unplug before the watch saw it; t
 
 configd deletes cloned (learned) ARP entries. A static entry set with `arp -s` is not cloned, so it may survive. If it does, the helper can pin the gateway's entry while connected, and no send ever fails.
 
-`Scripts/mac-validate.sh arpflush 0 180 static`:
+`Scripts/mac-validate.sh arpflush 0 300 static`:
 - reads the gateway's hardware address and pins it with `arp -s`;
 - skips the `arp -d` rounds;
-- probes every 20 ms for 180 s and prints the gateway's ARP entry and the interface list whenever they change;
+- probes every 20 ms for 300 s and prints the gateway's ARP entry and the interface list whenever they change;
 - removes the pin at the end.
 
 Setting and removing the pin each cause one blip of about 50 ms, so the VPN may reconnect once at the start and once at the end. That is expected.
@@ -159,7 +159,7 @@ Setting and removing the pin each cause one blip of about 50 ms, so the VPN may 
 Steps:
 1. `git pull` on `sprint12/vps-route`. No rebuild.
 2. Connect in Full VPN mode on home Wi-Fi.
-3. Run `Scripts/mac-validate.sh arpflush 0 180 static`. When it says so, plug the USB iPhone in, wait 30 s, unplug it, wait 30 s, and repeat once. Note the times.
+3. Run `Scripts/mac-validate.sh arpflush 0 300 static`. When it says so, plug the USB iPhone in, unplug it a minute later, plug it in a minute after that and unplug it a minute later again: change something each time the menu bar clock turns a minute. Note the times.
 4. Disconnect, run `Scripts/mac-validate.sh cleanup`, and upload the arpflush report and `logs/disconnects.log` to `test_results/round15/`.
 
 What decides the fix:

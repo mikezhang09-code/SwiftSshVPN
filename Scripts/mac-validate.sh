@@ -1303,7 +1303,7 @@ for r in range(1, rounds + 1):
     time.sleep(2)
 
 if not stop and watch > 0:
-    print("\nINFO  now plug a USB iPhone in, wait 30 s, unplug it, wait 30 s; repeat once. %d s, Ctrl-C ends it." % watch)
+    print("\nINFO  now plug a USB iPhone in; a minute later unplug it; repeat once, a minute apart. %d s, Ctrl-C ends it." % watch)
     w = watch_window(watch, time.time(), "watch")
     print("\nDuring the watch (failures per probe):")
     for k in keys:
