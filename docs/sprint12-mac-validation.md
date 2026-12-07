@@ -171,4 +171,5 @@ What decides the fix:
 | 2026-12-06 | `29c8636` | Round 12: routewatch through USB plug, unplug and sleep | Cause found | All 7 failures followed configd flushing the gateway's ARP entry; `route get` showed the VPS route unchanged throughout; deleting and re-adding the route fixed each one. |
 | 2026-12-06 | `ace62f5` | Round 13: downloads through USB plug, unplug and sleep | Fail | The watcher re-added the VPS route 83 to 728 ms after each flush; workers carrying a download died in that window 5 times out of 7, and every download was reset. |
 | 2026-12-06 | `ace62f5` | Round 14: arpflush, which route survives a flush | None does | All forms, and the gateway itself, failed together: 48 to 51 ms after `arp -d`, 126 to 127 ms after the real flush. |
+| 2026-12-07 | `ace62f5` | Round 14b: arpflush 5 120 again (run without `static`) | Same as 14 | `arp -d`: 46 to 72 ms. Two USB plugs and unplugs: four flushes, 78 to 241 ms each. Ended with `mac: unbound variable` from the exit trap; fixed, as the trap would otherwise not have removed a pin. |
 | | (this branch) | Round 15: arpflush static, does a pinned entry survive | Not yet run | |

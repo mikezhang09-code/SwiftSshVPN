@@ -1128,6 +1128,8 @@ PY
 # Writes a report on the Desktop.
 cmd_arpflush() {
     local rounds="${1:-5}" watch="${2:-120}" mode="${3:-}" mac=""
+    # Global, not local: the EXIT trap runs after this function has returned.
+    ARPFLUSH_PINNED=""
     need_sudo
     need_vpn
     if ! command -v python3 >/dev/null 2>&1; then
@@ -1151,11 +1153,12 @@ cmd_arpflush() {
             echo "arp -s $GATEWAY $mac failed"
             exit 1
         fi
+        ARPFLUSH_PINNED="$GATEWAY"
         info "pinned the gateway: $(/usr/sbin/arp -n "$GATEWAY" 2>&1)"
     fi
     sudo -n /sbin/route -n add -host 203.0.113.10 "$GATEWAY" >/dev/null 2>&1
     sudo -n /sbin/route -n add -ifscope "$PHYS" -host 203.0.113.11 "$GATEWAY" >/dev/null 2>&1
-    trap 'sudo -n /sbin/route -n delete -host 203.0.113.10 >/dev/null 2>&1; sudo -n /sbin/route -n delete -ifscope "$PHYS" -host 203.0.113.11 >/dev/null 2>&1; [ -n "$mac" ] && sudo -n /usr/sbin/arp -d "$GATEWAY" >/dev/null 2>&1' EXIT
+    trap 'sudo -n /sbin/route -n delete -host 203.0.113.10 >/dev/null 2>&1; sudo -n /sbin/route -n delete -ifscope "$PHYS" -host 203.0.113.11 >/dev/null 2>&1; if [ -n "${ARPFLUSH_PINNED:-}" ]; then sudo -n /usr/sbin/arp -d "$ARPFLUSH_PINNED" >/dev/null 2>&1; echo "INFO  removed the pin: $(/usr/sbin/arp -n "$ARPFLUSH_PINNED" 2>&1)"; fi' EXIT
     info "host-via-gw:  $(/sbin/route -n get 203.0.113.10 2>&1 | awk '/interface:|gateway:|flags:/{printf "%s ", $0}')"
     info "host-ifscope: $(/sbin/route -n get -ifscope "$PHYS" 203.0.113.11 2>&1 | awk '/interface:|gateway:|flags:/{printf "%s ", $0}')"
     info "$rounds rounds of deleting the gateway's ARP entry, then $watch s to plug a USB iPhone in and out (Ctrl-C ends the watch)"
