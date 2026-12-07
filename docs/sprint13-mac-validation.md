@@ -2,7 +2,7 @@
 
 Sprint 13 works on N11 of the [execution plan](ssh-vpn-stability-comprehensive-execution-plan.md): check every release gate against evidence, and fix what the check turned up.
 
-> **Next to run: round 18**, below.
+> **Next to run: round 18b**, below. Round 18 found a new fault, so the app has to be built again.
 
 ## What the review found
 
@@ -23,7 +23,7 @@ Sprint 13 works on N11 of the [execution plan](ssh-vpn-stability-comprehensive-e
 
 **5. hev is now stopped before Tailscale is restored.** The daemon kills the script 3.5 s after asking it to stop, and one Tailscale command can take 4 s. A hev left running would have kept its utun. Not seen on the Mac.
 
-## Round 18: what to run
+## Round 18: what to run (partly done)
 
 Any order, on different days if that is easier. Each `mac-validate.sh` command saves its report on the Desktop.
 
@@ -52,7 +52,57 @@ Expected:
 - **Step 6:** the download continues, or is cut and the VPN is back within seconds.
 - **Soak:** every outage is at a switch or a wake and lasts one sample.
 
+## Round 18 findings
+
+2026-12-07 16:55 to 18:09, build `cdee7f7`, from `disconnects.log` and a support bundle exported while the soak was still running. The upload, cleanup and soak reports are not in yet.
+
+**Switches with the iPhone plugged in:**
+
+| Switch | To | VPN back | Notes |
+|---|---|---|---|
+| 16:57:29 | hotspot | 5 s | |
+| 16:59:06 | home | 39 s | Two attempts to start ssh timed out on home Wi-Fi |
+| 17:01:06 | hotspot | 8 s | |
+| 17:03:23 | home | **not before the next switch** | The helper stood still for 105 s (below) |
+| 17:05:11 | hotspot | 6 s | |
+| 17:08:24 | home | 12 s | Kept the tunnel: `checking again in 2 s` |
+
+- **Finding 1's fix works.** The moment that ended the VPN in round 15 came 3 times (17:08:27, 17:26:16 and 17:41:42). Each time the helper kept the tunnel, and its next check passed.
+- **Finding 2's fix works in those retries.** The second read of "iPhone USB" still logged `orig_dns=Empty`.
+
+**New fault: the helper stood still for 105 s.** At 17:03:25 it deleted the bypass routes, and its next line, pinning the new gateway, came at 17:05:10, as the Mac left that network. Meanwhile every ssh failed with `Can't assign requested address`, and 12 requests from the app for a rebuild went unanswered. Every rebuild in rounds 16b to 17b took 2 s at most.
+- Between those two lines it restores the DNS servers (`networksetup`), flushes the DNS cache (`dscacheutil`, `killall`) and pings the gateway. The log does not say which one hung.
+- A second gap in the same place, 12 s at 17:26:17, was during a sleep and proves nothing.
+- Fix: each of these commands now has a limit of 2 or 5 s. One that is given up on, or takes 3 s or more, is named in the log. A switch from one Wi-Fi network to another no longer restores the DNS servers only to set them again.
+
+**The download on home Wi-Fi (17:25 to 17:29) failed because of the network, as far as the log shows.**
+- The Mac slept at about 17:26:10 and woke at 17:27:00. The download was reset at 17:26:40, when the workers on the old path were retired.
+- One worker was running from 17:26:40 and two from 17:28:03 and again from 17:28:49, but streams through them took so long to open that DNS ran into its 5 s limit, and curl reported `Could not resolve host`. At 17:29:39 the app's own check passed, 9 s after it started.
+- The same timeouts were there before the sleep (17:24:21, 17:25:57), and on another Wi-Fi (gateway 192.168.71.1) with `main`'s build and another VPS (15:06 to 15:08). On the hotspot, ssh started in 1 to 2 s each time.
+- So this does not show how a wake behaves on a working network. Round 18b repeats it on the hotspot.
+
+**`idletcp` was not tested:** the script could not be told which key to use. It now takes a key file.
+
+## Round 18b: what to run
+
+After the soak and its cleanup have finished:
+
+1. Disconnect and quit SwiftSshVPN, then `git pull`, `./build-app.sh` and `open build/SwiftSshVPN.app`. The first connect asks for the admin password.
+2. Repeat the Wi-Fi switches with the iPhone plugged in: hotspot and back to home, 3 times, two minutes apart. If the VPN is not back a minute after a switch, wait the full two minutes and note the time.
+3. On the hotspot, start a download, sleep the Mac for a minute, wake it, and join the hotspot again if the Mac picked home Wi-Fi.
+   ```
+   date +%T; curl --fail -o /dev/null --max-time 300 'https://sin-speed.hetzner.com/1GB.bin'; date +%T
+   ```
+   Once the Mac is on the hotspot again, run it once more for a few seconds and note when it works.
+4. `Scripts/mac-validate.sh idletcp user@host 35 ~/.ssh/KEY`, on the hotspot.
+5. Export the support bundle, disconnect, wait 10 s, run `Scripts/mac-validate.sh cleanup`, and upload everything to `test_results/round18b/`.
+
+Expected: every switch recovers by itself. `gave up on a command` or `a command took` in the log names what hung in round 18.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
 |---|---|---|---|---|
+| 2026-12-07 | `cdee7f7` | Round 18: 6 Wi-Fi switches with a USB iPhone | Failed once | 5 recovered in 5 to 39 s; at 17:03 the helper stood still for 105 s. The tunnel was kept 3 times where round 15 lost it. |
+| 2026-12-07 | `cdee7f7` | Round 18: wake during a download, home Wi-Fi | Inconclusive | The network was too slow before the sleep too. |
+| 2026-12-07 | `cdee7f7` | Round 18: idletcp | Not tested | Login failed: the script could not be given the key. |

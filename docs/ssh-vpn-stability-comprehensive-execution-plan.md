@@ -201,16 +201,19 @@ The UDP gateway's `sendRawFrame` has no queue limit. The SOCKS UDP receive loop 
 
 ### N11 — P1: Release gates
 
-**Implemented on `sprint13/release-gates` ([sprint13-mac-validation.md](sprint13-mac-validation.md)); Mac round 18 to run.** The review of the release gates against tests and Mac results found:
+**Implemented on `sprint13/release-gates` ([sprint13-mac-validation.md](sprint13-mac-validation.md)); round 18 found one more fault, and round 18b is to run.** The review of the release gates against tests and Mac results found:
 - A route check that failed twice within 0.25 s during a network change ended the whole VPN (round 15). The helper now waits up to 16 s while only the VPS route is wrong.
 - The helper could take its own DNS servers for the original ones. They are now kept in a journal until restored.
 - The 30-minute idle gate could not pass with the 10-minute default, now 60 minutes.
+- Round 18: a system command hung during a Wi-Fi switch and held the helper for 105 s. Those commands now have a time limit.
 
 Still open:
 - **A helper failure while ssh is down still disconnects with an error** (A4.4, not done in Sprint 1). Finding 1 was one way to reach it; a hev crash during a reconnect is another.
 - **A Mac on one iPhone by USB and by its hotspot at once**, with USB as the first service, has the same gateway address on two interfaces. The VPS route may then never match the default route, and the helper gives up after 16 s.
 
-**Done when:** round 18 passes and the open gates below are ticked or explicitly waived.
+- **On a very slow uplink, DNS fails before the tunnel does** (round 18, home Wi-Fi): opening a stream takes longer than the 5 s limit, so names that resolved minutes earlier fail. Answering from expired cache entries when the resolvers do not reply (RFC 8767) would help. Not started.
+
+**Done when:** round 18b passes and the open gates below are ticked or explicitly waived.
 
 ### Defer
 

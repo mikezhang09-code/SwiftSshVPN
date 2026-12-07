@@ -411,6 +411,58 @@ final class HelperScriptTests: XCTestCase {
         XCTAssertTrue(r.output.hasSuffix("usb=Empty journal=none\n"), r.output)
     }
 
+    func testASwitchWithinOneServiceLeavesItsDnsServersInPlace() throws {
+        let r = try run(Self.dnsSetup + """
+        remove_bypass_cidrs() { :; }
+        flush_dns_cache() { :; }
+        IFACE=""; GATEWAY=""; GATEWAY6=""; VPS_IP=203.0.113.9
+        IFSCOPE_ROUTES_ADDED=0; IFSCOPE6_ROUTES_ADDED=0; BYPASS_ADDED=0; BYPASS6_ADDED=0
+        connect Wi-Fi; SERVICE=Wi-Fi; DNS_CHANGED=1; HAS_ORIG_DNS=1
+        CUR_SERVICE=Wi-Fi; remove_physical_bindings keep_vps
+        echo "same=$(dns Wi-Fi) changed=$DNS_CHANGED"
+        CUR_SERVICE="iPhone USB"; remove_physical_bindings keep_vps
+        echo "other=$(dns Wi-Fi) changed=$DNS_CHANGED"
+        connect Wi-Fi; DNS_CHANGED=1
+        CUR_SERVICE=Wi-Fi; remove_physical_bindings
+        echo "disconnect=$(dns Wi-Fi) changed=$DNS_CHANGED journal=$(journal)"
+        """)
+        XCTAssertEqual(r.output, """
+        same=1.1.1.1 8.8.8.8 changed=1
+        other=Empty changed=0
+        disconnect=Empty changed=0 journal=none
+
+        """)
+    }
+
+    // MARK: - Commands that hang (round 18)
+
+    func testAHangingCommandIsGivenUpAndNamed() throws {
+        // Round 18: one command hung during a Wi-Fi switch and held the helper for 105 s.
+        let started = Date()
+        let r = try run("""
+        bounded 5 echo quick; echo "rc=$?"
+        bounded 5 sh -c 'exit 3'; echo "rc=$?"
+        bounded 1 sleep 30; echo "rc=$?"
+        out="$(bounded 1 sleep 31)"; echo "captured=[$out] rc=$?"
+        """)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 15, r.output)
+        XCTAssertTrue(r.output.contains("quick\nrc=0\nrc=3\n"), r.output)
+        XCTAssertTrue(r.output.contains("Warning: gave up on a command after 1 s: sleep 30\n"), r.output)
+        XCTAssertTrue(r.output.contains("rc=124\n"), r.output)
+        XCTAssertTrue(r.output.contains("captured=[] rc=124\n"), "the warning goes to the log, not the result: \(r.output)")
+    }
+
+    func testCommandsOfANetworkSwitchAreBounded() throws {
+        let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
+        for line in script.components(separatedBy: "\n") where !line.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
+            for command in ["/usr/bin/dscacheutil ", "/usr/bin/killall ", "/sbin/ping ", "networksetup -list", "\"$NETWORKSETUP\" "]
+            where line.contains(command) {
+                XCTAssertTrue(line.contains("bounded "), line)
+            }
+        }
+        XCTAssertTrue(script.contains("/sbin/ping -n "), "no name lookups")
+    }
+
     func testDnsIsReadAndRestoredThroughTheJournal() throws {
         let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
         XCTAssertTrue(script.contains("load_tailscale_journal\nrestore_leftover_dns\n\nresolve_physical_network\n"),

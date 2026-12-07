@@ -65,6 +65,37 @@ CUR_GATEWAY=""
 CUR_GATEWAY6=""
 CUR_SERVICE=""
 
+# bounded SECS COMMAND...: runs the command with its stderr dropped, and gives up on it after
+# SECS. Round 18 on the Mac: during a Wi-Fi switch the helper stood still for 105 s between
+# deleting the bypass routes and pinning the new gateway. ssh failed with EADDRNOTAVAIL all that
+# time, and the app's requests for a rebuild went unanswered. The log could not tell which of the
+# commands in between hung, so each that talks to a system service is bounded, and named here
+# when it is slow.
+bounded() {
+    local secs="$1" pid start="$SECONDS" ticks=0
+    shift
+    "$@" 2>/dev/null &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ $((SECONDS - start)) -gt "$secs" ]; then
+            # Not waited for: a process stuck in the kernel would hold the helper here again.
+            kill -KILL "$pid" 2>/dev/null
+            disown "$pid" 2>/dev/null
+            echo "[helper] Warning: gave up on a command after $secs s: $*" >&2
+            return 124
+        fi
+        ticks=$((ticks + 1))
+        if [ "$ticks" -lt 20 ]; then sleep 0.02; else sleep 0.1; fi
+    done
+    [ $((SECONDS - start)) -lt 3 ] || echo "[helper] a command took $((SECONDS - start)) s: $*" >&2
+    wait "$pid" 2>/dev/null
+}
+
+flush_dns_cache() {
+    bounded 2 /usr/bin/dscacheutil -flushcache >/dev/null || true
+    bounded 2 /usr/bin/killall -HUP mDNSResponder >/dev/null || true
+}
+
 resolve_physical_network() {
     local default_info gw ifc phys_pair d6_info gw6 ifc6 svc candidate line
 
@@ -86,7 +117,7 @@ resolve_physical_network() {
     CUR_GATEWAY="${gw:-}"
     CUR_ADDR=""
     if [ -n "$CUR_IFACE" ]; then
-        CUR_ADDR="$(/usr/sbin/ipconfig getifaddr "$CUR_IFACE" 2>/dev/null || true)"
+        CUR_ADDR="$(bounded 2 /usr/sbin/ipconfig getifaddr "$CUR_IFACE" || true)"
     fi
     CUR_GATEWAY6=""
     CUR_SERVICE=""
@@ -109,7 +140,10 @@ resolve_physical_network() {
                 svc="$candidate"
                 break
             fi
-        done < <(/usr/sbin/networksetup -listnetworkserviceorder 2>/dev/null)
+        done < <(bounded 5 /usr/sbin/networksetup -listnetworkserviceorder)
+        # No answer in time: the same interface still belongs to the same service. Without a
+        # service the original DNS servers would come back while the tunnel is up.
+        [ -z "$svc" ] && [ "$CUR_IFACE" = "$IFACE" ] && svc="$SERVICE"
         CUR_SERVICE="$svc"
     fi
 }
@@ -352,8 +386,7 @@ restore_tailscale_magicdns() {
     fi
     if run_tailscale set --accept-dns=true >/dev/null; then
         TAILSCALE_DNS_MANAGED=0
-        /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
-        /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+        flush_dns_cache
         clear_tailscale_state_if_idle
         echo "[helper] Restored Tailscale MagicDNS (--accept-dns=true)"
     else
@@ -605,7 +638,7 @@ learned_gateway_mac() {
     mac=$(/usr/sbin/arp -n "$gw" 2>/dev/null | arp_mac_for "$gw" "$iface" learned)
     # With the pin in place a ping would use the pin and learn nothing.
     if [ -z "$mac" ] && [ "$PINNED_GATEWAY" != "$gw" ]; then
-        /sbin/ping -c 1 -t 1 -b "$iface" "$gw" >/dev/null 2>&1 || true
+        bounded 2 /sbin/ping -n -c 1 -t 1 -b "$iface" "$gw" >/dev/null || true
         mac=$(/usr/sbin/arp -n "$gw" 2>/dev/null | arp_mac_for "$gw" "$iface" learned)
     fi
     echo "$mac"
@@ -680,7 +713,7 @@ NETWORKSETUP="${NETWORKSETUP:-/usr/sbin/networksetup}"
 # Fails when the service does not exist.
 read_service_dns() {
     local raw
-    raw="$("$NETWORKSETUP" -getdnsservers "$1" 2>/dev/null)" || return 1
+    raw="$(bounded 5 "$NETWORKSETUP" -getdnsservers "$1")" || return 1
     case "$raw" in
         *"There aren't any DNS Servers"*) echo "Empty"; return 0 ;;
     esac
@@ -735,7 +768,7 @@ remember_original_dns() {
 # restore_service_dns SERVICE ORIGINAL: the saved line goes only once the servers read back right.
 restore_service_dns() {
     # shellcheck disable=SC2086
-    "$NETWORKSETUP" -setdnsservers "$1" $2 >/dev/null 2>&1 || true
+    bounded 5 "$NETWORKSETUP" -setdnsservers "$1" $2 >/dev/null || true
     if [ "$(read_service_dns "$1")" = "$2" ]; then
         dns_journal_write "$1" || true
         return 0
@@ -763,13 +796,18 @@ restore_leftover_dns() {
 }
 
 apply_physical_bindings() {
-    local mode="${1:-full}"
+    local mode="${1:-full}" dns_result
 
-    ORIG_DNS=""
-    HAS_ORIG_DNS=0
-    if [ -n "$SERVICE" ]; then
-        remember_original_dns "$SERVICE"
-        HAS_ORIG_DNS=1
+    # DNS_CHANGED=1 here means this service still has our servers from an earlier call in this
+    # run (a switch between two Wi-Fi networks, or the retry after a failed route check), so the
+    # original is known.
+    if [ "$DNS_CHANGED" -eq 0 ]; then
+        ORIG_DNS=""
+        HAS_ORIG_DNS=0
+        if [ -n "$SERVICE" ]; then
+            remember_original_dns "$SERVICE"
+            HAS_ORIG_DNS=1
+        fi
     fi
 
     echo "[helper] iface=$IFACE gateway=${GATEWAY:-none} service=${SERVICE:-none} orig_dns=${ORIG_DNS:-none}"
@@ -829,13 +867,16 @@ apply_physical_bindings() {
 
     if [ -n "$SERVICE" ]; then
         # shellcheck disable=SC2086
-        if "$NETWORKSETUP" -setdnsservers "$SERVICE" $DNS_SERVERS >/dev/null 2>&1; then
+        bounded 5 "$NETWORKSETUP" -setdnsservers "$SERVICE" $DNS_SERVERS >/dev/null
+        dns_result=$?
+        # One that was given up on (124) may have taken effect, so it is restored later too.
+        if [ "$dns_result" -eq 0 ] || [ "$dns_result" -eq 124 ]; then
             DNS_CHANGED=1
-        else
+        fi
+        if [ "$dns_result" -ne 0 ]; then
             echo "[helper] Warning: failed to set DNS servers ($DNS_SERVERS) on service $SERVICE"
         fi
-        /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
-        /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+        flush_dns_cache
     fi
 
     apply_bypass_cidrs
@@ -1117,11 +1158,12 @@ remove_physical_bindings() {
         fi
     fi
 
-    if [ "$DNS_CHANGED" -eq 1 ] && [ "$HAS_ORIG_DNS" -eq 1 ] && [ -n "$SERVICE" ]; then
+    # On a switch within one service (Wi-Fi to Wi-Fi) the servers stay as they are.
+    if [ "$DNS_CHANGED" -eq 1 ] && [ "$HAS_ORIG_DNS" -eq 1 ] && [ -n "$SERVICE" ] && \
+       ! { [ "$mode" = "keep_vps" ] && [ "$SERVICE" = "$CUR_SERVICE" ]; }; then
         restore_service_dns "$SERVICE" "$ORIG_DNS" || true
         DNS_CHANGED=0
-        /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
-        /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+        flush_dns_cache
     fi
 }
 
