@@ -22,7 +22,7 @@ Not in this version: deleting, renaming, editing, synchronizing, drag and drop, 
 
 ## Round 19: steps on the Mac
 
-Run this after PR #20 is merged and this branch is updated. Rebuild and open the app:
+About 30 minutes, on the hotspot unless a step says otherwise. Uploads there ran at about 0.4 MB/s in round 18, so the large file is 100 MB. Quit the app, then rebuild and open it:
 
 ```bash
 git fetch && git switch sprint14/file-transfer && git pull
@@ -31,18 +31,18 @@ git fetch && git switch sprint14/file-transfer && git pull
 
 macOS may ask for access to Desktop, Documents or Downloads when you first open them. Allow it.
 
-Make a test file and folder:
+Make a test file and folder on the Mac, and `mkdir -p ~/ft-test` on the VPS:
 
 ```bash
-mkdir -p ~/ft-test/文件夹/sub && cd ~/ft-test
-dd if=/dev/urandom of=big.bin bs=1m count=300
+mkdir -p ~/ft-back ~/ft-test/文件夹/sub && cd ~/ft-test
+dd if=/dev/urandom of=big.bin bs=1m count=100
 for i in $(seq 200); do echo $i > 文件夹/sub/$i.txt; done
 ```
 
-1. **Both directions.** Connect the VPN, open the SSH window, press **Files**. Copy `文件夹` to the VPS, then back to another folder on the Mac. Expected: 200 files each way, names intact.
+1. **Both directions.** Connect the VPN, open the SSH window, press **Files**. Open `ft-test` on both sides. Copy `文件夹` to the VPS, then back to another folder on the Mac (`~/ft-back`). Expected: 200 files each way, names intact.
 2. **Browsing during a transfer.** Copy `big.bin` to the VPS. Meanwhile open folders on both sides and a web page. Note the speed shown and whether the page loads.
-3. **Network switch.** Start `big.bin` again (choose Replace) and switch from the hotspot to home Wi-Fi midway. Expected: "Connection lost. Reconnecting…", then it goes on from about the same percentage.
-4. **Check the copy.** `shasum -a 256 ~/ft-test/big.bin` on the Mac and `sha256sum big.bin` on the VPS give the same value.
+3. **Network switch.** Start `big.bin` again (choose Replace) and switch from the hotspot to home Wi-Fi midway. Expected: "Connection lost. Reconnecting…", then it goes on from about the same percentage. Once it does, switch back to the hotspot, where the rest is faster; it should go on again.
+4. **Check the copy.** `shasum -a 256 ~/ft-test/big.bin` on the Mac and `sha256sum ~/ft-test/big.bin` on the VPS give the same value. Then copy it back to `~/ft-back` and check that copy too.
 5. **Cancel.** Start `big.bin` with Keep Both and cancel midway. `ls -A` in that folder on the VPS shows no `.swiftsshvpn-` file.
 6. **Same names.** Copy `文件夹` again. Expected: one question that lists all 200 files. Try Skip for all.
 7. **VPN off.** Disconnect the VPN, open **Files** and copy one small file.
