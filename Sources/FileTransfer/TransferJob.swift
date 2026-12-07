@@ -1,0 +1,492 @@
+import Foundation
+
+public enum TransferDirection: Sendable {
+    case upload
+    case download
+}
+
+public struct TransferProgress: Sendable, Equatable {
+    public enum Phase: Sendable, Equatable {
+        case connecting
+        case scanning
+        case copying
+        /// The connection was lost and the job is trying to get a new one.
+        case reconnecting
+    }
+
+    public var phase: Phase = .connecting
+    public var filesTotal = 0
+    public var filesDone = 0
+    public var bytesTotal: UInt64 = 0
+    /// Includes what an earlier attempt had already copied.
+    public var bytesDone: UInt64 = 0
+    /// What this job sent or received itself; the basis for the speed.
+    public var bytesMoved: UInt64 = 0
+    public var currentName = ""
+
+    public init() {}
+}
+
+public struct TransferSummary: Sendable, Equatable {
+    public var copied = 0
+    public var skipped = 0
+    public var problems: [TransferProblem] = []
+
+    public init() {}
+}
+
+public struct TransferSettings: Sendable {
+    /// Waits between attempts to reconnect. The last one repeats.
+    public var reconnectDelays: [TimeInterval] = [1, 2, 4, 8, 15]
+    /// How long to keep trying before the job stops and has to be resumed by hand.
+    public var reconnectLimit: TimeInterval = 300
+    /// Every server accepts this much in one request.
+    var chunkBytes = 32 * 1024
+    /// How much of one file may be in flight. OpenSSH's own channel window is the same size.
+    var windowBytes: UInt64 = 2 * 1024 * 1024
+    var filesAtOnce = 6
+
+    public init() {}
+}
+
+/// Copies files and folders between this Mac and the server.
+///
+/// Each file is written under a temporary name and renamed when it is complete, so a file with
+/// its final name is never half copied. When the connection is lost, the job reconnects and
+/// continues inside the file it was copying. The temporary name depends on the source file, its
+/// size and its time, so a later job for the same unchanged file continues from it as well.
+public final class TransferJob: @unchecked Sendable {
+    public typealias Connect = @Sendable () async throws -> SftpConnection
+    /// Returns nil to cancel the transfer.
+    public typealias ResolveConflicts = @Sendable ([TransferConflict]) async -> [Int: ConflictChoice]?
+
+    public let direction: TransferDirection
+    private let sources: [TransferPath]
+    private let destination: TransferPath
+    private let serverName: String
+    private let settings: TransferSettings
+    private let connect: Connect
+    private let resolveConflicts: ResolveConflicts
+    private let onProgress: @Sendable (TransferProgress) -> Void
+
+    private enum Outcome { case waiting, copied, failed }
+
+    private let lock = NSLock()
+    private var progress = TransferProgress()
+    private var lastReport = Date.distantPast
+    private var connection: SftpConnection?
+    private var hasConnected = false
+    private var plan: TransferPlan?
+    private var outcomes: [Outcome] = []
+    private var fileBytes: [UInt64] = []
+    private var problems: [TransferProblem] = []
+    private var finishedFolders: Set<TransferPath> = []
+    private var failedFolders: Set<TransferPath> = []
+    /// Files whose rename was requested. If the answer was lost, the file may be in place.
+    private var renameRequested: Set<Int> = []
+    private var partialFiles: Set<TransferPath> = []
+
+    /// `serverName` tells servers apart, so that a partial file is only continued from the
+    /// server it came from.
+    public init(
+        direction: TransferDirection,
+        sources: [TransferPath],
+        destination: TransferPath,
+        serverName: String,
+        settings: TransferSettings = TransferSettings(),
+        connect: @escaping Connect,
+        resolveConflicts: @escaping ResolveConflicts,
+        onProgress: @escaping @Sendable (TransferProgress) -> Void
+    ) {
+        self.direction = direction
+        self.sources = sources
+        self.destination = destination
+        self.serverName = serverName
+        self.settings = settings
+        self.connect = connect
+        self.resolveConflicts = resolveConflicts
+        self.onProgress = onProgress
+    }
+
+    /// Runs the transfer. After it has thrown, calling it again continues where it stopped.
+    public func run() async throws -> TransferSummary {
+        defer {
+            lock.withLock { connection }?.close()
+        }
+        if lock.withLock({ plan }) == nil {
+            report(force: true) { $0.phase = .scanning }
+            var found = try await withConnection { source, destination in
+                try await TransferPlan.scan(
+                    sources: self.sources, from: source, to: self.destination, on: destination,
+                    onFound: { count in self.report { $0.filesTotal = count } }
+                )
+            }
+            let conflicts = found.conflicts
+            if !conflicts.isEmpty {
+                guard let choices = await resolveConflicts(conflicts) else { throw CancellationError() }
+                try Task.checkCancellation()
+                found.resolve(choices)
+            }
+            adopt(found)
+        }
+        try await withConnection { source, destination in
+            self.report(force: true) { $0.phase = .copying }
+            try await self.makeFolders(on: destination)
+            try await self.copyFiles(from: source, to: destination)
+            // A source file that changed between two attempts leaves its first partial copy behind.
+            for path in self.lock.withLock({ self.partialFiles }) {
+                try? await destination.remove(path)
+                self.lock.withLock { _ = self.partialFiles.remove(path) }
+            }
+        }
+        return lock.withLock {
+            var summary = TransferSummary()
+            summary.copied = outcomes.filter { $0 == .copied }.count
+            summary.skipped = plan?.skippedCount ?? 0
+            summary.problems = problems
+            return summary
+        }
+    }
+
+    /// Removes what unfinished files left behind, after the job was cancelled or given up.
+    public func removePartialFiles(server: RemoteFiles?) async {
+        let side: (any WritableFileSide)? = direction == .download ? LocalFiles() : server
+        guard let side else { return }
+        for path in lock.withLock({ partialFiles }) {
+            do {
+                // A copy that is already gone is as good as removed.
+                if try await side.info(path, followLinks: false) != nil { try await side.remove(path) }
+                lock.withLock { _ = partialFiles.remove(path) }
+            } catch {}
+        }
+    }
+
+    /// Whether unfinished files have a partial copy at the destination.
+    public var hasPartialFiles: Bool { lock.withLock { !partialFiles.isEmpty } }
+
+    // MARK: - Connection
+
+    private func withConnection<T: Sendable>(
+        _ body: @Sendable (any WritableFileSide, any WritableFileSide) async throws -> T
+    ) async throws -> T {
+        var fruitless = 0
+        while true {
+            let connection = try await openConnection()
+            let before = lock.withLock { progress }
+            do {
+                return try await withTaskCancellationHandler {
+                    let server = RemoteFiles(connection)
+                    let mac = LocalFiles()
+                    return direction == .upload ? try await body(mac, server) : try await body(server, mac)
+                } onCancel: {
+                    connection.close()
+                }
+            } catch let error as SftpError where error.isConnectionLost {
+                try Task.checkCancellation()
+                let after = lock.withLock { progress }
+                let advanced = after.bytesMoved > before.bytesMoved || after.filesDone > before.filesDone
+                fruitless = advanced ? 0 : fruitless + 1
+                if fruitless >= 5 { throw error }
+                report(force: true) { $0.phase = .reconnecting }
+            }
+        }
+    }
+
+    private func openConnection() async throws -> SftpConnection {
+        let (current, wasConnected) = lock.withLock { (connection, hasConnected) }
+        if let current, current.isOpen { return current }
+        let deadline = Date().addingTimeInterval(settings.reconnectLimit)
+        var attempt = 0
+        while true {
+            do {
+                let opened = try await connect()
+                lock.withLock {
+                    connection = opened
+                    hasConnected = true
+                }
+                return opened
+            } catch let error as SftpError where error.isConnectionLost && wasConnected {
+                let delays = settings.reconnectDelays
+                let delay = delays.isEmpty ? 0 : delays[min(attempt, delays.count - 1)]
+                attempt += 1
+                if Date().addingTimeInterval(delay) >= deadline { throw error }
+                report(force: true) { $0.phase = .reconnecting }
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+        }
+    }
+
+    // MARK: - Progress
+
+    private func report(force: Bool = false, _ change: (inout TransferProgress) -> Void) {
+        let snapshot: TransferProgress? = lock.withLock {
+            change(&progress)
+            let now = Date()
+            guard force || now.timeIntervalSince(lastReport) >= 0.2 else { return nil }
+            lastReport = now
+            return progress
+        }
+        if let snapshot { onProgress(snapshot) }
+    }
+
+    private func adopt(_ found: TransferPlan) {
+        lock.withLock {
+            plan = found
+            outcomes = Array(repeating: .waiting, count: found.files.count)
+            fileBytes = Array(repeating: 0, count: found.files.count)
+            problems = found.problems
+            progress.filesTotal = found.files.count
+            progress.bytesTotal = found.files.reduce(0) { $0 + $1.info.size }
+        }
+    }
+
+    private func setFileBytes(_ index: Int, _ bytes: UInt64, moved: UInt64 = 0) {
+        report {
+            $0.bytesDone = $0.bytesDone - fileBytes[index] + bytes
+            $0.bytesMoved += moved
+            fileBytes[index] = bytes
+        }
+    }
+
+    private func finish(_ index: Int, _ file: TransferPlan.File, error: Error?) {
+        report(force: true) {
+            if let error {
+                outcomes[index] = .failed
+                problems.append(TransferProblem(name: file.name, reason: error.localizedDescription))
+                // Take the file out of the total so the bar can still reach the end.
+                $0.bytesDone -= fileBytes[index]
+                $0.bytesTotal -= min($0.bytesTotal, file.info.size)
+            } else {
+                outcomes[index] = .copied
+                $0.bytesDone = $0.bytesDone - fileBytes[index] + file.info.size
+            }
+            fileBytes[index] = 0
+            $0.filesDone += 1
+        }
+    }
+
+    // MARK: - Folders
+
+    private func makeFolders(on side: any WritableFileSide) async throws {
+        let folders = lock.withLock { (plan?.folders ?? []).filter { !finishedFolders.contains($0.destination) } }
+        for depth in Set(folders.map(\.depth)).sorted() {
+            let level = folders.filter { $0.depth == depth }
+            for start in stride(from: 0, to: level.count, by: 16) {
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    for folder in level[start..<min(start + 16, level.count)] {
+                        group.addTask { try await self.makeFolder(folder, on: side) }
+                    }
+                    try await group.waitForAll()
+                }
+            }
+        }
+    }
+
+    private func makeFolder(_ folder: TransferPlan.Folder, on side: any WritableFileSide) async throws {
+        let parentFailed = lock.withLock {
+            let failed = failedFolders.contains(folder.destination.parent)
+            if failed {
+                failedFolders.insert(folder.destination)
+                finishedFolders.insert(folder.destination)
+            }
+            return failed
+        }
+        if parentFailed { return }
+        do {
+            do {
+                try await side.makeDirectory(folder.destination, permissions: folder.permissions)
+            } catch where !Self.stopsTheJob(error) {
+                // The folder may exist by now, for example when the answer to an earlier request
+                // was lost.
+                guard try await side.info(folder.destination, followLinks: true)?.kind == .directory else { throw error }
+            }
+            lock.withLock { _ = finishedFolders.insert(folder.destination) }
+        } catch where !Self.stopsTheJob(error) {
+            lock.withLock {
+                finishedFolders.insert(folder.destination)
+                failedFolders.insert(folder.destination)
+                problems.append(TransferProblem(
+                    name: folder.name, reason: "The folder could not be created. \(error.localizedDescription)"
+                ))
+            }
+        }
+    }
+
+    private static func stopsTheJob(_ error: Error) -> Bool {
+        error is CancellationError || (error as? SftpError)?.isConnectionLost == true
+    }
+
+    // MARK: - Files
+
+    private func copyFiles(from source: any WritableFileSide, to destination: any WritableFileSide) async throws {
+        let (files, waiting) = lock.withLock {
+            (plan?.files ?? [], outcomes.indices.filter { outcomes[$0] == .waiting })
+        }
+        var next = waiting.makeIterator()
+        var stop: Error?
+        await withTaskGroup(of: (Int, Error?).self) { group in
+            func startNext() {
+                guard stop == nil, let index = next.next() else { return }
+                group.addTask {
+                    do {
+                        try await self.copyFile(index, files[index], from: source, to: destination)
+                        return (index, nil)
+                    } catch {
+                        return (index, error)
+                    }
+                }
+            }
+            for _ in 0..<settings.filesAtOnce { startNext() }
+            for await (index, error) in group {
+                if let error, Self.stopsTheJob(error) {
+                    stop = stop ?? error
+                } else {
+                    finish(index, files[index], error: error)
+                }
+                startNext()
+            }
+        }
+        if let stop { throw stop }
+    }
+
+    private struct Failure: LocalizedError {
+        let errorDescription: String?
+        init(_ text: String) { errorDescription = text }
+    }
+
+    private func copyFile(
+        _ index: Int,
+        _ file: TransferPlan.File,
+        from source: any WritableFileSide,
+        to destination: any WritableFileSide
+    ) async throws {
+        try Task.checkCancellation()
+        if lock.withLock({ failedFolders.contains(file.destination.parent) }) {
+            throw Failure("Its folder could not be created.")
+        }
+        report { $0.currentName = file.name }
+        guard let info = try await source.info(file.source, followLinks: true), info.kind == .file else {
+            throw Failure("It is no longer there.")
+        }
+
+        var final = file.destination
+        var permissions = info.permissions & 0o755 | 0o600
+        if file.replaces, let existing = try await destination.info(final, followLinks: false) {
+            // Replace what a link points to and keep the link, as writing to it would.
+            if existing.kind == .symlink { final = try await destination.realPath(final) }
+            if let target = try await destination.info(final, followLinks: true) {
+                guard target.kind == .file else { throw Failure("A folder with this file's name is already there.") }
+                permissions = target.permissions & 0o777
+            }
+        }
+
+        let partial = final.parent.appending(partialName(source: file.source, info: info))
+        let leftover = try await destination.info(partial, followLinks: false)
+        if leftover == nil, lock.withLock({ renameRequested.contains(index) }),
+           let placed = try await destination.info(final, followLinks: false),
+           placed.size == info.size, placed.modified == info.modified {
+            lock.withLock { _ = partialFiles.remove(partial) }
+            return
+        }
+
+        var start: UInt64 = 0
+        if let leftover {
+            // The last stretch may have gaps, because writes can finish out of order.
+            if leftover.kind == .file, leftover.size <= info.size, leftover.size > settings.windowBytes {
+                start = leftover.size - settings.windowBytes
+            } else {
+                try await destination.remove(partial)
+            }
+        }
+
+        do {
+            let input = try await source.openForReading(file.source)
+            let output = try await destination.openForWriting(partial, resuming: start > 0)
+            lock.withLock { _ = partialFiles.insert(partial) }
+            setFileBytes(index, start)
+            try await copyBytes(index, from: input, to: output, start: start, size: info.size)
+            try? await input.close()
+            do {
+                try await output.setAttributes(permissions: permissions, modified: info.modified)
+            } catch where !Self.stopsTheJob(error) {
+                // Some file systems have no permissions or times. The contents are complete.
+            }
+            try await output.close()
+            lock.withLock { _ = renameRequested.insert(index) }
+            do {
+                try await destination.move(partial, to: final, replacing: file.replaces)
+            } catch where !Self.stopsTheJob(error) && !file.replaces {
+                if try await destination.info(final, followLinks: false) != nil {
+                    throw Failure("Something with this name appeared there during the transfer.")
+                }
+                throw error
+            }
+            lock.withLock { _ = partialFiles.remove(partial) }
+        } catch where !Self.stopsTheJob(error) {
+            // Only a file that can be continued keeps its partial copy.
+            if lock.withLock({ partialFiles.contains(partial) }) {
+                try? await destination.remove(partial)
+                lock.withLock { _ = partialFiles.remove(partial) }
+            }
+            throw error
+        }
+    }
+
+    /// Copies `start..<size`, keeping up to a window of data in flight.
+    private func copyBytes(
+        _ index: Int, from input: any OpenFile, to output: any OpenFile, start: UInt64, size: UInt64
+    ) async throws {
+        if size == 0 { return try await copyUnsized(index, from: input, to: output) }
+        var reads: [PendingRead] = []
+        var writes: [PendingWrite] = []
+        var requested = start
+        var written = start
+        while written < size {
+            try Task.checkCancellation()
+            while requested < size, requested - written < settings.windowBytes {
+                let count = Int(min(UInt64(settings.chunkBytes), size - requested))
+                reads.append(input.read(at: requested, count: count))
+                requested += UInt64(count)
+            }
+            if !reads.isEmpty {
+                let read = reads.removeFirst()
+                let bytes = try await read.wait()
+                guard !bytes.isEmpty else { throw Failure("The file became shorter while it was being copied.") }
+                if bytes.count < read.count {
+                    reads.insert(input.read(at: read.offset + UInt64(bytes.count), count: read.count - bytes.count), at: 0)
+                }
+                writes.append(output.write(bytes, at: read.offset))
+            }
+            while let write = writes.first, reads.isEmpty || write.isReady() {
+                try await write.wait()
+                writes.removeFirst()
+                written += UInt64(write.count)
+                setFileBytes(index, written, moved: UInt64(write.count))
+                if requested < size { break }
+            }
+        }
+    }
+
+    /// Files in places like `/proc` say they are empty but have contents.
+    private func copyUnsized(_ index: Int, from input: any OpenFile, to output: any OpenFile) async throws {
+        var offset: UInt64 = 0
+        while true {
+            try Task.checkCancellation()
+            let bytes = try await input.read(at: offset, count: settings.chunkBytes).wait()
+            if bytes.isEmpty { return }
+            try await output.write(bytes, at: offset).wait()
+            offset += UInt64(bytes.count)
+            report { $0.bytesMoved += UInt64(bytes.count) }
+        }
+    }
+
+    static let partialPrefix = ".swiftsshvpn-"
+    static let partialSuffix = ".part"
+
+    private func partialName(source: TransferPath, info: FileInfo) -> String {
+        let way = direction == .upload ? "up" : "down"
+        let key = Array("\(way)|\(serverName)|\(info.size)|\(info.modified)|".utf8) + source.bytes
+        let hash = key.reduce(0xcbf2_9ce4_8422_2325 as UInt64) { ($0 ^ UInt64($1)) &* 0x100_0000_01b3 }
+        return Self.partialPrefix + String(hash, radix: 16) + Self.partialSuffix
+    }
+}

@@ -1,0 +1,55 @@
+# Sprint 14: copying files between the Mac and the VPS
+
+The SSH window has a **Files** button. It opens a window with this Mac on the left and the VPS on the right. Arrows copy the selected files and folders to the folder that is open on the other side.
+
+## How it works
+
+- **SFTP over its own ssh connection.** The app starts `/usr/bin/ssh … -s user@host sftp` with the profile's key, password, jump host and agent, and speaks SFTP itself (`Sources/FileTransfer`). A transfer does not use the tunnel's connections, so it does not hold up traffic inside them; it still shares the line's bandwidth. It also works while the VPN is off.
+- **One connection to browse, one per transfer.** Both reconnect. The browsing connection closes with the window. A running transfer continues after the window is closed and stops when the app quits.
+- **Complete or absent.** A file is written as `.swiftsshvpn-<number>.part` in the destination folder and renamed when it is complete. Cancelling removes the partial file.
+- **Continuing.** After a lost connection the transfer reconnects for up to 5 minutes and goes on inside the file, repeating the last 2 MB. After that, **Resume** continues it. The partial file belongs to one source file, size and time, so copying the same unchanged file again after a restart also continues. A login that is refused is not repeated, so the VPS does not ban the address.
+- **Names already in use.** All of them are found before anything is written and shown in one question: Replace, Skip (the default) or Keep Both. Folders are merged. A replaced file keeps its permissions.
+- **Not copied, but listed at the end:** links to folders, broken links, devices and pipes, and anything that cannot be read or written.
+- The log gets counts and errors, never file names.
+
+Not in this version: deleting, renaming, editing, synchronizing, drag and drop, and more than one transfer at a time.
+
+## What is tested without a Mac at hand
+
+- `FileTransferTests` run against the real `sftp-server`: both directions, conflicts, links, unreadable files, and connections that are cut or stall in the middle of a file.
+- `FileTransferModelTests` run the window's model end to end, and draw the window into pictures that CI keeps (artifact `file-window`).
+- By hand on Linux with the app's ssh options and a 600 MB file: ssh was killed midway in each direction; the copy continued and was identical.
+
+## Round 19: steps on the Mac
+
+Run this after PR #20 is merged and this branch is updated. Rebuild and open the app:
+
+```bash
+git fetch && git switch sprint14/file-transfer && git pull
+./build-app.sh && open build/SwiftSshVPN.app
+```
+
+macOS may ask for access to Desktop, Documents or Downloads when you first open them. Allow it.
+
+Make a test file and folder:
+
+```bash
+mkdir -p ~/ft-test/文件夹/sub && cd ~/ft-test
+dd if=/dev/urandom of=big.bin bs=1m count=300
+for i in $(seq 200); do echo $i > 文件夹/sub/$i.txt; done
+```
+
+1. **Both directions.** Connect the VPN, open the SSH window, press **Files**. Copy `文件夹` to the VPS, then back to another folder on the Mac. Expected: 200 files each way, names intact.
+2. **Browsing during a transfer.** Copy `big.bin` to the VPS. Meanwhile open folders on both sides and a web page. Note the speed shown and whether the page loads.
+3. **Network switch.** Start `big.bin` again (choose Replace) and switch from the hotspot to home Wi-Fi midway. Expected: "Connection lost. Reconnecting…", then it goes on from about the same percentage.
+4. **Check the copy.** `shasum -a 256 ~/ft-test/big.bin` on the Mac and `sha256sum big.bin` on the VPS give the same value.
+5. **Cancel.** Start `big.bin` with Keep Both and cancel midway. `ls -A` in that folder on the VPS shows no `.swiftsshvpn-` file.
+6. **Same names.** Copy `文件夹` again. Expected: one question that lists all 200 files. Try Skip for all.
+7. **VPN off.** Disconnect the VPN, open **Files** and copy one small file.
+8. Export a support bundle and upload it to `test_results/round19/` with a screenshot of the window and notes on anything that looks or feels wrong.
+
+## Results
+
+| Step | Result |
+|---|---|
+| 1 to 8 | not run yet |

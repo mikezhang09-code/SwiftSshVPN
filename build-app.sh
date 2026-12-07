@@ -86,6 +86,16 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>SwiftSshVPN uses administrator privileges to configure the macOS utun VPN interface, routes, and DNS.</string>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>SwiftSshVPN shows this folder in the Files window so you can copy files to and from your VPS.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>SwiftSshVPN shows this folder in the Files window so you can copy files to and from your VPS.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>SwiftSshVPN shows this folder in the Files window so you can copy files to and from your VPS.</string>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>SwiftSshVPN shows this folder in the Files window so you can copy files to and from your VPS.</string>
+    <key>NSNetworkVolumesUsageDescription</key>
+    <string>SwiftSshVPN shows this folder in the Files window so you can copy files to and from your VPS.</string>
 </dict>
 </plist>
 EOF

@@ -118,6 +118,7 @@ struct SwiftSshVPNApp: App {
     // observes only `vpn.connectionIndicator`. SwiftUI creates the App once, so `init` runs once.
     private let store: ProfileStore
     private let vpn: VPNManager
+    private let files: FileTransferModel
 
     init() {
         // Must run before anything opens a socket. The app writes to raw sockets on several
@@ -132,6 +133,10 @@ struct SwiftSshVPNApp: App {
         let manager = VPNManager(store: profileStore)
         store = profileStore
         vpn = manager
+        files = FileTransferModel(
+            makeLaunch: { [weak manager] in manager?.makeSftpLaunch(for: $0) },
+            log: { [weak manager] in manager?.appendLog($0) }
+        )
         appDelegate.vpnManager = manager
         if profileStore.autoConnectOnLaunch, let selected = profileStore.selectedProfile {
             Task { @MainActor in
@@ -157,9 +162,18 @@ struct SwiftSshVPNApp: App {
         .defaultSize(width: 780, height: 540)
 
         Window("SSH Terminal", id: "ssh-terminal") {
-            SshTerminalWindowView(store: store, vpn: vpn)
+            SshTerminalWindowView(store: store, vpn: vpn, files: files)
         }
         .defaultSize(width: 820, height: 520)
+
+        Window("Files", id: "ssh-files") {
+            WindowVisibilityGate {
+                FileTransferWindowView(model: files)
+                    .onAppear { files.windowOpened(selectedProfile: store.selectedProfile) }
+                    .onDisappear { files.windowClosed() }
+            }
+        }
+        .defaultSize(width: 1000, height: 600)
 
         MenuBarExtra {
             MenuBarView(store: store, vpn: vpn)

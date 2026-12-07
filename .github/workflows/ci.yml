@@ -21,6 +21,14 @@ jobs:
         run: swift build
       - name: Run unit tests
         run: swift test
+        env:
+          UI_SNAPSHOT_DIR: ${{ runner.temp }}/ui
+      - name: Keep pictures of the file window
+        uses: actions/upload-artifact@v4
+        with:
+          name: file-window
+          path: ${{ runner.temp }}/ui
+          if-no-files-found: ignore
       - name: Build release configuration
         run: swift build -c release
 

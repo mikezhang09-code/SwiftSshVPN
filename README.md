@@ -7,6 +7,7 @@
 - **SSH 隧道（OpenSSH Pool / `CSSH`）**：优先使用并发 OpenSSH `-D` 池（1–4 条复用隧道 + 自动补位与断线重连），支持 `~/.ssh/config` 导入、跳板机 `-J / ProxyJump`、`IdentityAgent`（含 1Password Agent）、FIDO `sk-*` 硬件密钥、私钥自动发现（`~/.ssh/id_*`）、Keychain 凭据与 `known_hosts` 校验。
 - **本地 SOCKS5 + HTTP CONNECT + DNS-over-TCP 代理**：同时监听本地 SOCKS5 与 HTTP `CONNECT` / `/proxy.pac`，TCP 流量按最小负载调度，UDP 53 DNS 查询转为可配置上游的多连接流水线 DNS-over-TCP（含 TTL 缓存与故障转移）。
 - **三种接入模式**：`Full VPN (utun)`（通过常驻 LaunchDaemon 免每次输密码 + LAN / 大陆 APNIC CN / 自定义 CIDR 分流 + 自动托管 Tailscale MagicDNS + 可选 PF 系统级 Kill Switch）、`System Proxy (No Root)`（免 root 一键接管系统代理与 PAC）、以及 `Local Proxy Only`。
+- **文件传输（SFTP）**：SSH 窗口中的 **Files** 按钮打开双栏窗口，在 Mac 与 VPS 之间互传文件和文件夹；使用独立的 SSH 连接（不连 VPN 也可用），支持断线续传与同名文件处理。
 - **可观测性与恢复**：支持多 worker 健康度/DNS 解析器延迟指标、脱敏 Support Bundle 导出、`ssh -G` 权威配置解析、代理级 Kill Switch（断线重连期间主动关闭已有活跃代理流并阻断 DNS/UDP）及无 `DIRECT` 回退的默认 PAC 策略。
 
 ## 构建与运行
