@@ -195,6 +195,8 @@ The UDP gateway's `sendRawFrame` has no queue limit. The SOCKS UDP receive loop 
 
 **Done when:** plugging in or unplugging a USB iPhone and a wake on the same network leave running downloads intact, or cut them for under 2 s, across 10 repetitions; the release-gate soaks still pass.
 
+**Still to show after round 17b:** 4 of 4 downloads survived USB steps with curl output to prove it, and no worker exited at 2 more steps, so 10 repetitions are not reached. A wake on the same network during a download was not tested with the pin (the Mac changed networks on wake in round 16b), and no soak has run with it.
+
 ### Defer
 
 Do not:
