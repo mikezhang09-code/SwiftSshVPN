@@ -290,6 +290,17 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertFalse(NetworkPathSnapshot.requiresWorkerRefresh(from: wifiHome, to: wifiHome))
     }
 
+    /// Round 18: the backup VPS reset the handshake and the app stopped trying.
+    func testAFailoverGoesOnWhenTheBackupCannotBeReached() {
+        let reset = "SSH handshake failed: LIBSSH2_ERROR_SOCKET_RECV"
+        XCTAssertEqual((0..<9).map { VPNManager.failoverRetryDelay(failures: $0, reason: reset) }, [2, 4, 8, 12, 20, 30, 45, 60, 60])
+        XCTAssertNotNil(VPNManager.failoverRetryDelay(
+            failures: 0, reason: "Timed out after 30 s waiting for the SSH handshake with 192.0.2.1:22; the network may not be carrying SSH to this server"
+        ))
+        XCTAssertNil(VPNManager.failoverRetryDelay(failures: 0, reason: "Host key mismatch detected for server"))
+        XCTAssertNil(VPNManager.failoverRetryDelay(failures: 0, reason: "User cancelled prompt"))
+    }
+
     func testClassifyLibsshFailure() {
         XCTAssertEqual(
             VPNManager.classifyLibsshFailure(reason: "Host key mismatch detected for server"),

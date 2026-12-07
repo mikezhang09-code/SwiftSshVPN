@@ -260,7 +260,7 @@ final class TunnelHelperClient: @unchecked Sendable {
         /sbin/pfctl -a \(shellEscape(PfKillSwitchPolicy.anchorName)) -F all >/dev/null 2>&1 || true; \
         if [ -s \(tokenFile) ]; then /sbin/pfctl -X "$(/bin/cat \(tokenFile))" >/dev/null 2>&1 || true; fi; \
         /bin/rm -f \(shellEscape(plistPath)) \(shellEscape(socketPath)); \
-        /bin/rm -rf \(shellEscape(installDir)) /var/run/swiftsshvpn
+        /bin/rm -rf \(shellEscape(installDir)) /var/run/swiftsshvpn /var/db/swiftsshvpn
         """
     }
 

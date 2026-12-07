@@ -290,6 +290,192 @@ final class HelperScriptTests: XCTestCase {
         XCTAssertNotNil(script.range(of: "\n    tick_vps_route_followup\n"), "the watchdog loop ticks the follow-up")
     }
 
+    // MARK: - Network still settling (round 15)
+
+    func testOnlyAWrongVpsRouteIsGivenTimeToSettle() throws {
+        // Round 15: the default route was on a USB iPhone (en9) for a moment while the VPS route
+        // resolved to Wi-Fi (en0); two failed checks 0.25 s apart ended the whole VPN.
+        let r = try run("""
+        ROUTE_SETTLE_MAX=3; ROUTE_SETTLE_CHECKS=0
+        may_keep_settling 1 && echo "leak waits" || echo "leak stops"
+        echo "count=$ROUTE_SETTLE_CHECKS"
+        for i in 1 2 3 4; do may_keep_settling 2 && echo "wait $i" || echo "give up $i"; done
+        """)
+        XCTAssertEqual(r.status, 0, r.output)
+        XCTAssertEqual(r.output, "leak stops\ncount=0\nwait 1\nwait 2\nwait 3\ngive up 4\n",
+                       "traffic that could bypass the tunnel never waits, and waiting is bounded")
+
+        let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
+        let loop = try XCTUnwrap(script.range(of: "NEXT_ROUTE_FOLLOWUP=0\nwhile true; do")).lowerBound
+        let body = String(script[loop...])
+        let complete = try XCTUnwrap(body.range(of: #"echo "[helper] network refresh complete"#)).lowerBound
+        let settle = try XCTUnwrap(body.range(of: #"elif may_keep_settling "$VERIFY_RESULT"; then"#)).lowerBound
+        let giveUp = try XCTUnwrap(body.range(of: "error:Route verification failed after network refresh")).lowerBound
+        XCTAssertTrue(complete < settle && settle < giveUp)
+        XCTAssertTrue(body[settle..<giveUp].contains("FORCE_NET_REFRESH=1"), "the next network check rebuilds the routes")
+    }
+
+    func testRouteVerificationTellsAWrongVpsRouteFromALeak() throws {
+        // /sbin/route is called by its full path, so a copy of the function calls a fake instead.
+        let r = try run("""
+        eval "$(declare -f verify_full_vpn_routing | sed 's#/sbin/route#fake_route#g')"
+        fake_route() {
+          local dest="${@: -1}" out=utun21
+          [ "$dest" = 203.0.113.9 ] && out="$VPS_OUT"
+          [ "$dest" = 198.51.100.1 ] && out="$TRAFFIC_OUT"
+          echo "  interface: $out"
+        }
+        VPS_IP=203.0.113.9; IFACE=en9; UTUN_IF=utun21; GATEWAY6=""; DNS_SERVERS="1.1.1.1 8.8.8.8"
+        ROUTES6_LOW_ADDED=1; ROUTES6_HIGH_ADDED=1; IPV6_TCP_ENABLED=0; BYPASS_CIDR_FILE=""
+        VPS_OUT=en9; TRAFFIC_OUT=utun21; verify_full_vpn_routing >/dev/null; echo "right=$?"
+        VPS_OUT=en0; TRAFFIC_OUT=utun21; verify_full_vpn_routing >/dev/null; echo "vps=$?"
+        VPS_OUT=en9; TRAFFIC_OUT=en9; verify_full_vpn_routing >/dev/null; echo "leak=$?"
+        VPS_OUT=en0; TRAFFIC_OUT=en0; verify_full_vpn_routing >/dev/null; echo "both=$?"
+        """)
+        XCTAssertEqual(r.output, "right=0\nvps=2\nleak=1\nboth=1\n")
+    }
+
+    // MARK: - Original DNS servers (rounds 14 to 17b)
+
+    /// A `networksetup` that keeps each service's servers in `dns/<service>`; a service without a
+    /// file does not exist. Output as macOS prints it.
+    private static let dnsSetup = #"""
+    mkdir -p "$CONTROL_DIR/dns"
+    cat > "$CONTROL_DIR/networksetup" <<'EOF'
+    #!/bin/bash
+    f="$(dirname "$0")/dns/$2"
+    [ -f "$f" ] || { echo "$2 is not a recognized network service."; echo "** Error: The parameters were not valid."; exit 4; }
+    case "$1" in
+      -getdnsservers) if [ -s "$f" ]; then cat "$f"; else echo "There aren't any DNS Servers set on $2."; fi ;;
+      -setdnsservers) shift 2; if [ "$1" = Empty ]; then : > "$f"; else printf '%s\n' "$@" > "$f"; fi ;;
+    esac
+    EOF
+    chmod +x "$CONTROL_DIR/networksetup"
+    NETWORKSETUP="$CONTROL_DIR/networksetup"
+    DNS_JOURNAL_FILE="$CONTROL_DIR/db/dns_journal"
+    DNS_SERVERS="1.1.1.1 8.8.8.8"
+    ORIG_DNS=""
+    dns() { read_service_dns "$1" || echo missing; }
+    connect() { remember_original_dns "$1"; "$NETWORKSETUP" -setdnsservers "$1" $DNS_SERVERS; }
+    journal() { if [ -f "$DNS_JOURNAL_FILE" ]; then wc -l < "$DNS_JOURNAL_FILE" | tr -d ' '; else echo none; fi; }
+    : > "$CONTROL_DIR/dns/Wi-Fi"; : > "$CONTROL_DIR/dns/iPhone USB"
+
+    """#
+
+    func testBindingTwiceKeepsTheOriginalDnsServers() throws {
+        // The retry after a failed route check binds a second time without restoring in between.
+        let r = try run(Self.dnsSetup + """
+        connect "iPhone USB"; connect "iPhone USB"
+        echo "orig=$ORIG_DNS now=$(dns "iPhone USB") journal=$(journal)"
+        restore_service_dns "iPhone USB" "$ORIG_DNS"
+        echo "restored=$(dns "iPhone USB") journal=$(journal)"
+        printf '9.9.9.9\\n2620:fe::fe\\n' > "$CONTROL_DIR/dns/Wi-Fi"
+        connect Wi-Fi; connect Wi-Fi
+        restore_service_dns Wi-Fi "$ORIG_DNS"
+        echo "custom=$(dns Wi-Fi) journal=$(journal)"
+        """)
+        XCTAssertEqual(r.output, """
+        orig=Empty now=1.1.1.1 8.8.8.8 journal=1
+        restored=Empty journal=none
+        custom=9.9.9.9 2620:fe::fe journal=none
+
+        """)
+    }
+
+    func testDnsServersLeftByACrashAreRestoredOnTheNextConnect() throws {
+        let r = try run(Self.dnsSetup + """
+        connect Wi-Fi; connect "iPhone USB"
+        # The next run uses other servers; Wi-Fi was changed by the user meanwhile.
+        DNS_SERVERS="9.9.9.9"
+        "$NETWORKSETUP" -setdnsservers Wi-Fi 8.8.4.4
+        restore_leftover_dns
+        echo "wifi=$(dns Wi-Fi) usb=$(dns "iPhone USB") journal=$(journal)"
+        """)
+        XCTAssertTrue(r.output.contains("restored the DNS servers of iPhone USB (Empty), left over from an earlier run\n"), r.output)
+        XCTAssertTrue(r.output.hasSuffix("wifi=8.8.4.4 usb=Empty journal=none\n"), "the user's own change is kept: \(r.output)")
+    }
+
+    func testDnsServersOfAMissingServiceStayOnRecord() throws {
+        let r = try run(Self.dnsSetup + """
+        connect "iPhone USB"
+        mv "$CONTROL_DIR/dns/iPhone USB" "$CONTROL_DIR/usb-away"
+        restore_service_dns "iPhone USB" "$ORIG_DNS" || echo "kept=$(journal)"
+        restore_leftover_dns
+        echo "still=$(journal)"
+        mv "$CONTROL_DIR/usb-away" "$CONTROL_DIR/dns/iPhone USB"
+        restore_leftover_dns
+        echo "usb=$(dns "iPhone USB") journal=$(journal)"
+        """)
+        XCTAssertTrue(r.output.contains("Warning: could not restore the DNS servers of iPhone USB (Empty)"), r.output)
+        XCTAssertTrue(r.output.contains("kept=1\nstill=1\n"), r.output)
+        XCTAssertTrue(r.output.hasSuffix("usb=Empty journal=none\n"), r.output)
+    }
+
+    func testASwitchWithinOneServiceLeavesItsDnsServersInPlace() throws {
+        let r = try run(Self.dnsSetup + """
+        remove_bypass_cidrs() { :; }
+        flush_dns_cache() { :; }
+        IFACE=""; GATEWAY=""; GATEWAY6=""; VPS_IP=203.0.113.9
+        IFSCOPE_ROUTES_ADDED=0; IFSCOPE6_ROUTES_ADDED=0; BYPASS_ADDED=0; BYPASS6_ADDED=0
+        connect Wi-Fi; SERVICE=Wi-Fi; DNS_CHANGED=1; HAS_ORIG_DNS=1
+        CUR_SERVICE=Wi-Fi; remove_physical_bindings keep_vps
+        echo "same=$(dns Wi-Fi) changed=$DNS_CHANGED"
+        CUR_SERVICE="iPhone USB"; remove_physical_bindings keep_vps
+        echo "other=$(dns Wi-Fi) changed=$DNS_CHANGED"
+        connect Wi-Fi; DNS_CHANGED=1
+        CUR_SERVICE=Wi-Fi; remove_physical_bindings
+        echo "disconnect=$(dns Wi-Fi) changed=$DNS_CHANGED journal=$(journal)"
+        """)
+        XCTAssertEqual(r.output, """
+        same=1.1.1.1 8.8.8.8 changed=1
+        other=Empty changed=0
+        disconnect=Empty changed=0 journal=none
+
+        """)
+    }
+
+    // MARK: - Commands that hang (round 18)
+
+    func testAHangingCommandIsGivenUpAndNamed() throws {
+        // Round 18: one command hung during a Wi-Fi switch and held the helper for 105 s.
+        let started = Date()
+        let r = try run("""
+        bounded 5 echo quick; echo "rc=$?"
+        bounded 5 sh -c 'exit 3'; echo "rc=$?"
+        bounded 1 sleep 30; echo "rc=$?"
+        out="$(bounded 1 sleep 31)"; echo "captured=[$out] rc=$?"
+        """)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 15, r.output)
+        XCTAssertTrue(r.output.contains("quick\nrc=0\nrc=3\n"), r.output)
+        XCTAssertTrue(r.output.contains("Warning: gave up on a command after 1 s: sleep 30\n"), r.output)
+        XCTAssertTrue(r.output.contains("rc=124\n"), r.output)
+        XCTAssertTrue(r.output.contains("captured=[] rc=124\n"), "the warning goes to the log, not the result: \(r.output)")
+    }
+
+    func testCommandsOfANetworkSwitchAreBounded() throws {
+        let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
+        for line in script.components(separatedBy: "\n") where !line.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
+            for command in ["/usr/bin/dscacheutil ", "/usr/bin/killall ", "/sbin/ping ", "networksetup -list", "\"$NETWORKSETUP\" "]
+            where line.contains(command) {
+                XCTAssertTrue(line.contains("bounded "), line)
+            }
+        }
+        XCTAssertTrue(script.contains("/sbin/ping -n "), "no name lookups")
+    }
+
+    func testDnsIsReadAndRestoredThroughTheJournal() throws {
+        let script = try String(contentsOf: Self.scriptURL, encoding: .utf8)
+        XCTAssertTrue(script.contains("load_tailscale_journal\nrestore_leftover_dns\n\nresolve_physical_network\n"),
+                      "leftovers are restored before the first binding")
+        XCTAssertEqual(script.components(separatedBy: "-getdnsservers").count, 2, "read in one place only")
+        let cleanup = try XCTUnwrap(script.range(of: "\ncleanup() {")).upperBound
+        let rest = String(script[cleanup...])
+        let dns = try XCTUnwrap(rest.range(of: "\n    remove_physical_bindings\n")).lowerBound
+        let hev = try XCTUnwrap(rest.range(of: #"kill -TERM "$HEV_PID""#)).lowerBound
+        let tailscale = try XCTUnwrap(rest.range(of: "\n    restore_tailscale_magicdns\n")).lowerBound
+        XCTAssertTrue(dns < hev && hev < tailscale, "a slow Tailscale CLI can delay neither DNS nor stopping hev")
+    }
+
     // MARK: - Gateway ARP flush (round 12)
 
     /// `route -n monitor` text as the Mac printed it in round 12.

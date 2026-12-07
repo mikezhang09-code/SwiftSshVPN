@@ -492,7 +492,7 @@ final class SwiftSshVPNTests: XCTestCase {
 
     func testIdleTimeoutMinutesMapsToHevReadWriteTimeout() {
         var profile = VPNProfile()
-        XCTAssertEqual(profile.idleTimeoutMinutes, 10)
+        XCTAssertEqual(profile.idleTimeoutMinutes, 60)
         profile.idleTimeoutMinutes = 30
         XCTAssertEqual(profile.hevConfig.readWriteTimeoutMs, 1_800_000)
         profile.idleTimeoutMinutes = 500

@@ -303,8 +303,9 @@ Expected: `Asked the helper to rebuild bypass routes (the uplink came back)`, th
 | 13:07:17 | 13:07:45 | .190 to .64, same gateway (the case that failed for 105 s in round 16) | 13:07:46 | 13:08:00, 15 s after the uplink |
 | 13:08:46 | 13:09:25 | .64 both times, same gateway (the case the helper cannot see by itself) | 13:09:26 | 13:09:33, 8 s after the uplink |
 
+- The first time the Mac went from home SSID B to SSID A, two devices with the same gateway address: the pin moved from `58:b4:bb:d:e2:9` to `70:42:d3:79:6f:b1`. So a different router at the same address is handled too. The second time it rejoined A.
 - Both times the log shows `the uplink came back`, `removed the pin` and `pinned the gateway's ARP entry`.
-- Cleanup, 29 s after disconnecting: 8 passed, 0 failed. The VPS route left in round 17 did not come back. That report was taken 7 s after disconnecting, and the route was gone when checked later. What made it was not found.
+- Cleanup, 29 s after disconnecting: 8 passed, 0 failed. The VPS route left in round 17 did not come back. That report was taken 7 s after disconnecting, and the route was gone when checked later. What made it was not found (see finding 3 in [sprint13-mac-validation.md](sprint13-mac-validation.md)).
 
 ## Results
 
