@@ -3,6 +3,7 @@ import SwiftUI
 import Network
 import AppKit
 import CFNetwork
+import FileTransfer
 
 enum VPNState: Equatable {
     case disconnected
@@ -79,6 +80,31 @@ struct SshTerminalLaunchSpec {
         var options = args.filter { $0 != "-t" }
         guard let destination = options.popLast() else { return [] }
         return options + ["-T", "-o", "BatchMode=yes", destination, remoteCommand]
+    }
+
+    /// Converts interactive terminal args into an SFTP session on a connection of its own. Our
+    /// options come first because ssh uses the first value it sees for each option.
+    static func sftpArgs(fromInteractive args: [String], canPrompt: Bool) -> [String] {
+        var options = args.filter { $0 != "-t" }
+        guard let destination = options.popLast() else { return [] }
+        var first = [
+            // Nothing from ~/.ssh/config may forward ports, run commands or print here.
+            "-T", "-a", "-x",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "PermitLocalCommand=no",
+            "-o", "RemoteCommand=none",
+            "-o", "ControlPath=none",
+            "-o", "NumberOfPasswordPrompts=1",
+            "-o", "ConnectTimeout=15",
+            // Notices a dead path within about 25 s, so an interrupted transfer can reconnect.
+            "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=5",
+            "-o", "Compression=no",
+            "-o", "IPQoS=throughput",
+            "-o", "Ciphers=^aes128-gcm@openssh.com,aes256-gcm@openssh.com,chacha20-poly1305@openssh.com"
+        ]
+        if !canPrompt { first += ["-o", "BatchMode=yes"] }
+        return first + options + ["-s", destination, "sftp"]
     }
 }
 
@@ -3935,7 +3961,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// Builds launch arguments for an interactive `/usr/bin/ssh` terminal session.
     /// When an OpenSSH tunnel with an active ControlMaster socket matches the profile,
     /// the shell channel multiplexes directly over the already-authenticated SSH connection.
-    func makeSshTerminalLaunchSpec(for profile: VPNProfile) -> SshTerminalLaunchSpec? {
+    /// `sharesTunnel: false` always gives a separate connection.
+    func makeSshTerminalLaunchSpec(for profile: VPNProfile, sharesTunnel: Bool = true) -> SshTerminalLaunchSpec? {
         let cleanHost = profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanUser = profile.username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty, !cleanUser.isEmpty else { return nil }
@@ -3964,7 +3991,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         previewParts.append(target)
         let shellCommandPreview = previewParts.joined(separator: " ")
 
-        let sockPath: String? = (state.isConnected && activeProfile?.id == profile.id)
+        let sockPath: String? = (sharesTunnel && state.isConnected && activeProfile?.id == profile.id)
             ? openSshProcesses.compactMap(\.controlSocketPath).first(where: { FileManager.default.fileExists(atPath: $0) })
             : nil
 
@@ -4049,6 +4076,28 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             shellCommandPreview: shellCommandPreview,
             isMultiplexed: false,
             askpassDir: askpassDir
+        )
+    }
+
+    /// How to open an SFTP session for the file window. It has its own connection, so a large
+    /// transfer does not hold up the VPN traffic inside the tunnel's connection.
+    func makeSftpLaunch(for profile: VPNProfile) -> SftpLaunch? {
+        guard let spec = makeSshTerminalLaunchSpec(for: profile, sharesTunnel: false) else { return nil }
+        let keyPath = spec.args.firstIndex(of: "-i").map { spec.args[$0 + 1] }
+        let canPrompt = spec.askpassDir != nil || keyPath.map { SshKeyDiscovery.isSecurityKeyFile(path: $0) } ?? false
+        var environment: [String: String] = [:]
+        for item in spec.environment {
+            guard let equals = item.firstIndex(of: "=") else { continue }
+            environment[String(item[..<equals])] = String(item[item.index(after: equals)...])
+        }
+        let askpassDir = spec.askpassDir
+        return SftpLaunch(
+            executable: spec.executable,
+            arguments: SshTerminalLaunchSpec.sftpArgs(fromInteractive: spec.args, canPrompt: canPrompt),
+            environment: environment,
+            cleanup: {
+                if let askpassDir { try? FileManager.default.removeItem(at: askpassDir) }
+            }
         )
     }
 

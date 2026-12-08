@@ -13,7 +13,7 @@ final class SshTerminalController: NSObject, ObservableObject, LocalProcessTermi
 
     let terminalView: LocalProcessTerminalView
     private var askpassDir: URL?
-    private var activeProfileId: UUID?
+    private(set) var activeProfileId: UUID?
 
     override init() {
         let tv = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 820, height: 480))
@@ -174,8 +174,19 @@ private struct SwiftTermHostView: NSViewRepresentable {
 struct SshTerminalWindowView: View {
     @ObservedObject var store: ProfileStore
     @ObservedObject var vpn: VPNManager
+    let files: FileTransferModel
 
     @StateObject private var controller = SshTerminalController()
+    @Environment(\.openWindow) private var openWindow
+
+    /// The VPS the shell is on, or the selected one while no shell runs.
+    private var filesProfile: VPNProfile? {
+        if controller.isRunning, let id = controller.activeProfileId,
+           let profile = store.profiles.first(where: { $0.id == id }) {
+            return profile
+        }
+        return store.selectedProfile
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -203,6 +214,17 @@ struct SshTerminalWindowView: View {
                     Button("Clear") {
                         controller.clearScreen()
                     }
+                    .controlSize(.small)
+                }
+
+                if let filesProfile {
+                    Button {
+                        files.choose(filesProfile)
+                        openWindow(id: "ssh-files")
+                    } label: {
+                        Label("Files", systemImage: "folder")
+                    }
+                    .help("Copy files between this Mac and the VPS")
                     .controlSize(.small)
                 }
 
