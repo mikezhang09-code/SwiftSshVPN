@@ -19,6 +19,10 @@ STOP_FILE="$CONTROL_DIR/stop"
 # The app touches this (helper `refresh_routes` command) when SSH gets EADDRNOTAVAIL: the bypass
 # routes then point at an address object macOS has replaced, even if the address looks unchanged.
 REFRESH_FILE="$CONTROL_DIR/refresh_routes"
+# The app names another VPS here (helper `move_vps` command) when it fails over. The answer,
+# "ADDRESS ok" or "ADDRESS failed", goes to VPS_MOVED_FILE.
+VPS_MOVE_FILE="$CONTROL_DIR/vps_move"
+VPS_MOVED_FILE="$CONTROL_DIR/vps_moved"
 
 exec >"$LOG_FILE" 2>&1
 
@@ -698,6 +702,36 @@ check_gateway_pin() {
         PINNED_MAC=""
     fi
     pin_gateway_arp "$IFACE" "$GATEWAY"
+}
+
+# Points the tunnel at another VPS while utun, its routes and DNS stay as they are, so that
+# nothing leaves outside the tunnel while the app fails over to a backup. Before this the app
+# stopped the helper first, and on 2026-12-08 the Mac was without the tunnel for 2 min 12 s.
+# The route is added again even for the same VPS: a retry often follows a network change. The
+# pin goes first and is learned afresh, as on every rebuild (see the pin notes above).
+move_vps_route() {
+    local target added
+    target="$(cat "$VPS_MOVE_FILE" 2>/dev/null)"
+    rm -f "$VPS_MOVE_FILE"
+    [ -n "$target" ] || return 0
+    unpin_gateway_arp
+    if [ "$target" != "$VPS_IP" ]; then
+        if echo "$VPS_IP" | grep -q ":"; then
+            /sbin/route -n delete -inet6 -host "$VPS_IP" >/dev/null 2>&1 || true
+        else
+            /sbin/route -n delete -host "$VPS_IP" >/dev/null 2>&1 || true
+        fi
+        echo "[helper] moving the VPS route from $VPS_IP to $target; the tunnel stays up"
+    fi
+    VPS_IP="$target"
+    BYPASS_ADDED=0
+    BYPASS6_ADDED=0
+    switch_vps_bypass_route "$IFACE" "$GATEWAY" "$GATEWAY6"
+    check_gateway_pin
+    added=failed
+    if [ "$BYPASS_ADDED" -eq 1 ] || [ "$BYPASS6_ADDED" -eq 1 ]; then added=ok; fi
+    echo "$target $added" > "$VPS_MOVED_FILE.new"
+    /bin/mv -f "$VPS_MOVED_FILE.new" "$VPS_MOVED_FILE"
 }
 
 # The DNS servers a network service had before the helper set its own. They are kept in a file,
@@ -1383,6 +1417,12 @@ while true; do
     if [ -f "$REFRESH_FILE" ]; then
         rm -f "$REFRESH_FILE"
         FORCE_NET_REFRESH=1
+        NET_CHECK_TICKS="$NET_CHECK_EVERY"
+    fi
+
+    if [ -f "$VPS_MOVE_FILE" ]; then
+        move_vps_route
+        # The network may have changed since the last check; look now.
         NET_CHECK_TICKS="$NET_CHECK_EVERY"
     fi
 

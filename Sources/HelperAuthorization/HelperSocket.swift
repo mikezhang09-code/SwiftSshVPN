@@ -18,6 +18,10 @@ public enum HelperSocket {
     /// Wall-clock ceiling for assembling one request, across however many reads it takes.
     public static let requestDeadlineSeconds: Double = 5.0
 
+    /// How long a `move_vps` request waits for `vpn-helper.sh`, which answers within a second
+    /// unless it is in the middle of a network change.
+    public static let vpsMoveWaitSeconds: Double = 10.0
+
     /// `start` requests can carry the bundled China IPv4 bypass list (~5,500 CIDRs, >100 KB as JSON)
     /// plus custom CIDRs, so the ceiling must comfortably exceed that while still bounding memory.
     public static let maxRequestBytes = 2_097_152

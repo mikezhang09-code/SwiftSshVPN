@@ -25,6 +25,8 @@ struct SshTargetConfig: Sendable {
     var password: String
     var privateKeyPath: String
     var keyPassphrase: String
+    /// Connect here instead of looking up `hostname`, which still names the server's host key.
+    var dialAddress: String?
 }
 
 /// Weak holder stored inside `SessionActor` and referenced by `libssh2`'s `abstract` pointer
@@ -436,7 +438,7 @@ final class SocketSession: Session, @unchecked Sendable {
         tcp.noDelay = true
         let parameters = NWParameters(tls: nil, tcp: tcp)
         let port = NWEndpoint.Port(integerLiteral: UInt16(clamping: config.port))
-        self.connection = NWConnection(host: NWEndpoint.Host(config.hostname), port: port, using: parameters)
+        self.connection = NWConnection(host: NWEndpoint.Host(config.dialAddress ?? config.hostname), port: port, using: parameters)
 
         super.init(
             config: config,
@@ -587,7 +589,7 @@ final class SocketSession: Session, @unchecked Sendable {
                 return stripped
             }
         }
-        return SocketSession.resolveIPv4(hostname: config.hostname)
+        return SocketSession.resolveIPv4(hostname: config.dialAddress ?? config.hostname)
     }
 
     static func resolveIPv4(hostname: String) -> String? {
@@ -674,7 +676,7 @@ final class SocketSession: Session, @unchecked Sendable {
             return
         }
 
-        let remoteIP = resolvedRemoteIP ?? SocketSession.resolveIPv4(hostname: config.hostname) ?? config.hostname
+        let remoteIP = resolvedRemoteIP ?? SocketSession.resolveIPv4(hostname: config.dialAddress ?? config.hostname) ?? config.hostname
         log("SSH: authenticated successfully")
         stateLock.withLock { ioTraceBudget = 24 }
         startKeepaliveLoop()

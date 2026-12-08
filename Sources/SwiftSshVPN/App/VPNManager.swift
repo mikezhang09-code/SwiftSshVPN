@@ -4,6 +4,7 @@ import Network
 import AppKit
 import CFNetwork
 import FileTransfer
+import HelperAuthorization
 
 enum VPNState: Equatable {
     case disconnected
@@ -377,6 +378,19 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private let systemProxyManager = SystemProxyManager()
     private var portForwarders: [UUID: LocalPortForwarder] = [:]
     private var tunnelHelper: TunnelHelperClient?
+    /// What the helper run behind `tunnelHelper` was started with. Nil until it is up.
+    private var tunnelRun: TunnelRun?
+    /// True while a failover keeps the previous VPS's tunnel up. Nothing serves its SOCKS port
+    /// until the next VPS is connected, so traffic sent into it is refused instead of leaving
+    /// outside the VPN.
+    private var isHoldingTunnel = false
+    private var tunnelHeldSince: Date?
+    /// The held run while a failover's replacement for it is starting.
+    private var supersededHelper: TunnelHelperClient?
+    /// The address the held tunnel's VPS route points at. Names cannot be looked up then.
+    private var heldDialAddress: String?
+    /// Addresses of the profiles' host names, looked up while connected, for a failover.
+    private var knownAddresses: [String: String] = [:]
     /// The coordinated repair in progress (reconnect loop, pool refresh, helper repair), so all
     /// of its events can be grouped. Later stages of the same repair reuse it.
     private(set) var recoveryEpisodeId: UUID?
@@ -437,13 +451,21 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     }
 
     func connect(profile: VPNProfile) {
+        connect(profile: profile, holdingTunnel: false)
+    }
+
+    private func connect(profile: VPNProfile, holdingTunnel: Bool) {
         guard !state.isBusy, !state.isConnected else { return }
         guard !profile.hostname.trimmingCharacters(in: .whitespaces).isEmpty else {
-            state = .error("Hostname is empty")
+            if holdingTunnel {
+                disconnectSync(nextState: .error("Hostname is empty"))
+            } else {
+                state = .error("Hostname is empty")
+            }
             return
         }
 
-        disconnectSync(nextState: .connecting("Connecting to \(profile.hostname)..."))
+        disconnectSync(nextState: .connecting("Connecting to \(profile.hostname)..."), holdTunnel: holdingTunnel)
         let attemptId = UUID()
         attemptStartedAt = Date()
         metricsCollector.reset()
@@ -458,12 +480,20 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         recordEvent(category: .control, eventName: "connect_start", reasonCode: "user_connect", detail: "\(profile.proxyMode.rawValue) \(profile.hostname):\(profile.port)")
         appendLog("Starting \(profile.proxyMode.rawValue) for \(profile.username)@\(profile.hostname):\(profile.port) (build \(BuildInfo.commit))")
 
-        if let direct = directOpenSshCandidate(for: profile) {
-            Task { @MainActor in
-                await self.connectDirectOpenSsh(profile: profile, candidate: direct, attemptId: attemptId)
-            }
-        } else {
+        let direct = directOpenSshCandidate(for: profile)
+        if direct == nil, !isHoldingTunnel {
             startLibsshSetup(profile: profile)
+            return
+        }
+        Task { @MainActor in
+            if self.isHoldingTunnel {
+                guard await self.pointHeldTunnel(at: profile, attemptId: attemptId) else { return }
+            }
+            if let direct {
+                await self.connectDirectOpenSsh(profile: profile, candidate: direct, attemptId: attemptId)
+            } else {
+                self.startLibsshSetup(profile: profile)
+            }
         }
     }
 
@@ -536,6 +566,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let proxyJump: String
         let identityAgent: String
         let keepalive: SshKeepaliveSettings
+        /// Connect here instead of looking up `hostname`.
+        let dialAddress: String?
     }
 
     /// Resolves which credentials a direct OpenSSH connection would use, independent of host-key
@@ -692,7 +724,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
 
         state = .connecting("Starting OpenSSH tunnel pool...")
-        let resolvedIP = await resolveRemoteIP(hostname: cleanHost)
+        let resolvedIP: String?
+        if let heldDialAddress {
+            resolvedIP = heldDialAddress
+        } else {
+            resolvedIP = await resolveRemoteIP(hostname: cleanHost)
+        }
         guard connectionAttemptId == attemptId else { return }
         let remoteIP = resolvedIP ?? cleanHost
         let isIPv4 = Self.isIPv4Address(remoteIP)
@@ -708,7 +745,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             poolSize: max(1, min(4, profile.sshPoolSize)),
             proxyJump: profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines),
             identityAgent: profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines),
-            keepalive: profile.sshKeepalive
+            keepalive: profile.sshKeepalive,
+            dialAddress: dialAddressOverride(for: profile)
         )
 
         do {
@@ -749,7 +787,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             authMode: profile.authMode,
             password: store.password(for: profile),
             privateKeyPath: profile.privateKeyPath,
-            keyPassphrase: store.passphrase(for: profile)
+            keyPassphrase: store.passphrase(for: profile),
+            dialAddress: dialAddressOverride(for: profile)
         )
         activeLibsshConfig = config
         sshSession = SocketSession(config: config, knownHostsPath: store.knownHostsPath, delegate: self)
@@ -807,12 +846,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
     }
 
-    private static func isIPv4Address(_ value: String) -> Bool {
+    nonisolated private static func isIPv4Address(_ value: String) -> Bool {
         var addr = in_addr()
         return inet_pton(AF_INET, value, &addr) == 1
     }
 
-    private static func isIPv6Address(_ value: String) -> Bool {
+    nonisolated private static func isIPv6Address(_ value: String) -> Bool {
         var addr = in6_addr()
         return inet_pton(AF_INET6, value, &addr) == 1
     }
@@ -822,7 +861,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         disconnectSync(nextState: .disconnected)
     }
 
-    func disconnectSync(nextState: VPNState = .disconnected) {
+    /// - Parameter holdTunnel: keep the helper's run (utun, routes, DNS and PF rules) for the
+    ///   VPS a failover tries next. Everything else is torn down as usual.
+    func disconnectSync(nextState: VPNState = .disconnected, holdTunnel: Bool = false) {
         if activeProfile != nil || state.isConnected || state.isBusy {
             let event: String
             let reason: String
@@ -907,8 +948,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         systemProxyManager.restore()
         systemProxyActive = false
 
-        tunnelHelper?.stop()
-        tunnelHelper = nil
+        heldDialAddress = nil
+        if holdTunnel, tunnelHelper != nil {
+            if !isHoldingTunnel { tunnelHeldSince = Date() }
+            isHoldingTunnel = true
+        } else {
+            dropTunnel()
+        }
 
         httpProxyServer?.stop()
         httpProxyServer = nil
@@ -1135,7 +1181,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 allowPubkeyAgent: config.allowPubkeyAgent,
                 proxyJump: config.proxyJump,
                 identityAgent: config.identityAgent,
-                keepalive: config.keepalive
+                keepalive: config.keepalive,
+                dialAddress: config.dialAddress
             )
             guard supervisor.markWorkerReady(workerId: proc.workerId, attemptId: attemptId, epoch: boundEpoch) else {
                 _ = supervisor.handleWorkerExit(
@@ -2317,10 +2364,26 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
     }
 
+    private func dropTunnel() {
+        tunnelHelper?.stop()
+        tunnelHelper = nil
+        supersededHelper?.stop()
+        supersededHelper = nil
+        tunnelRun = nil
+        isHoldingTunnel = false
+        tunnelHeldSince = nil
+        heldDialAddress = nil
+    }
+
     private func failOver(to profile: VPNProfile, failures: Int) {
         store.selectedProfileId = profile.id
-        disconnectSync(nextState: .disconnected)
-        connect(profile: profile)
+        let hold = canHoldTunnel(for: profile)
+        if hold, !isHoldingTunnel {
+            appendLog("[VPN] Keeping \(activeUtunName ?? "the tunnel") up; traffic stays blocked until \(profile.name) is connected")
+            recordEvent(category: .helper, eventName: "failover_tunnel_held", reasonCode: "failover", detail: activeUtunName ?? "")
+        }
+        disconnectSync(nextState: .disconnected, holdTunnel: hold)
+        connect(profile: profile, holdingTunnel: hold)
         // After `connect`, which clears it: a connection the user starts is not a failover.
         failoverFailures = failures
     }
@@ -2328,16 +2391,20 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// Keeps trying when the VPS that a failover chose cannot be reached either. Round 18: the
     /// backup reset the first handshake, the app stopped there, and the Mac stayed without the
     /// VPN for 25 minutes until the user connected by hand.
-    private func continueFailover(afterFailure reason: String) -> Bool {
+    ///
+    /// - Parameter isLocal: the failure was in this Mac's helper, not at the VPS.
+    private func continueFailover(afterFailure reason: String, isLocal: Bool = false) -> Bool {
         guard case .connecting = state,
               let failures = failoverFailures,
               store.autoFailover,
               let current = activeProfile,
               let delay = Self.failoverRetryDelay(failures: failures, reason: reason) else { return false }
         // A fault of this Mac's own network says nothing about the VPS, so stay with it.
-        let next = Self.localNetworkFault(reason) != nil ? current : nextFailoverProfile(after: current.id) ?? current
-        appendLog("[VPN] \(current.name) could not be reached either; trying \(next.name) in \(delay) s")
-        disconnectSync(nextState: .reconnecting("Trying \(next.name) in \(delay)s..."))
+        let next = isLocal || Self.localNetworkFault(reason) != nil ? current : nextFailoverProfile(after: current.id) ?? current
+        appendLog(isLocal
+            ? "[VPN] Trying \(next.name) again in \(delay) s"
+            : "[VPN] \(current.name) could not be reached either; trying \(next.name) in \(delay) s")
+        disconnectSync(nextState: .reconnecting("Trying \(next.name) in \(delay)s..."), holdTunnel: canHoldTunnel(for: next))
         failoverRetryTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
             guard !Task.isCancelled else { return }
@@ -2355,6 +2422,222 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         case .authenticationFailed, .networkFailure, .timedOut:
             return reconnectDelaySeconds(attempt: failures + 1, maxDelaySeconds: 60)
         }
+    }
+
+    /// What a helper run was started with, apart from the VPS.
+    struct TunnelRunSettings: Equatable {
+        var socksPort: UInt16
+        var ipv6TcpEnabled: Bool
+        var bypassCidrs: [String]
+        var proxyCidrs: [String]
+        var dnsServers: [String]
+        var hevConfig: HevTunnelConfig
+
+        init(profile: VPNProfile, ipv6TcpEnabled: Bool) {
+            socksPort = UInt16(clamping: max(1024, min(65535, profile.socksPort)))
+            self.ipv6TcpEnabled = ipv6TcpEnabled
+            bypassCidrs = SplitTunnelCIDR.effectiveBypassCIDRs(
+                bypassLAN: profile.bypassLAN,
+                bypassChinaIPs: profile.bypassChinaIPs,
+                customBypassCIDRs: profile.customBypassCIDRs
+            )
+            proxyCidrs = profile.customProxyCIDRs.compactMap(SplitTunnelCIDR.normalize)
+            dnsServers = profile.dnsServers
+            hevConfig = profile.hevConfig
+        }
+
+        /// Whether a run started with these settings can carry a connection that wants `wanted`.
+        /// A run without IPv6 TCP still works for a VPS that has it; the reverse would accept
+        /// IPv6 connections that the VPS cannot make.
+        func serves(_ wanted: TunnelRunSettings) -> Bool {
+            var wanted = wanted
+            if !ipv6TcpEnabled { wanted.ipv6TcpEnabled = false }
+            return self == wanted
+        }
+    }
+
+    private struct TunnelRun {
+        let settings: TunnelRunSettings
+        let utunName: String
+    }
+
+    /// Whether a failover to `next` can leave the current tunnel up while it connects.
+    private func canHoldTunnel(for next: VPNProfile) -> Bool {
+        guard let helper = tunnelHelper, !isRepairingHelper, supersededHelper == nil,
+              tunnelRun != nil || (isHoldingTunnel && helper.mayHoldKillSwitch) else { return false }
+        guard next.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            // ssh connects to the jump host, and the helper routes only the VPS around the tunnel.
+            appendLog("[VPN] \(next.name) uses a jump host, which cannot be reached past the tunnel; taking the tunnel down, so traffic is not protected until it connects")
+            return false
+        }
+        return true
+    }
+
+    /// The address to dial for `profile` while a held tunnel keeps names from being looked up.
+    nonisolated static func heldTunnelAddress(hostname: String, known: [String: String]) -> String? {
+        let host = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isIPv4Address(host) || isIPv6Address(host) { return host }
+        return known[host.lowercased()]
+    }
+
+    private func dialAddressOverride(for profile: VPNProfile) -> String? {
+        guard let heldDialAddress,
+              heldDialAddress != profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        return heldDialAddress
+    }
+
+    /// Lets ssh reach `profile`'s VPS past the held tunnel: first through the PF rules, when the
+    /// system kill switch is on, then by a route outside utun. Returns false when the connection
+    /// attempt must not go on; the next one is scheduled then.
+    private func pointHeldTunnel(at profile: VPNProfile, attemptId: UUID) async -> Bool {
+        guard let helper = tunnelHelper else { return true }
+        guard let address = Self.heldTunnelAddress(hostname: profile.hostname, known: knownAddresses) else {
+            failHeldAttempt("The address of \(profile.hostname) is not known, and names cannot be looked up while traffic is blocked", isLocal: false)
+            return false
+        }
+        if helper.mayHoldKillSwitch {
+            let bypass = tunnelRun?.settings.bypassCidrs
+                ?? TunnelRunSettings(profile: profile, ipv6TcpEnabled: false).bypassCidrs
+            let outcome = await helper.confirmSystemKillSwitch(vpsIP: address, sshPort: profile.port, bypassCidrs: bypass)
+            guard connectionAttemptId == attemptId else { return false }
+            switch outcome {
+            case .confirmed:
+                break
+            case .notOwner(let reason):
+                appendLog("[VPN] The kept tunnel is gone (\(reason)); connecting without it")
+                dropTunnel()
+                return true
+            case .failed(let reason):
+                failHeldAttempt("The system kill switch could not be changed to let ssh through (\(reason))", isLocal: true)
+                return false
+            }
+        }
+        if tunnelRun != nil {
+            let error = await helper.moveVpsRoute(to: address)
+            guard connectionAttemptId == attemptId else { return false }
+            // The run may have ended meanwhile; without it there is no route to move.
+            if let error, tunnelRun != nil {
+                failHeldAttempt("The route to \(address) could not be set (\(error))", isLocal: true)
+                return false
+            }
+        }
+        if isHoldingTunnel { heldDialAddress = address }
+        return true
+    }
+
+    private func failHeldAttempt(_ reason: String, isLocal: Bool) {
+        appendLog("[VPN] \(reason)")
+        recordEvent(category: .helper, eventName: "failover_tunnel_not_moved", reasonCode: isLocal ? "helper_error" : "unknown_address", detail: reason)
+        if continueFailover(afterFailure: reason, isLocal: isLocal) { return }
+        disconnectSync(nextState: .error(reason))
+    }
+
+    /// Remembers where the profiles' servers are while names can be looked up.
+    private func rememberAddresses(connected profile: VPNProfile, remoteIP: String, attemptId: UUID) {
+        let current = profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if Self.isIPv4Address(remoteIP) || Self.isIPv6Address(remoteIP) {
+            knownAddresses[current] = remoteIP
+        }
+        guard store.autoFailover else { return }
+        let others = Set(store.profiles.map { $0.hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            .filter { !$0.isEmpty && $0 != current && !Self.isIPv4Address($0) && !Self.isIPv6Address($0) }
+        guard !others.isEmpty else { return }
+        Task { @MainActor in
+            for host in others {
+                let address = await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+                    DispatchQueue.global(qos: .utility).async {
+                        cont.resume(returning: SocketSession.resolveIPv4(hostname: host))
+                    }
+                }
+                guard self.connectionAttemptId == attemptId else { return }
+                if let address { self.knownAddresses[host] = address }
+            }
+        }
+    }
+
+    private func startRun(
+        _ helper: TunnelHelperClient,
+        settings: TunnelRunSettings,
+        profile: VPNProfile,
+        remoteIP: String,
+        enableSystemKillSwitch: Bool
+    ) async throws -> String {
+        try await helper.start(
+            socksPort: settings.socksPort,
+            vpsIP: remoteIP,
+            sshPort: profile.port,
+            ipv6TcpEnabled: settings.ipv6TcpEnabled,
+            bypassCidrs: settings.bypassCidrs,
+            proxyCidrs: settings.proxyCidrs,
+            dnsServers: settings.dnsServers,
+            hevConfig: settings.hevConfig,
+            enableSystemKillSwitch: enableSystemKillSwitch
+        )
+    }
+
+    /// Puts `profile`'s system kill switch setting in force on the held run, which the new VPS
+    /// now serves.
+    private func takeOverHeldTunnel(_ held: TunnelHelperClient, profile: VPNProfile, remoteIP: String, settings: TunnelRunSettings) async throws {
+        if profile.systemKillSwitch {
+            if let error = await held.setSystemKillSwitch(
+                block: true, vpsIP: remoteIP, sshPort: profile.port, bypassCidrs: settings.bypassCidrs
+            ) {
+                throw NSError(domain: "VPNManager", code: -3, userInfo: [NSLocalizedDescriptionKey: "System kill switch not confirmed: \(error)"])
+            }
+        } else if held.mayHoldKillSwitch {
+            await releaseKillSwitch(held, remoteIP: remoteIP, sshPort: profile.port)
+        }
+    }
+
+    private func releaseKillSwitch(_ helper: TunnelHelperClient, remoteIP: String, sshPort: Int) async {
+        if let error = await helper.setSystemKillSwitch(block: false, vpsIP: remoteIP, sshPort: sshPort) {
+            appendLog("[VPN] The system kill switch could not be released (\(error)); it stays on until you disconnect")
+        }
+    }
+
+    /// Replaces the held run with one that has `profile`'s settings. PF blocks traffic outside
+    /// the tunnel in between, whether or not the profile uses the system kill switch.
+    /// Returns nil when the connection attempt is no longer the current one.
+    private func replaceHeldTunnel(
+        _ held: TunnelHelperClient,
+        settings: TunnelRunSettings,
+        profile: VPNProfile,
+        remoteIP: String,
+        attemptId: UUID
+    ) async throws -> (helper: TunnelHelperClient, utunName: String)? {
+        appendLog("[VPN] \(profile.name) needs other tunnel settings; replacing the kept tunnel with traffic blocked")
+        let outcome = await held.confirmSystemKillSwitch(vpsIP: remoteIP, sshPort: profile.port, bypassCidrs: settings.bypassCidrs)
+        guard connectionAttemptId == attemptId else { return nil }
+        let blocked = outcome == .confirmed
+        if !blocked {
+            appendLog("[VPN] Traffic could not be blocked for the replacement (\(outcome)); it may leave outside the VPN for a few seconds")
+        }
+        held.stopWatching()
+        supersededHelper = held
+        isHoldingTunnel = false
+        tunnelRun = nil
+        let helper = configureHelperClient()
+        // The new run's start stops the held one. This stop matters only when that start never
+        // reached the daemon, and changes nothing otherwise.
+        defer {
+            held.stop()
+            if supersededHelper === held { supersededHelper = nil }
+        }
+        let utunName = try await startRun(
+            helper,
+            settings: settings,
+            profile: profile,
+            remoteIP: remoteIP,
+            enableSystemKillSwitch: blocked || profile.systemKillSwitch
+        )
+        guard connectionAttemptId == attemptId else {
+            helper.stop()
+            return nil
+        }
+        if blocked, !profile.systemKillSwitch {
+            await releaseKillSwitch(helper, remoteIP: remoteIP, sshPort: profile.port)
+        }
+        return (helper, utunName)
     }
 
     private func nextFailoverProfile(after failedId: UUID?) -> VPNProfile? {
@@ -2391,7 +2674,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 poolSize: max(1, min(4, profile.sshPoolSize)),
                 proxyJump: profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines),
                 identityAgent: profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines),
-                keepalive: profile.sshKeepalive
+                keepalive: profile.sshKeepalive,
+                dialAddress: dialAddressOverride(for: profile)
             )
             do {
                 let procs = try await launchOpenSshPool(config: cfg, attemptId: attemptId)
@@ -2532,6 +2816,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             return
         }
 
+        if isHoldingTunnel, profile.proxyMode != .fullVPN {
+            appendLog("[VPN] \(profile.name) does not use Full VPN mode; taking the kept tunnel down")
+            dropTunnel()
+        }
+
         switch profile.proxyMode {
         case .localOnly:
             self.activeUtunName = nil
@@ -2565,14 +2854,6 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
 
         state = .connecting(helperStatus.isReady ? "Starting macOS utun VPN..." : "Installing Privileged Helper (one-time prompt)...")
-        let helper = configureHelperClient(profile: profile, remoteIP: remoteIP, attemptId: attemptId)
-
-        let bypassCidrs = SplitTunnelCIDR.effectiveBypassCIDRs(
-            bypassLAN: profile.bypassLAN,
-            bypassChinaIPs: profile.bypassChinaIPs,
-            customBypassCIDRs: profile.customBypassCIDRs
-        )
-        let proxyCidrs = profile.customProxyCIDRs.compactMap(SplitTunnelCIDR.normalize)
 
         Task {
             let ipv6Supported = await self.probeIPv6Support(socksPort: port)
@@ -2581,21 +2862,56 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 self.appendLog("[VPN] VPS IPv6 unreachable; disabling IPv6 TCP listener on utun for instant IPv4 fallback")
             }
             do {
-                let utunName = try await helper.start(
-                    socksPort: port,
-                    vpsIP: remoteIP,
-                    sshPort: profile.port,
-                    ipv6TcpEnabled: ipv6Supported,
-                    bypassCidrs: bypassCidrs,
-                    proxyCidrs: proxyCidrs,
-                    dnsServers: profile.dnsServers,
-                    hevConfig: profile.hevConfig,
-                    enableSystemKillSwitch: profile.systemKillSwitch
-                )
-                guard self.connectionAttemptId == attemptId else {
-                    helper.stop()
-                    return
+                var settings = TunnelRunSettings(profile: profile, ipv6TcpEnabled: ipv6Supported)
+                let utunName: String
+                var pausedExitNode = false
+                let heldSince = self.tunnelHeldSince
+                if self.isHoldingTunnel, let held = self.tunnelHelper {
+                    if let run = self.tunnelRun, run.settings.serves(settings) {
+                        try await self.takeOverHeldTunnel(held, profile: profile, remoteIP: remoteIP, settings: settings)
+                        // Not stopped here when stale: another failover may be holding it.
+                        guard self.connectionAttemptId == attemptId else { return }
+                        guard self.tunnelHelper === held, self.tunnelRun != nil else {
+                            throw NSError(domain: "VPNManager", code: -4, userInfo: [NSLocalizedDescriptionKey: "The kept tunnel stopped"])
+                        }
+                        settings = run.settings
+                        utunName = run.utunName
+                    } else {
+                        guard let replacement = try await self.replaceHeldTunnel(
+                            held, settings: settings, profile: profile, remoteIP: remoteIP, attemptId: attemptId
+                        ) else { return }
+                        guard self.connectionAttemptId == attemptId else {
+                            replacement.helper.stop()
+                            return
+                        }
+                        utunName = replacement.utunName
+                        pausedExitNode = replacement.helper.tailscaleExitNodePausedOnStart
+                    }
+                } else {
+                    let helper = self.configureHelperClient()
+                    utunName = try await self.startRun(
+                        helper,
+                        settings: settings,
+                        profile: profile,
+                        remoteIP: remoteIP,
+                        enableSystemKillSwitch: profile.systemKillSwitch
+                    )
+                    guard self.connectionAttemptId == attemptId else {
+                        helper.stop()
+                        return
+                    }
+                    pausedExitNode = helper.tailscaleExitNodePausedOnStart
                 }
+                self.tunnelRun = TunnelRun(settings: settings, utunName: utunName)
+                self.isHoldingTunnel = false
+                self.tunnelHeldSince = nil
+                self.heldDialAddress = nil
+                if let heldSince {
+                    let seconds = Int(Date().timeIntervalSince(heldSince).rounded())
+                    self.appendLog("[VPN] \(profile.name) took over after the failover; traffic was blocked for \(seconds) s")
+                    self.recordEvent(category: .helper, eventName: "failover_tunnel_taken_over", reasonCode: "failover", detail: "\(utunName) after \(seconds) s")
+                }
+                self.rememberAddresses(connected: profile, remoteIP: remoteIP, attemptId: attemptId)
                 self.refreshHelperStatus()
                 self.activeUtunName = utunName
                 self.appendLog("System-wide VPN active on \(utunName) (bypassing \(remoteIP))")
@@ -2606,7 +2922,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     self.ensurePoolCapacity(config: cfg, attemptId: attemptId)
                 }
                 self.startConnectivityObservers(attemptId: attemptId)
-                if helper.tailscaleExitNodePausedOnStart {
+                if pausedExitNode {
                     if let cfg = self.activeOpenSshConfig {
                         self.refreshOpenSshPool(
                             config: cfg,
@@ -2625,12 +2941,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 guard self.connectionAttemptId == attemptId else { return }
                 self.refreshHelperStatus()
                 self.appendLog("Failed to start utun VPN: \(error.localizedDescription)")
+                if self.continueFailover(afterFailure: error.localizedDescription, isLocal: true) { return }
                 self.disconnectSync(nextState: .error(error.localizedDescription))
             }
         }
     }
 
-    private func configureHelperClient(profile: VPNProfile, remoteIP: String, attemptId: UUID) -> TunnelHelperClient {
+    /// Makes a new client the owner of the tunnel. Its callbacks belong to whatever connection
+    /// `tunnelHelper` serves, because a failover hands the same run to the next VPS.
+    private func configureHelperClient() -> TunnelHelperClient {
         let helper = TunnelHelperClient()
         helper.onLog = { [weak self] line in
             Task { @MainActor in
@@ -2640,8 +2959,14 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         helper.onUnexpectedStop = { [weak self, weak helper] status in
             Task { @MainActor in
                 guard let self else { return }
-                guard self.connectionAttemptId == attemptId,
-                      self.tunnelHelper === helper,
+                if let helper, self.tunnelHelper === helper, self.isHoldingTunnel {
+                    self.heldTunnelStopped(helper, status: status)
+                    return
+                }
+                let attemptId = self.connectionAttemptId
+                guard helper != nil, self.tunnelHelper === helper,
+                      let profile = self.activeProfile,
+                      let remoteIP = self.activeRemoteIP,
                       (self.state.isConnected || self.isReconnecting) else {
                     self.recordStaleCallback(
                         "helper_stop",
@@ -2660,9 +2985,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 self.disconnectSync(nextState: .error("Tunnel stopped (\(status))"))
             }
         }
-        helper.onNetworkRefresh = { [weak self] fingerprint in
+        helper.onNetworkRefresh = { [weak self, weak helper] fingerprint in
             Task { @MainActor in
-                guard let self, self.connectionAttemptId == attemptId else { return }
+                guard let self, let helper, self.tunnelHelper === helper, !self.isHoldingTunnel else { return }
+                let attemptId = self.connectionAttemptId
                 if let prev = self.lastPathSnapshot, let fingerprint {
                     self.lastPathSnapshot = NetworkPathSnapshot(
                         isUp: prev.isUp,
@@ -2680,6 +3006,19 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         return helper
     }
 
+    /// The held run ended by itself (hev crashed, or the daemon is gone). Its routes went with
+    /// it. PF rules, if any, still block, so the client is kept to change and release them.
+    private func heldTunnelStopped(_ helper: TunnelHelperClient, status: String) {
+        tunnelRun = nil
+        recordEvent(category: .helper, eventName: "failover_tunnel_lost", reasonCode: "helper_stopped", detail: status)
+        if helper.mayHoldKillSwitch {
+            appendLog("[VPN] The kept tunnel stopped (\(status)); the system kill switch still blocks traffic")
+        } else {
+            appendLog("[VPN] The kept tunnel stopped (\(status)); traffic is not protected until the next VPS is connected")
+            dropTunnel()
+        }
+    }
+
     private func restartTunnelHelperOnly(profile: VPNProfile, remoteIP: String, attemptId: UUID) async {
         guard connectionAttemptId == attemptId, !isRepairingHelper else { return }
         isRepairingHelper = true
@@ -2687,13 +3026,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let ownsEpisode = beginRecoveryEpisode("helper_repair", reason: "tunnel helper stopped unexpectedly")
 
         let oldHelper = tunnelHelper
-        let port = UInt16(clamping: max(1024, min(65535, profile.socksPort)))
-        let bypassCidrs = SplitTunnelCIDR.effectiveBypassCIDRs(
-            bypassLAN: profile.bypassLAN,
-            bypassChinaIPs: profile.bypassChinaIPs,
-            customBypassCIDRs: profile.customBypassCIDRs
-        )
-        let proxyCidrs = profile.customProxyCIDRs.compactMap(SplitTunnelCIDR.normalize)
+        tunnelRun = nil
+        var settings = TunnelRunSettings(profile: profile, ipv6TcpEnabled: false)
+        let port = settings.socksPort
+        let bypassCidrs = settings.bypassCidrs
 
         if let oldHelper {
             let gate = await Self.gateHelperRepair(
@@ -2725,19 +3061,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         _ = await oldHelper?.stopAsync(preserveKillSwitch: profile.systemKillSwitch)
         guard connectionAttemptId == attemptId else { return }
 
-        let replacement = configureHelperClient(profile: profile, remoteIP: remoteIP, attemptId: attemptId)
-        let ipv6Supported = await probeIPv6Support(socksPort: port)
+        let replacement = configureHelperClient()
+        settings.ipv6TcpEnabled = await probeIPv6Support(socksPort: port)
         guard connectionAttemptId == attemptId else { return }
         do {
-            let utunName = try await replacement.start(
-                socksPort: port,
-                vpsIP: remoteIP,
-                sshPort: profile.port,
-                ipv6TcpEnabled: ipv6Supported,
-                bypassCidrs: bypassCidrs,
-                proxyCidrs: proxyCidrs,
-                dnsServers: profile.dnsServers,
-                hevConfig: profile.hevConfig,
+            let utunName = try await startRun(
+                replacement,
+                settings: settings,
+                profile: profile,
+                remoteIP: remoteIP,
                 enableSystemKillSwitch: profile.systemKillSwitch
             )
             guard connectionAttemptId == attemptId else {
@@ -2745,6 +3077,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 return
             }
             activeUtunName = utunName
+            tunnelRun = TunnelRun(settings: settings, utunName: utunName)
             if !isReconnecting {
                 state = .connected(utunName: utunName, remoteIP: remoteIP, socksPort: Int(port))
             }

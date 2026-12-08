@@ -226,6 +226,8 @@ final class HelperSocketTests: XCTestCase {
         XCTAssertEqual(TunnelHelperClient.defaultTimeoutSeconds(forCommand: "stop"), 8.0)
         XCTAssertEqual(TunnelHelperClient.defaultTimeoutSeconds(forCommand: "killswitch"), 8.0)
         XCTAssertEqual(TunnelHelperClient.defaultTimeoutSeconds(forCommand: "poll"), 4.0)
+        XCTAssertGreaterThan(TunnelHelperClient.defaultTimeoutSeconds(forCommand: "move_vps"), HelperSocket.vpsMoveWaitSeconds,
+                             "the app must outwait the daemon, or it never hears why a move failed")
         XCTAssertEqual(TunnelHelperClient.defaultTimeoutSeconds(forCommand: "info"), 4.0)
     }
 

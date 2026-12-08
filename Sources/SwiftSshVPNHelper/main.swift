@@ -910,6 +910,36 @@ private func dispatch(requestData: Data, peer: PeerCredentials, state: HelperDae
         FileManager.default.createFile(atPath: "\(session.runDir)/refresh_routes", contents: Data())
         return HelperControlResponse(ok: true, runId: session.runId, status: "refresh_requested")
 
+    case "move_vps":
+        // Asks the running vpn-helper.sh to route another VPS around the tunnel, and waits for
+        // its answer. The tunnel, its routes and DNS stay up. Not on the lifecycle queue, so a
+        // stop does not wait for it.
+        guard let vpsIP = req.vpsIP?.trimmingCharacters(in: .whitespacesAndNewlines), isValidIP(vpsIP) else {
+            return HelperControlResponse(ok: false, error: "Invalid VPS IP address")
+        }
+        guard let session = state.currentSession(requestedRunId: req.runId),
+              HelperRunOwnership.routeRefreshAllowed(requestedRunId: req.runId, activeRunId: session.runId) else {
+            return HelperControlResponse(ok: false, error: "No active run \(req.runId ?? "(none)") to move", runId: req.runId, status: "stopped")
+        }
+        let movedFile = "\(session.runDir)/vps_moved"
+        try? FileManager.default.removeItem(atPath: movedFile)
+        do {
+            try vpsIP.write(toFile: "\(session.runDir)/vps_move", atomically: true, encoding: .utf8)
+        } catch {
+            return HelperControlResponse(ok: false, error: error.localizedDescription, runId: session.runId)
+        }
+        let moveDeadline = Date().addingTimeInterval(HelperSocket.vpsMoveWaitSeconds)
+        while Date() < moveDeadline {
+            let answer = try? String(contentsOfFile: movedFile, encoding: .utf8)
+            if let added = HelperRunOwnership.vpsMoveResult(answer, vpsIP: vpsIP) {
+                return added
+                    ? HelperControlResponse(ok: true, runId: session.runId, status: "moved")
+                    : HelperControlResponse(ok: false, error: "No route to \(vpsIP) could be added", runId: session.runId)
+            }
+            usleep(50_000)
+        }
+        return HelperControlResponse(ok: false, error: "The helper did not move the VPS route in time", runId: session.runId)
+
     default:
         return HelperControlResponse(ok: false, error: "Unsupported helper command")
     }
