@@ -383,7 +383,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// True while a failover keeps the previous VPS's tunnel up. Nothing serves its SOCKS port
     /// until the next VPS is connected, so traffic sent into it is refused instead of leaving
     /// outside the VPN.
-    private var isHoldingTunnel = false
+    private var isHoldingTunnel = false {
+        didSet {
+            guard !isHoldingTunnel else { return }
+            heldPathMonitor?.cancel()
+            heldPathMonitor = nil
+        }
+    }
+    /// Watches the network while the tunnel is held, when `pathMonitor` is off.
+    private var heldPathMonitor: NWPathMonitor?
     private var tunnelHeldSince: Date?
     /// The held run while a failover's replacement for it is starting.
     private var supersededHelper: TunnelHelperClient?
@@ -952,6 +960,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         if holdTunnel, tunnelHelper != nil {
             if !isHoldingTunnel { tunnelHeldSince = Date() }
             isHoldingTunnel = true
+            if heldPathMonitor == nil { watchNetworkWhileHolding() }
         } else {
             dropTunnel()
         }
@@ -2373,6 +2382,30 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         isHoldingTunnel = false
         tunnelHeldSince = nil
         heldDialAddress = nil
+    }
+
+    /// Asks the helper for a rebuild when the uplink comes back during a failover, as
+    /// `startConnectivityObservers` does while connected: the helper's pin on the gateway must
+    /// not outlive its network, and the helper cannot see a new network with the same addresses.
+    private func watchNetworkWhileHolding() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            let current = NetworkPathSnapshot(
+                isUp: path.status == .satisfied,
+                interfaces: NetworkPathSnapshot.uplinkInterfaces(from: path.availableInterfaces.map(\.name))
+            )
+            Task { @MainActor [weak self, weak monitor] in
+                guard let self, let monitor, self.heldPathMonitor === monitor else { return }
+                // The first update is compared with what `pathMonitor` saw last.
+                let previous = self.lastPathSnapshot
+                self.lastPathSnapshot = current
+                guard let previous, NetworkPathSnapshot.returnedFromNoUplink(from: previous, to: current),
+                      self.tunnelRun != nil, let helper = self.tunnelHelper else { return }
+                await self.sendHelperRouteRefresh(helper, reasonCode: "uplink_returned", reason: "the uplink came back during the failover")
+            }
+        }
+        heldPathMonitor = monitor
+        monitor.start(queue: probeQueue)
     }
 
     private func failOver(to profile: VPNProfile, failures: Int) {

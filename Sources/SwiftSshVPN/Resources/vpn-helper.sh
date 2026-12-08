@@ -708,13 +708,14 @@ check_gateway_pin() {
 # nothing leaves outside the tunnel while the app fails over to a backup. Before this the app
 # stopped the helper first, and on 2026-12-08 the Mac was without the tunnel for 2 min 12 s.
 # The route is added again even for the same VPS: a retry often follows a network change. The
-# pin goes first and is learned afresh, as on every rebuild (see the pin notes above).
+# pin stays. Round 20: removing it here left the gateway unknown for 2 to 5 s, and the first ssh
+# to the backup failed with "Network is unreachable" in both switches. When the network changed,
+# the rebuild in the watchdog loop removes it; the app asks for that during a failover too.
 move_vps_route() {
     local target added
     target="$(cat "$VPS_MOVE_FILE" 2>/dev/null)"
     rm -f "$VPS_MOVE_FILE"
     [ -n "$target" ] || return 0
-    unpin_gateway_arp
     if [ "$target" != "$VPS_IP" ]; then
         if echo "$VPS_IP" | grep -q ":"; then
             /sbin/route -n delete -inet6 -host "$VPS_IP" >/dev/null 2>&1 || true

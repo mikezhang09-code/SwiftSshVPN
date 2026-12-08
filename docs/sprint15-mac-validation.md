@@ -45,10 +45,10 @@ About 20 minutes, on a hotspot. Turn on "Auto-failover to backup VPS", and have 
    done | tee ~/failover.txt
    ```
 
-4. **First VPS:** block ssh for 5 minutes. The rule removes itself. Your own ssh session to that VPS freezes too. Change 22 if its ssh port is different:
+4. **First VPS:** block ssh for 5 minutes. The rule removes itself. Your own ssh session to that VPS freezes too. Change both 22s if its ssh port is different:
 
    ```bash
-   sudo nohup sh -c 'iptables -I INPUT -p tcp --dport 22 -j DROP; sleep 300; iptables -D INPUT -p tcp --dport 22 -j DROP' >/dev/null 2>&1 &
+   sudo systemd-run --on-active=5min --timer-property=AccuracySec=1s iptables -D INPUT -p tcp --dport 22 -j DROP && sudo iptables -I INPUT -p tcp --dport 22 -j DROP
    ```
 
 5. **App:** wait, without touching anything, until it is connected to another VPS. Expected in the recorder: `utunN` on every line, never `en0`. The address goes from the first VPS to `blocked` to the backup.
@@ -56,3 +56,27 @@ About 20 minutes, on a hotspot. Turn on "Auto-failover to backup VPS", and have 
 7. **Disconnect during a switch.** Wait until the 5 minutes are over and reconnect to the first VPS. Repeat step 4, and press **Disconnect** when the log says "Keeping utunN up". Expected: the recorder shows `en0` within about 5 s, and web pages load without the VPN.
 8. **System kill switch.** Turn it on in both profiles and repeat steps 2, 4 and 5 once. Then disconnect and check that web pages load.
 9. Stop the recorder with Ctrl-C. Export a support bundle and upload it with `~/failover.txt` to `test_results/round20/`.
+
+## Round 20: results (2026-12-08, build `5388ab5`, hotspot)
+
+The log, the recorder and VPS 1's own log agree. ssh on VPS 1 was blocked at 21:25:21, 21:32:10 and 21:39:12. The second block came while the app was already on the backup, so nothing had to switch.
+
+| | Switch 1 | Switch 2 |
+|---|---|---|
+| ssh blocked on VPS 1 | 21:25:21 | 21:39:12 |
+| App gave up on VPS 1 and started the switch | 21:26:05 | 21:39:59 |
+| Backup took over | 21:26:18 | 21:40:07 |
+| Tries at the backup | 3 | 2 |
+| Recorder | `utun24` on every line | `utun24` on every line |
+
+- **Passed: no gap.** In both switches traffic went from VPS 1 to blocked to the backup, and never out on `en0`. On 2026-12-08 at 12:02 the gap was 2 min 12 s.
+- **Passed: PF released.** The bundle shows that PF rules were loaded for the second switch and released when the backup took over.
+- **Fault: the first try at the backup always failed** with "Network is unreachable", straight after the route move. The move removed the pin on the gateway's ARP entry, and the helper could not learn the gateway again for 2 to 5 s. In switch 1 the retry removed the pin again and failed the same way.
+- **Fixed, not yet tested on the Mac:** the move keeps the pin. The app now watches the network during a switch and asks the helper for a rebuild when the uplink comes back, because a pin must not outlive its network.
+- **Before switch 1** the connection to VPS 1 was lost from about 21:24:36 to 21:25:19, before any block. The app reconnected to VPS 1 by itself. The cause is not known.
+- **Changing VPS by hand is not covered.** At 21:38:17 the backup was disconnected and VPS 1 connected by hand. The recorder shows `en0` at 21:38:20 and 21:38:26. Disconnecting takes the tunnel down, as before.
+- **Not done:** Disconnect during a switch (step 7), and the system kill switch in both profiles (step 8).
+
+## Round 20b: steps on the Mac
+
+Build the branch again as in step 1 above; macOS asks for the admin password once. Then do steps 2 to 9, and upload to `test_results/round20b/`. Reconnect to the first VPS before each block. Expected in the log after "Keeping utunN up": the backup connects on the first try, with no "Network is unreachable".

@@ -276,6 +276,7 @@ final class HelperScriptTests: XCTestCase {
 
     /// A failover moves the VPS route while the tunnel stays up.
     func testTheVpsRouteMovesToTheBackupAndTheAnswerNamesIt() throws {
+        // Round 20: the pin must stay, or ssh to the backup fails until the gateway is learned again.
         let r = try run("""
         VPS_MOVE_FILE="$CONTROL_DIR/vps_move"; VPS_MOVED_FILE="$CONTROL_DIR/vps_moved"
         IFACE=en0; GATEWAY=192.168.71.1; GATEWAY6=""; VPS_IP=192.0.2.1; BYPASS_ADDED=1; BYPASS6_ADDED=0
@@ -292,12 +293,10 @@ final class HelperScriptTests: XCTestCase {
         """)
         XCTAssertEqual(r.output, """
         nothing asked: 192.0.2.1
-        unpin
         [helper] moving the VPS route from 192.0.2.1 to 192.0.2.2; the tunnel stays up
         route 192.0.2.2 en0 192.168.71.1
         pin
         answer: 192.0.2.2 ok vps=192.0.2.2 left=vps_moved 
-        unpin
         [helper] moving the VPS route from 192.0.2.2 to 192.0.2.3; the tunnel stays up
         route 192.0.2.3 en0 192.168.71.1
         pin
