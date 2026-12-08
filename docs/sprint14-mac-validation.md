@@ -50,13 +50,13 @@ for i in $(seq 200); do echo $i > 文件夹/sub/$i.txt; done
 
 ## Results
 
-Round 19, 2026-12-08, 14:46 to 15:24, build `57d25b7`, hotspot, Seoul VPS. From the log, the support bundle and the user's screenshots.
+Round 19, 2026-12-08, 14:46 to 15:50, build `57d25b7`, hotspot, Seoul VPS. From the log, the support bundle and the user's screenshots.
 
 | Step | Result |
 |---|---|
 | 1. Both directions | Passed. 200 files to the VPS in 27 s, and back together with `big.bin` (201 items in 30 s). Names intact. |
 | 2. Browsing during a transfer | Passed, as reported by the user. `big.bin` took 3 min 35 s to upload (0.5 MB/s). |
-| 3. Network switch | **Not tested.** `big.bin` was replaced without trouble, but neither the app nor the transfer logged a network change or a lost connection from 14:46 to 15:24. |
+| 3. Lost connection | Passed at 15:41 to 15:47, with the VPN off and Wi-Fi turned off for about a minute instead of a switch to home Wi-Fi. At 32.6 of 104.9 MB the window showed "Connection lost. Reconnecting…". Back on the hotspot it went on without **Resume**, and the checksum on the VPS is right. Not tried: a switch between two networks with the VPN connected. In the first run (15:14) the connection was never lost. |
 | 4. Check the copy | Passed. All three checksums are the same. The download was made before the Replace upload, and the VPS copy was checked after it. |
 | 5. Cancel | Passed. `ls -A` shows only `big.bin` and `文件夹`. |
 | 6. Same names | Passed. One question with 200 files; `0 files copied, 200 skipped`. |
