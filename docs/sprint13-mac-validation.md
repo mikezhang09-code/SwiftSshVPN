@@ -143,6 +143,10 @@ Expected: every switch recovers by itself. `gave up on a command` or `a command 
 
 **Not tested:** no failover happened, so the fix for round 18's second fault has only its unit test. The soak was not repeated.
 
+**Added on 2026-12-08:**
+- **The failover fix worked on the Mac** (build `57d25b7`, which contains this sprint). At 12:02:14, after three failed attempts, the app failed over to a second VPS. That one did not answer, and at 12:02:57 the app logged `could not be reached either; trying GCP-central in 2 s`. The third VPS was connected at 12:04:26. The line was still poor, and the user changed the hotspot and the VPS by hand at 12:05.
+- **Home internet loses packets to the VPSes without the VPN.** Late on 2026-12-07, on the home Wi-Fi with gateway 192.168.110.1: router 0 of 20 pings lost, Seoul 10 of 20, Tokyo 38 of 50, 168.138.193.187 50 of 50. From a server elsewhere all three answered every ping. The Wi-Fi of round 18b (192.168.71.1) was not measured.
+
 ## Results
 
 | Date | Build | Check | Result | Notes |
