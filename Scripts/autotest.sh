@@ -8,7 +8,7 @@
 #             and loading GitHub: the VPN must stay on VPS 1 without a full reconnect
 #   failover  ssh blocked on VPS 1 for 5 minutes: the app must move to VPS 2, without traffic
 #             leaving outside the VPN; then back to VPS 1 once the block has ended
-#   switch    a 200 MB upload while you switch the Mac to the other iPhone's hotspot: it must go
+#   switch    a 300 MB upload while you switch the Mac to the other iPhone's hotspot: it must go
 #             on soon after, and arrive intact
 #   small     500 small files up to VPS 1 and back
 #   cli-off   you turn command-line control off: the tool must be refused
@@ -16,7 +16,7 @@
 # Needs: the app built from this branch, running, with Preferences > Allow command-line control
 # on; ssh to VPS 1 by key, with sudo there without a password; sudo on this Mac (asked once).
 # Settings, as environment variables: VPS1_PROFILE (a1-ubuntu), VPS2_PROFILE (e2-ubuntu),
-# VPS1_SSH (user@host of VPS 1's profile), BIG_MB (200), SMALL_FILES (500), LOSSY_SECONDS (180),
+# VPS1_SSH (user@host of VPS 1's profile), BIG_MB (300), SMALL_FILES (500), LOSSY_SECONDS (180),
 # SWITCH_SSID (join this Wi-Fi network by itself in the switch test, instead of asking you),
 # VPNCTL (the tool), OUT (the results folder).
 #
@@ -29,7 +29,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CTL="${VPNCTL:-$ROOT/build/SwiftSshVPN.app/Contents/Resources/swiftsshvpnctl}"
 VPS1="${VPS1_PROFILE:-a1-ubuntu}"
 VPS2="${VPS2_PROFILE:-e2-ubuntu}"
-BIG_MB="${BIG_MB:-200}"
+BIG_MB="${BIG_MB:-300}"
 SMALL_FILES="${SMALL_FILES:-500}"
 LOSSY_SECONDS="${LOSSY_SECONDS:-180}"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
@@ -39,6 +39,8 @@ WORK="$BASE/work"
 TMPD="$(mktemp -d /tmp/swiftsshvpn-autotest.XXXXXX)"
 PF_ANCHOR="com.apple/swiftsshvpn-test"
 TRACE_URL="https://1.1.1.1/cdn-cgi/trace"
+# Cloudflare's speed test refuses 100 MB or more since December 2026; this one is capped by rate.
+DOWNLOAD_URL="${DOWNLOAD_URL:-https://sin-speed.hetzner.com/1GB.bin}"
 
 TESTS="$*"
 [ -n "$TESTS" ] || TESTS="lossy failover switch small cli-off"
@@ -71,7 +73,7 @@ die() { echo "STOP: $*"; exit 1; }
 
 jget() { plutil -extract "$2" raw -o - "$1" 2>/dev/null; }
 secs_of_day() { echo "$1" | awk -F: '{print $1 * 3600 + $2 * 60 + $3}'; }
-route_if() { /sbin/route -n get "$1" 2>/dev/null | awk '/interface:/{print $2; exit}'; }
+route_if() { route -n get "$1" 2>/dev/null | awk '/interface:/{print $2; exit}'; }
 egress_now() { curl -s -m 5 "$TRACE_URL" 2>/dev/null | sed -n 's/^ip=//p'; }
 
 # --- VPS 1 over ssh --------------------------------------------------------------------------
@@ -91,9 +93,9 @@ status_loop() {
     while :; do
         t="$(date +%s)"
         if "$CTL" --json status > "$f" 2>/dev/null; then
-            echo "$t,$(date +%T),$(jget "$f" status.state),$(jget "$f" status.profile),$(jget "$f" status.holdingTunnel),$(jget "$f" status.transfer.state),$(jget "$f" status.transfer.detail | tr ',' ';'),$(jget "$f" status.transfer.bytesDone)"
+            echo "$t,$(date +%T),$(jget "$f" status.state),$(jget "$f" status.profile),$(jget "$f" status.holdingTunnel),$(jget "$f" status.transfer.state),$(jget "$f" status.transfer.detail | tr ',' ';'),$(jget "$f" status.transfer.bytesDone),$(jget "$f" status.interface)"
         else
-            echo "$t,$(date +%T),unreachable,,,,,"
+            echo "$t,$(date +%T),unreachable,,,,,,"
         fi >> "$OUT/status.csv"
         sleep 1
     done
@@ -126,7 +128,7 @@ log_mark() { sleep 4; wc -l < "$OUT/app.log" | tr -d ' '; }
 log_since() { sed -n "$(($1 + 1)),\$p" "$OUT/app.log"; }
 
 start_recorders() {
-    echo "time,clock,state,profile,holding,transfer,phase,bytes" > "$OUT/status.csv"
+    echo "time,clock,state,profile,holding,transfer,phase,bytes,interface" > "$OUT/status.csv"
     echo "time,clock,ip,interface" > "$OUT/egress.csv"
     status_loop & BG_PIDS="$BG_PIDS $!"
     egress_loop & BG_PIDS="$BG_PIDS $!"
@@ -174,6 +176,14 @@ connect_to() {
         return 0
     fi
     cat "$TMPD/connect.txt"
+    warn connect "connecting to $1 failed: $(tail -1 "$TMPD/connect.txt"); trying once more in 5 s"
+    sleep 5
+    if "$CTL" connect "$1" --wait 120 > "$TMPD/connect.txt" 2>&1; then
+        event "connected to $1 at the second try"
+        sleep 5
+        return 0
+    fi
+    cat "$TMPD/connect.txt"
     return 1
 }
 
@@ -182,9 +192,13 @@ not_connected_rows() {
     awk -F, -v a="$1" -v b="$2" -v p="$3" 'NR > 1 && $1 >= a && $1 <= b && ($3 != "connected" || $4 != p) { n++ } END { print n + 0 }' "$OUT/status.csv"
 }
 
-# Public addresses seen between two times that are neither "blocked" nor a VPS of the profiles.
+# Seconds between two times when traffic got out ("clock address interface") on an interface
+# that is not the VPN's own utun. The address alone cannot tell: the Mac's own route may leave
+# from a VPS of the profiles, as through a Tailscale exit node on one (round 21).
 leaks_between() {
-    awk -F, -v a="$1" -v b="$2" -v ok=" $ALLOWED_IPS " 'NR > 1 && $1 >= a && $1 <= b && $3 != "blocked" && index(ok, " " $3 " ") == 0 { print $2 " " $3 " " $4 }' "$OUT/egress.csv"
+    local tunnels
+    tunnels=" $(awk -F, 'NR > 1 && $9 != "" { print $9 }' "$OUT/status.csv" | sort -u | tr '\n' ' ') "
+    awk -F, -v a="$1" -v b="$2" -v vpn="$tunnels" 'NR > 1 && $1 >= a && $1 <= b && $3 != "blocked" && $4 != "" && index(vpn, " " $4 " ") == 0 { print $2 " " $3 " " $4 }' "$OUT/egress.csv"
 }
 
 # --- Preflight ---------------------------------------------------------------------------------
@@ -240,7 +254,7 @@ step "The Mac's own public address, with the VPN off for a moment"
 sleep 5
 DIRECT_IP="$(egress_now)"
 [ -n "$DIRECT_IP" ] || DIRECT_IP="$(egress_now)"
-info setup "without the VPN, traffic leaves from ${DIRECT_IP:-unknown}"
+info setup "without the VPN, traffic leaves from ${DIRECT_IP:-unknown} on $(route_if 198.51.100.1)"
 
 echo "Reminder: System Kill Switch should be off in the profiles."
 start_recorders
@@ -253,8 +267,9 @@ info setup "build $(awk '/^build:/{print $2}' "$OUT/status-at-start.txt"), tests
 test_lossy() {
     step "Test lossy: 10% loss and 100 ms delay to $VPS1_ADDR:$VPS1_PORT for $LOSSY_SECONDS s"
     connect_to "$VPS1" || { fail lossy "could not connect to $VPS1"; return; }
-    curl -s -o /dev/null -m $((LOSSY_SECONDS + 240)) -w '%{http_code} %{size_download} %{speed_download}\n' \
-        'https://speed.cloudflare.com/__down?bytes=500000000' > "$OUT/lossy-download.txt" 2>&1 &
+    # 1 MB/s keeps the line busy without using much of the hotspot's data.
+    curl -s -o /dev/null --limit-rate 1M -m $((LOSSY_SECONDS + 60)) -w '%{http_code} %{size_download} %{speed_download}\n' \
+        "$DOWNLOAD_URL" > "$OUT/lossy-download.txt" 2>&1 &
     local download=$! code ok=0 n=0
     sleep 15
     local mark t_on t_off
@@ -293,7 +308,7 @@ test_lossy() {
     info lossy "\"keeping the SSH pool on a slow network\" $(grep -c "slow network" "$slice") time(s)"
     local got
     got="$(cat "$OUT/lossy-download.txt")"
-    if [ "${got%% *}" != 200 ]; then
+    if [ "${got%% *}" != 200 ] && [ "${got%% *}" != 206 ]; then
         warn lossy "the download was refused (HTTP ${got%% *}); only the GitHub loads count"
     else
         case "$download_exit" in
@@ -346,11 +361,9 @@ test_failover() {
         at="$(echo "$line" | sed -n 's/^\[\([0-9:]*\)\].*/\1/p')"
         info failover "\"Auto-failing over\" $(($(secs_of_day "$at") - $(secs_of_day "$clock_block"))) s after the block (round 20: 44 to 54 s)"
     fi
-    local leaks direct
+    local leaks
     leaks="$(leaks_between "$t_block" $((t_conn + 10)))"
-    direct="$(echo "$leaks" | awk -v d="$DIRECT_IP" 'd != "" && $2 == d')"
-    if [ -n "$direct" ]; then fail failover "traffic left outside the VPN: $(echo "$direct" | head -3 | tr '\n' ';')"
-    elif [ -n "$leaks" ]; then warn failover "an address that is no VPS of the profiles: $(echo "$leaks" | head -3 | tr '\n' ';')"
+    if [ -n "$leaks" ]; then fail failover "traffic left outside the VPN ($(echo "$leaks" | wc -l | tr -d ' ') s): $(echo "$leaks" | head -3 | tr '\n' ';')"
     else pass failover "no traffic left outside the VPN during the switch"; fi
     local held
     held="$(awk -F, -v a="$t_block" -v b="$t_conn" 'NR > 1 && $1 >= a && $1 <= b && ($5 == "true" || $5 == "1") { n++ } END { print n + 0 }' "$OUT/status.csv")"
@@ -368,24 +381,29 @@ test_failover() {
 
 # --- Test: transfer during a network switch ----------------------------------------------------
 
+# The time the switch was asked for is in SWITCH_ASKED, when it was done in SWITCH_DONE.
+SWITCH_ASKED=0
+SWITCH_DONE=0
 switch_network() {
+    SWITCH_ASKED="$(date +%s)"
     if [ -n "${SWITCH_SSID:-}" ]; then
         local device answer
         device="$(networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/ { getline; print $2; exit }')"
         answer="$(networksetup -setairportnetwork "$device" "$SWITCH_SSID" 2>&1)"
         if [ -z "$answer" ]; then
+            SWITCH_DONE="$(date +%s)"
             event "joined $SWITCH_SSID"
             return
         fi
         echo "   Could not join $SWITCH_SSID by itself: $answer"
     fi
     printf '\a'
-    (say "Switch to the other hotspot now" 2>/dev/null &)
+    (say "Switch now" 2>/dev/null &)
     echo
-    echo ">>> Now switch the Mac's Wi-Fi to the OTHER iPhone's hotspot."
-    echo ">>> Press Enter at the moment you click it."
+    echo ">>> SWITCH NOW to the other iPhone's hotspot, then press Enter."
     read -r _
-    event "switched to the other hotspot"
+    SWITCH_DONE="$(date +%s)"
+    event "switched to the other hotspot ($((SWITCH_DONE - SWITCH_ASKED)) s after being asked)"
 }
 
 test_switch() {
@@ -397,18 +415,27 @@ test_switch() {
     fi
     local mine
     mine="$(shasum -a 256 "$big" | awk '{print $1}')"
+    if [ -z "${SWITCH_SSID:-}" ]; then
+        # Round 21: the upload took 30 s, and ended before the switch it waited for.
+        printf '\a'
+        (say "Get ready to switch hotspots" 2>/dev/null &)
+        echo
+        echo ">>> Get ready: open the Wi-Fi menu so that the OTHER iPhone's hotspot is one click away."
+        echo ">>> Press Enter when ready. The upload starts, and a few seconds later it says \"Switch now\"."
+        read -r _
+    fi
     local mark
     mark="$(log_mark)"
     "$CTL" upload "$big" --to '~' --existing replace > "$TMPD/upload.txt" 2>&1 \
         || { fail switch "the upload did not start: $(cat "$TMPD/upload.txt")"; return; }
     event "upload started"
-    local quarter=$((BIG_MB * 1048576 / 4)) bytes state f="$TMPD/switch.json"
+    local tenth=$((BIG_MB * 1048576 / 10)) bytes state f="$TMPD/switch.json"
     while :; do
         "$CTL" --json status > "$f" 2>/dev/null
         state="$(jget "$f" status.transfer.state)"
         bytes="$(jget "$f" status.transfer.bytesDone)"
         [ "$state" = running ] || break
-        [ "${bytes:-0}" -ge "$quarter" ] && break
+        [ "${bytes:-0}" -ge "$tenth" ] && break
         sleep 1
     done
     if [ "$state" != running ]; then
@@ -416,32 +443,42 @@ test_switch() {
         return
     fi
     switch_network
-    local t_switch
-    t_switch="$(date +%s)"
     "$CTL" wait transfer --timeout 900 > "$OUT/switch-wait.txt" 2>&1
     local waited=$? t_end
     t_end="$(date +%s)"
     event "upload ended"
-    if [ "$waited" = 0 ]; then pass switch "the upload finished, $((t_end - t_switch)) s after the switch"
-    else fail switch "the upload did not finish: $(tail -1 "$OUT/switch-wait.txt")"; fi
-
-    # The longest time without progress, from the switch on.
-    local stall
-    stall="$(awk -F, -v a="$t_switch" -v b="$t_end" 'NR > 1 && $1 >= a && $1 <= b && $6 == "running" {
-            if (last == "") { last = $1; prev = $8; next }
-            if ($8 + 0 > prev + 0) { if ($1 - last > max) max = $1 - last; last = $1; prev = $8 } }
-        END { if (last != "" && b - last > max) max = b - last; print max + 0 }' "$OUT/status.csv")"
-    if [ "$stall" -le 20 ]; then pass switch "it stalled for at most $stall s after the switch (round 19: 29 s)"
-    elif [ "$stall" -le 35 ]; then warn switch "it stalled for $stall s after the switch (target 10 to 15 s)"
-    else fail switch "it stalled for $stall s after the switch"; fi
+    local last_running
+    last_running="$(awk -F, 'NR > 1 && $6 == "running" { t = $1 } END { print t + 0 }' "$OUT/status.csv")"
+    if [ "$waited" != 0 ]; then
+        fail switch "the upload did not finish: $(tail -1 "$OUT/switch-wait.txt")"
+    elif [ "$last_running" -lt "$SWITCH_DONE" ]; then
+        warn switch "the upload ended $((SWITCH_DONE - last_running)) s before the switch was done, so the switch was not tested; try a larger BIG_MB"
+    else
+        pass switch "the upload finished, $((t_end - SWITCH_DONE)) s after the switch"
+        # The longest time without progress, counted from when the switch was asked for.
+        local stall
+        stall="$(awk -F, -v a="$SWITCH_ASKED" -v b="$t_end" 'NR > 1 && $1 >= a && $1 <= b && $6 == "running" {
+                if (last == "") { last = $1; prev = $8; next }
+                if ($8 + 0 > prev + 0) { if ($1 - last > max) max = $1 - last; last = $1; prev = $8 } }
+            END { if (last != "" && b - last > max) max = b - last; print max + 0 }' "$OUT/status.csv")"
+        if [ "$stall" -le 20 ]; then pass switch "it stalled for at most $stall s around the switch (round 19: 29 s)"
+        elif [ "$stall" -le 35 ]; then warn switch "it stalled for $stall s around the switch (target 10 to 15 s)"
+        else fail switch "it stalled for $stall s around the switch"; fi
+    fi
     log_mark > /dev/null
     info switch "\"no answer for 8 s\" logged: $(log_since "$mark" | grep -c "no answer for")x; transfer reconnects: $(log_since "$mark" | grep -c "connection lost after")"
-    info switch "VPN not connected to $VPS1 for $(not_connected_rows "$t_switch" "$t_end" "$VPS1") s after the switch"
+    info switch "VPN not connected to $VPS1 for $(not_connected_rows "$SWITCH_ASKED" "$t_end" "$VPS1") s after the switch; no traffic got out for $(awk -F, -v a="$SWITCH_ASKED" -v b="$t_end" 'NR > 1 && $1 >= a && $1 <= b && $3 == "blocked" { n++ } END { print n + 0 }' "$OUT/egress.csv") s"
 
-    local theirs
-    theirs="$(vps1 "sha256sum r21-big.bin" 2>/dev/null | awk '{print $1}')"
-    if [ -n "$theirs" ] && [ "$theirs" = "$mine" ]; then pass switch "checksums match"
-    else fail switch "checksums differ (Mac $mine, VPS ${theirs:-none})"; fi
+    # ssh to VPS 1 may fail while the new network settles.
+    local theirs="" tries=0
+    while [ -z "$theirs" ] && [ "$tries" -lt 9 ]; do
+        theirs="$(vps1 "sha256sum r21-big.bin" 2>/dev/null | awk '{print $1}')"
+        [ -n "$theirs" ] || sleep 10
+        tries=$((tries + 1))
+    done
+    if [ -z "$theirs" ]; then fail switch "could not read the checksum on VPS 1 for 90 s"
+    elif [ "$theirs" = "$mine" ]; then pass switch "checksums match"
+    else fail switch "checksums differ (Mac $mine, VPS $theirs)"; fi
 }
 
 # --- Test: many small files --------------------------------------------------------------------

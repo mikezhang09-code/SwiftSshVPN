@@ -489,11 +489,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         appendLog("Starting \(profile.proxyMode.rawValue) for \(profile.username)@\(profile.hostname):\(profile.port) (build \(BuildInfo.commit))")
 
         let direct = directOpenSshCandidate(for: profile)
-        if direct == nil, !isHoldingTunnel {
+        let previousStop = !isHoldingTunnel && !TunnelHelperClient.pendingStops.isIdle
+        if direct == nil, !isHoldingTunnel, !previousStop {
             startLibsshSetup(profile: profile)
             return
         }
         Task { @MainActor in
+            if previousStop {
+                guard await self.waitForPreviousTunnelStop(attemptId: attemptId) else { return }
+            }
             if self.isHoldingTunnel {
                 guard await self.pointHeldTunnel(at: profile, attemptId: attemptId) else { return }
             }
@@ -503,6 +507,24 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 self.startLibsshSetup(profile: profile)
             }
         }
+    }
+
+    nonisolated static let previousTunnelStopWaitSeconds: TimeInterval = 8
+
+    /// Waits until the helper has removed the previous run: a connect right after a disconnect,
+    /// such as `swiftsshvpnctl connect` to another VPS, otherwise sends its first ssh connection
+    /// into the old tunnel. False when this attempt was cancelled meanwhile.
+    private func waitForPreviousTunnelStop(attemptId: UUID) async -> Bool {
+        let started = Date()
+        let done = await TunnelHelperClient.pendingStops.waitUntilIdle(timeout: Self.previousTunnelStopWaitSeconds)
+        guard connectionAttemptId == attemptId, state.isBusy else { return false }
+        let waited = Int(Date().timeIntervalSince(started) * 1000)
+        if done {
+            appendLog("[VPN] Waited \(waited) ms for the previous tunnel to be removed")
+        } else {
+            appendLog("[VPN] The previous tunnel is still being removed after \(Int(Self.previousTunnelStopWaitSeconds)) s; connecting anyway")
+        }
+        return true
     }
 
     func refreshHelperStatus() {
