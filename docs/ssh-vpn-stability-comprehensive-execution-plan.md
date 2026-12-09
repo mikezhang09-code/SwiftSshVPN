@@ -1033,6 +1033,16 @@ Implement D1–D4, run the integration matrix, compare performance against the S
   - **Explained:** round 4's Chrome leak was connections opened before Connect. With Chrome restarted after Connect, nothing left outside the tunnel. The one flagged packet was the kernel's ICMPv6 port-unreachable reply to a stray QUIC packet.
   - **Script fixes:** the leak check sets ICMP error replies apart and labels QUIC as UDP; cleanup waits up to 30 s for the Tailscale exit node to carry traffic again; the soak notes when sudo expires during a sleep.
 
+### Command-line control (built 2026-12-09, with Sprint 15 part 2)
+
+Later sprints have their own documents (`sprint5-mac-validation.md` to `sprint15-part2-mac-validation.md`). Planned for after Sprint 15, but built on its branch at the user's request so round 21 can try it: a command-line tool, so that a test can be run by a script or another assistant on the Mac without clicking through the app. Steps are test 5 of round 21.
+
+- **Commands:** `swiftsshvpnctl status`, `profiles`, `connect <profile name>`, `disconnect`, `bundle <file>`, `log [N]`, `upload` and `download`, and `wait connected|disconnected|transfer`. `--wait S` makes a command wait for its result; `--json` prints JSON.
+- **Off by default.** A setting in the app turns it on.
+- **Only the Mac user's own account can use it.** It talks to the app over a local socket, `control.sock` in the app's Application Support folder, with mode 0600; the app also checks each caller's user id. Not a URL scheme: any web page could open one and, for example, disconnect the VPN.
+- **It cannot change anything else:** not profiles, credentials or the kill switch settings.
+- **Done when:** a Mac round connects, switches VPS, disconnects and exports a bundle from Terminal alone, and the tool is refused while the setting is off.
+
 ## Review evidence and limitations
 
 Reviewed history through `c8f67a6`, including:

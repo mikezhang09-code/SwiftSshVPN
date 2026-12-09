@@ -5,6 +5,7 @@
 - **A slow connection is not mistaken for a dead one.** When every worker looks stuck, the app tests the tunnel with two connections. They now run at the same time and may take 4 s each; before, they ran one after the other with 2.5 s each. If both fail but data still arrived from the VPS in the last 5 s, the app keeps the connection. The log then says "keeping the SSH pool on a slow network". A connection with no data at all is still given up after one 4 s wait.
 - **A transfer reconnects soon after a network change.** The file window watches the network itself. After a change it asks the server for an answer and closes the connection if none arrives within 8 s, so the transfer reconnects at once. In round 19 it waited 29 s each time for ssh's keepalive. The log says "[Files] no answer for 8 s after the network changed; reconnecting the transfer".
 - **Small files are copied faster.** Up to 32 files of 256 KB or less go at once; large files stay at 6. A small upload now needs three round trips instead of five. In round 19, 200 small files took 27 s.
+- **A command-line tool, `swiftsshvpnctl`.** It is in the app's `Contents/Resources` folder and is off until Preferences > Allow command-line control is on. It works only from your own macOS account. It can report the status, connect (switching VPS if needed), disconnect, write a support bundle, show the log and copy files. It cannot change profiles, passwords or settings. Every command it sends is written to the app's log as a `[CLI]` line. `swiftsshvpnctl help` lists the commands.
 
 ## Round 21: steps
 
@@ -102,7 +103,43 @@ Expected: the log says "no answer for 8 s after the network changed; reconnectin
 
 Expected: both show 500. The log's "upload started" and "finished" lines are well under 67 s apart (500 files at round 19's 0.13 s each).
 
+### Test 5: the command-line tool (10 minutes)
+
+16. **App:** Preferences (the gear) > turn on **Allow command-line control**.
+17. **Mac:** make a short name for the tool, then look at the state and the profiles:
+
+    ```bash
+    alias vpnctl="$PWD/build/SwiftSshVPN.app/Contents/Resources/swiftsshvpnctl"
+    vpnctl status
+    vpnctl profiles
+    ```
+
+    Expected: `state: connected`, and a `*` next to the VPS in use. Use the names `profiles` shows in the next steps.
+
+18. **Mac:** switch to VPS 2 and back, timing each:
+
+    ```bash
+    date +%T; vpnctl connect e2-ubuntu --wait 90
+    date +%T; vpnctl connect a1-ubuntu --wait 90
+    ```
+
+    Expected: each ends with `state: connected` and the right profile, and says how long it waited.
+
+19. **Mac:** copy a folder up and back, then write a bundle:
+
+    ```bash
+    cp -R ~/small ~/cli-small
+    vpnctl upload ~/cli-small --to '~' --wait 300
+    vpnctl download '~/cli-small' --to ~/Downloads --wait 300
+    ls ~/Downloads/cli-small | wc -l
+    vpnctl bundle ~/round21-cli.json
+    ```
+
+    Keep the quotes around `'~'` and `'~/cli-small'`: they mean VPS 1's home folder, not the Mac's. The folder after `--to` must exist already. Expected: both transfers end with `transfer: finished`, and the count is 500.
+
+20. **App:** turn **Allow command-line control** off. **Mac:** `vpnctl status; echo "exit $?"`. Expected: it refuses, with exit 3.
+
 ### Finish
 
-16. **App:** export a support bundle while still connected.
-17. Upload the bundle and `logs/disconnects.log` to `test_results/round21/`, with the times you wrote down.
+21. **App:** export a support bundle while still connected.
+22. Upload the bundle, `~/round21-cli.json` and `logs/disconnects.log` to `test_results/round21/`, with the times you wrote down.
