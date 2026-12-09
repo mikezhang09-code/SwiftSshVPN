@@ -4,6 +4,7 @@ import Darwin
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     weak var vpnManager: VPNManager?
+    weak var commandLineControl: CommandLineControlService?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns")
@@ -15,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
+            commandLineControl?.stop()
             vpnManager?.disconnectSync()
         }
     }
@@ -119,6 +121,7 @@ struct SwiftSshVPNApp: App {
     private let store: ProfileStore
     private let vpn: VPNManager
     private let files: FileTransferModel
+    private let control: CommandLineControlService
 
     init() {
         // Must run before anything opens a socket. The app writes to raw sockets on several
@@ -133,11 +136,14 @@ struct SwiftSshVPNApp: App {
         let manager = VPNManager(store: profileStore)
         store = profileStore
         vpn = manager
-        files = FileTransferModel(
+        let fileModel = FileTransferModel(
             makeLaunch: { [weak manager] in manager?.makeSftpLaunch(for: $0) },
             log: { [weak manager] in manager?.appendLog($0) }
         )
+        files = fileModel
+        control = CommandLineControlService(store: profileStore, vpn: manager, files: fileModel)
         appDelegate.vpnManager = manager
+        appDelegate.commandLineControl = control
         if profileStore.autoConnectOnLaunch, let selected = profileStore.selectedProfile {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 500_000_000)

@@ -74,6 +74,7 @@ jobs:
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp "$BIN_DIR/SwiftSshVPN" "$APP/Contents/MacOS/SwiftSshVPN"
           cp "$BIN_DIR/SwiftSshVPNHelper" "$APP/Contents/Resources/SwiftSshVPNHelper"
+          cp "$BIN_DIR/swiftsshvpnctl" "$APP/Contents/Resources/swiftsshvpnctl"
           cp Sources/SwiftSshVPN/Resources/hev-socks5-tunnel \
              Sources/SwiftSshVPN/Resources/vpn-helper.sh \
              Sources/SwiftSshVPN/Resources/AppIcon.icns \

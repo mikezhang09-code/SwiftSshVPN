@@ -1278,6 +1278,11 @@ struct AppPreferencesPopover: View {
 
             Toggle("Auto-connect on App Launch", isOn: $store.autoConnectOnLaunch)
             Toggle("Auto-failover to backup VPS (after 3 retries)", isOn: $store.autoFailover)
+            Toggle("Allow command-line control", isOn: $store.allowCommandLineControl)
+            Text("For swiftsshvpnctl in the app's Resources folder: status, connect, disconnect, support bundles and file transfers, from your macOS account only. It cannot change profiles or settings.")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             if let launchError {
                 Text(launchError)

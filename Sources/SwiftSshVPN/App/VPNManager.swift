@@ -4675,6 +4675,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         )
     }
 
+    // MARK: - Command-line control
+
+    var activeProfileID: UUID? { activeProfile?.id }
+    var activeProfileName: String? { activeProfile?.name }
+    /// True while a failover keeps the previous VPS's tunnel up, with traffic blocked.
+    var holdsTunnelForFailover: Bool { isHoldingTunnel }
+    /// The log as it is now; `logs` trails it.
+    var currentLogLines: [String] { logBuffer.lines }
+
     func exportSupportBundleData() throws -> Data {
         let endpoint = activeProfile.map { "\($0.username)@\($0.hostname):\($0.port)" }
         let snapshot = metricsCollector.buildSnapshot(

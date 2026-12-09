@@ -349,18 +349,36 @@ final class FileTransferModel: ObservableObject {
 
     func copySelection(_ direction: TransferDirection) {
         let (from, to) = direction == .upload ? (mac, server) : (server, mac)
-        let sources = from.selectedPaths
-        guard !status.isBusy, let profile, let folder = to.folder, !sources.isEmpty else { return }
+        guard let folder = to.folder else { return }
         let status = status
+        startTransfer(direction, sources: from.selectedPaths, destination: folder) { conflicts in
+            await status.ask(conflicts)
+        }
+    }
+
+    /// Starts a transfer with the VPS on show; `choose` picks another first. Returns why it
+    /// cannot start, or nil.
+    @discardableResult
+    func startTransfer(
+        _ direction: TransferDirection,
+        sources: [TransferPath],
+        destination: TransferPath,
+        resolveConflicts: @escaping TransferJob.ResolveConflicts
+    ) -> String? {
+        guard !status.isBusy else {
+            return "Another transfer is running or waiting to be resumed in the Files window."
+        }
+        guard let profile else { return "No VPS is chosen for file transfers." }
+        guard !sources.isEmpty else { return "Nothing to copy." }
         let token = UUID()
         currentToken = token
         let newJob = TransferJob(
             direction: direction,
             sources: sources,
-            destination: folder,
+            destination: destination,
             serverName: Self.serverName(profile),
             connect: connector(for: profile),
-            resolveConflicts: { conflicts in await status.ask(conflicts) },
+            resolveConflicts: resolveConflicts,
             onProgress: { [weak self] progress in
                 Task { @MainActor in self?.update(progress, token: token) }
             }
@@ -369,6 +387,7 @@ final class FileTransferModel: ObservableObject {
         status.direction = direction
         log("[Files] \(Self.word(direction)) started: \(sources.count) selected")
         start(newJob)
+        return nil
     }
 
     /// Continues a transfer that a lost connection stopped.
@@ -428,6 +447,9 @@ final class FileTransferModel: ObservableObject {
         case .success(let summary):
             status.state = .finished(summary)
             log("[Files] finished: \(summary.copied) copied, \(summary.skipped) skipped, \(summary.problems.count) not copied")
+            for problem in summary.problems.prefix(10) {
+                log("[Files] not copied: \(problem.name): \(problem.reason)")
+            }
             self.job = nil
         case .failure(is CancellationError):
             cleanUp(job)
