@@ -80,3 +80,21 @@ The log, the recorder and VPS 1's own log agree. ssh on VPS 1 was blocked at 21:
 ## Round 20b: steps on the Mac
 
 Build the branch again as in step 1 above; macOS asks for the admin password once. Then do steps 2 to 9, and upload to `test_results/round20b/`. Reconnect to the first VPS before each block. Expected in the log after "Keeping utunN up": the backup connects on the first try, with no "Network is unreachable".
+
+## Rounds 20b and 20c: results (2026-12-08 and 2026-12-09, build `cb03577`, hotspot)
+
+The recorder, the support bundles and VPS 1's own log agree. Without this VPN the Mac uses a Tailscale exit node (`utun23`), so after a Disconnect the recorder shows that, not `en0`.
+
+| Test | Started the switch | Took over | Recorder during the switch | After Disconnect |
+|---|---|---|---|---|
+| 20b test 1: normal switch | 23:01:11 | VPS 2 after 5 s, first try | `utun24` only | |
+| 20b test 2: VPS 2 blocked too | 23:09:46 | GCP-east after 47 s; VPS 2 timed out | `utun24` only | internet back after 11 s |
+| 20b test 3: normal switch | 23:15:57 | VPS 2 after 3 s, first try | `utun24` only | internet back after 15 s |
+| 20c A: system kill switch in both profiles | 16:28:45 | VPS 2 after 7 s, first try | `utun24` only | internet back after 12 s |
+| 20c B: Disconnect during a switch | 16:36:31 | Disconnect pressed at 16:37:13, while trying GCP-east | `utun24` only | `en0` at 16:37:16, internet back at 16:37:18 |
+
+- **Passed: the fix from round 20.** Every reachable backup connected on the first try. "Network is unreachable" did not appear.
+- **Passed: no gap.** In all five tests traffic stayed in the tunnel until a backup took over or the user disconnected.
+- **Passed: the system kill switch.** In 20c A the bundle shows PF `blocking` on the backup after the switch, so PF stayed in force across it. After the Disconnect the internet came back.
+- **Passed: Disconnect during a switch.** The tunnel went down at once, GCP-east was never used, and the internet came back within 5 s.
+- **Not covered:** changing VPS by hand still takes the tunnel down for a few seconds (20b, 23:04:50 and 23:10:49).
