@@ -94,3 +94,41 @@ Ten checks passed, two failed and one gave a warning. Neither failure was the sl
 ## Round 21b
 
 These are the same steps as above, with the fixed build. The switch now asks you to get ready first (step 6).
+
+## Round 21b results (2026-12-09, build `642faca`)
+
+The user reported that the second iPhone's hotspot, the one switched to, was unstable that day.
+
+- **lossy: passed.** With a working download this time (Hetzner, capped at 1 MB/s), the download kept going for its full 240 s through the loss: 251 MB. The VPN stayed on VPS 1 with no full reconnect, and github.com loaded 27 times out of 27.
+- **failover: passed.** VPS 2 was in use 55 s after the block ("Auto-failing over" at 51 s). The tunnel was held for 4 s, and no traffic got out on any interface but the VPN's.
+- **The reconnect fix works.** Both connects after a disconnect logged "Waited 2861 ms" and "Waited 2979 ms for the previous tunnel to be removed". The one back to VPS 1 after the block connected at the first try.
+- **switch and small: not valid tests. The second hotspot could not reach VPS 1.**
+  - The Mac changed hotspot at 22:10:22, 16 s before the upload started, while the script was still waiting for Enter.
+  - From then on, every new ssh connection from that hotspot to VPS 1 timed out. VPS 1's sshd shows no connection from it, while VPS 1 accepted connections through VPS 2's address (the Tailscale exit node) at the same time.
+  - So the upload, the small files and the download all stopped with "Operation timed out".
+- **cli-off: passed.**
+
+**What the app did when VPS 1 could not be reached after the switch (for later work).**
+- After the switch, the fresh workers failed three times, at about 10 s each. Each time the app kept the old workers, which belonged to the old hotspot's address and could not work.
+- The liveness check found them dead only at 22:11:01, 38 s after the switch. The full reconnect then failed three more times, and failover to VPS 2 began at 22:11:33, 70 s after the switch.
+- Testing the old workers as soon as the first fresh attempt fails would start the full reconnect about 25 s sooner in this case. That check cannot run while a refresh is retried, so it needs the recovery steps reordered. Planned after Sprint 15, see the plan.
+
+**Script changes after round 21b:**
+- **No interfering:** a connect waits for a recovery or failover in progress instead of cutting it short. The script cut the app's failover to VPS 2 short at 22:11:35 by connecting back to VPS 1. The last step no longer connects at all.
+- **New record:** `reach.csv` says every 5 s whether VPS 1's ssh port answers, and on which interface. A failed transfer says so when the network could not reach VPS 1.
+- **Switch test:** it notices a network change before the upload begins. An upload that stopped with an error is a FAIL with its reason, not "try a larger BIG_MB". It reports when VPS 1 first answered directly after the switch.
+- **Small test:** a failed transfer no longer gets a PASS for its time.
+
+## Round 21c
+
+Only the two tests the hotspot spoiled, on a day both hotspots work:
+
+1. **Mac, on the second iPhone's hotspot:** check that it reaches VPS 1, then join the first hotspot again:
+
+   ```bash
+   nc -z -G 3 168.138.193.187 22 && echo ok
+   ```
+
+2. **Mac:** `git pull && ./build-app.sh && open build/SwiftSshVPN.app`, and turn on Allow command-line control.
+3. **Mac:** `caffeinate -dis Scripts/autotest.sh switch small`
+4. Upload the run folder to `test_results/round21c/`.

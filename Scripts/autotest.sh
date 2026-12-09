@@ -111,6 +111,17 @@ egress_loop() {
     done
 }
 
+# Every 5 s: whether VPS 1's ssh port answers, and on which interface. While the VPN is on VPS 1
+# that is the direct path from this network, so a "fail" here is the network, not the app.
+reach_loop() {
+    local result
+    while :; do
+        if nc -z -G 3 "$VPS1_ADDR" "$VPS1_PORT" > /dev/null 2>&1; then result=ok; else result=fail; fi
+        echo "$(date +%s),$(date +%T),$result,$(route_if "$VPS1_ADDR")" >> "$OUT/reach.csv"
+        sleep 5
+    done
+}
+
 # The app keeps its last 300 log lines; new ones are added to app.log every 3 s.
 log_loop() {
     touch "$OUT/app.log"
@@ -130,7 +141,9 @@ log_since() { sed -n "$(($1 + 1)),\$p" "$OUT/app.log"; }
 start_recorders() {
     echo "time,clock,state,profile,holding,transfer,phase,bytes,interface" > "$OUT/status.csv"
     echo "time,clock,ip,interface" > "$OUT/egress.csv"
+    echo "time,clock,vps1_ssh_port,interface" > "$OUT/reach.csv"
     status_loop & BG_PIDS="$BG_PIDS $!"
+    reach_loop & BG_PIDS="$BG_PIDS $!"
     egress_loop & BG_PIDS="$BG_PIDS $!"
     log_loop & BG_PIDS="$BG_PIDS $!"
 }
@@ -166,6 +179,11 @@ trap 'echo; echo "Stopped."; exit 130' INT TERM
 
 connect_to() {
     step "Connecting to $1"
+    # Round 21b: forcing a connect cut short a failover the app had just started.
+    if "$CTL" status 2>/dev/null | grep -qE '^state: (connecting|reconnecting)'; then
+        echo "   The app is recovering by itself; waiting up to 120 s first"
+        "$CTL" wait connected --timeout 120 > /dev/null 2>&1
+    fi
     if "$CTL" connect "$1" --wait 120 > "$TMPD/connect.txt" 2>&1; then
         event "connected to $1"
         sleep 5
@@ -185,6 +203,16 @@ connect_to() {
     fi
     cat "$TMPD/connect.txt"
     return 1
+}
+
+# "; VPS 1's ssh port did not answer directly ..." when reach.csv saw only failures then.
+reach_note() {
+    local counts
+    counts="$(awk -F, -v a="$1" -v b="$2" 'NR > 1 && $1 >= a - 5 && $1 <= b + 5 { if ($3 == "ok") ok++; else bad++ } END { print ok + 0, bad + 0 }' "$OUT/reach.csv")"
+    case "$counts" in
+        "0 0") ;;
+        "0 "*) echo "; VPS 1's ssh port did not answer at all then (${counts#* } tries), so this network could not reach it" ;;
+    esac
 }
 
 # Rows of status.csv between two times that are not "connected to $3".
@@ -415,6 +443,8 @@ test_switch() {
     fi
     local mine
     mine="$(shasum -a 256 "$big" | awk '{print $1}')"
+    local ready_mark
+    ready_mark="$(log_mark)"
     if [ -z "${SWITCH_SSID:-}" ]; then
         # Round 21: the upload took 30 s, and ended before the switch it waited for.
         printf '\a'
@@ -426,6 +456,10 @@ test_switch() {
     fi
     local mark
     mark="$(log_mark)"
+    if log_since "$ready_mark" | grep -q "\[Network\] Path changed"; then
+        warn switch "the network changed while you got ready, before the upload began; the switch is not tested"
+        return
+    fi
     "$CTL" upload "$big" --to '~' --existing replace > "$TMPD/upload.txt" 2>&1 \
         || { fail switch "the upload did not start: $(cat "$TMPD/upload.txt")"; return; }
     event "upload started"
@@ -438,8 +472,11 @@ test_switch() {
         [ "${bytes:-0}" -ge "$tenth" ] && break
         sleep 1
     done
-    if [ "$state" != running ]; then
-        warn switch "the upload ended ($state) before the switch; try a larger BIG_MB"
+    if [ "$state" = finished ]; then
+        warn switch "the upload finished before the switch; try a larger BIG_MB"
+        return
+    elif [ "$state" != running ]; then
+        fail switch "the upload $state before the switch: $(jget "$f" status.transfer.detail)$(reach_note "$(date +%s)" "$(date +%s)")"
         return
     fi
     switch_network
@@ -465,6 +502,10 @@ test_switch() {
         elif [ "$stall" -le 35 ]; then warn switch "it stalled for $stall s around the switch (target 10 to 15 s)"
         else fail switch "it stalled for $stall s around the switch"; fi
     fi
+    local reach
+    reach="$(awk -F, -v a="$SWITCH_DONE" 'NR > 1 && $1 >= a && $3 == "ok" { print $1 - a; exit }' "$OUT/reach.csv")"
+    if [ -n "$reach" ]; then info switch "VPS 1's ssh port answered directly $reach s after the switch"
+    else warn switch "VPS 1's ssh port never answered directly after the switch: the new network could not reach VPS 1"; fi
     log_mark > /dev/null
     info switch "\"no answer for 8 s\" logged: $(log_since "$mark" | grep -c "no answer for")x; transfer reconnects: $(log_since "$mark" | grep -c "connection lost after")"
     info switch "VPN not connected to $VPS1 for $(not_connected_rows "$SWITCH_ASKED" "$t_end" "$VPS1") s after the switch; no traffic got out for $(awk -F, -v a="$SWITCH_ASKED" -v b="$t_end" 'NR > 1 && $1 >= a && $1 <= b && $3 == "blocked" { n++ } END { print n + 0 }' "$OUT/egress.csv") s"
@@ -490,17 +531,19 @@ test_small() {
     local dir="$WORK/$name" back="$WORK/back-$RUN_ID" i
     mkdir -p "$dir" "$back"
     for i in $(seq 1 "$SMALL_FILES"); do echo "file $i" > "$dir/f$i.txt"; done
-    local t0 t1 t2
+    local t0 t1 t2 up_ok=1 down_ok=1
     t0="$(date +%s)"
-    "$CTL" upload "$dir" --to '~' --wait 900 > "$OUT/small-upload.txt" 2>&1 || fail small "upload: $(tail -1 "$OUT/small-upload.txt")"
+    "$CTL" upload "$dir" --to '~' --wait 900 > "$OUT/small-upload.txt" 2>&1 || up_ok=0
     t1="$(date +%s)"
-    "$CTL" download "~/$name" --to "$back" --wait 900 > "$OUT/small-download.txt" 2>&1 || fail small "download: $(tail -1 "$OUT/small-download.txt")"
+    "$CTL" download "~/$name" --to "$back" --wait 900 > "$OUT/small-download.txt" 2>&1 || down_ok=0
     t2="$(date +%s)"
     local up=$((t1 - t0)) down=$((t2 - t1))
-    if [ "$up" -lt 40 ]; then pass small "upload took $up s (round 19 rate: 67 s)"
+    if [ "$up_ok" = 0 ]; then fail small "upload: $(tail -1 "$OUT/small-upload.txt")$(reach_note "$t0" "$t1")"
+    elif [ "$up" -lt 40 ]; then pass small "upload took $up s (round 19 rate: 67 s)"
     elif [ "$up" -lt 67 ]; then warn small "upload took $up s (round 19 rate: 67 s)"
     else fail small "upload took $up s (round 19 rate: 67 s)"; fi
-    info small "download took $down s"
+    if [ "$down_ok" = 0 ]; then fail small "download: $(tail -1 "$OUT/small-download.txt")$(reach_note "$t1" "$t2")"
+    else info small "download took $down s"; fi
     local here there
     here="$(ls "$back/$name" 2>/dev/null | wc -l | tr -d ' ')"
     there="$(vps1 "ls $name | wc -l" 2>/dev/null | tr -d ' ')"
@@ -522,7 +565,7 @@ for t in $TESTS; do
 done
 
 step "Support bundle and logs"
-connect_to "$VPS1" > /dev/null 2>&1
+"$CTL" wait connected --timeout 120 > /dev/null 2>&1
 "$CTL" bundle "$OUT/support-bundle.json" || warn finish "no support bundle"
 "$CTL" status > "$OUT/status-at-end.txt"
 for f in "$ROOT/logs/disconnects.log" "$HOME/Library/Logs/SwiftSshVPN/disconnects.log"; do

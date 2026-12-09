@@ -1042,6 +1042,11 @@ Later sprints have their own documents (`sprint5-mac-validation.md` to `sprint15
 - **Only the Mac user's own account can use it.** It talks to the app over a local socket, `control.sock` in the app's Application Support folder, with mode 0600; the app also checks each caller's user id. Not a URL scheme: any web page could open one and, for example, disconnect the VPN.
 - **It cannot change anything else:** not profiles, credentials or the kill switch settings.
 - **Done when:** a Mac round connects, switches VPS, disconnects and exports a bundle from Terminal alone, and the tool is refused while the setting is off.
+- **Status:** done in rounds 21 and 21b. `Scripts/autotest.sh` runs a whole round through the tool.
+
+### Next: give up sooner on workers left behind by a network change
+
+Round 21b: after a hotspot switch to a network that could not reach VPS 1, the app kept the old workers through three failed refreshes, 38 s. Failover began 70 s after the switch. Test the old workers as soon as the first fresh attempt fails. Keep them if they still answer, as on a settling network (Sprint 13); otherwise start the full reconnect then. This needs the liveness check and the refresh retries reordered, because today a retried refresh makes a probe's result stale.
 
 ## Review evidence and limitations
 
