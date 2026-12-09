@@ -34,6 +34,14 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
         stop()
     }
 
+    /// Options that make ssh connect to `address` without looking up `hostname`, and still check
+    /// the host key recorded for `hostname`. ssh adds no port to an alias, so it is spelled the
+    /// way known_hosts spells a host on another port.
+    static func dialAddressOptions(address: String, hostname: String, port: Int) -> [String] {
+        let host = hostname.lowercased()
+        return ["-o", "HostName=\(address)", "-o", "HostKeyAlias=\(port == 22 ? host : "[\(host)]:\(port)")"]
+    }
+
     func start(
         hostname: String,
         port: Int,
@@ -47,7 +55,8 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
         allowPubkeyAgent: Bool = false,
         proxyJump: String = "",
         identityAgent: String = "",
-        keepalive: SshKeepaliveSettings = .default
+        keepalive: SshKeepaliveSettings = .default,
+        dialAddress: String? = nil
     ) async throws {
         var env = ProcessInfo.processInfo.environment
         var args: [String] = [
@@ -65,6 +74,9 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
             "-o", "ConnectTimeout=8",
             "-o", "StrictHostKeyChecking=\(hostKeyChecking.rawValue)"
         ]
+        if let dialAddress {
+            args += Self.dialAddressOptions(address: dialAddress, hostname: hostname, port: port)
+        }
         let cleanJump = proxyJump.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cleanJump.isEmpty {
             args += ["-J", cleanJump]

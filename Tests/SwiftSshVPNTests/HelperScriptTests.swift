@@ -274,6 +274,37 @@ final class HelperScriptTests: XCTestCase {
         XCTAssertTrue(r.output.hasSuffix("idle done\n"), "nothing happens without a pending follow-up: \(r.output)")
     }
 
+    /// A failover moves the VPS route while the tunnel stays up.
+    func testTheVpsRouteMovesToTheBackupAndTheAnswerNamesIt() throws {
+        // Round 20: the pin must stay, or ssh to the backup fails until the gateway is learned again.
+        let r = try run("""
+        VPS_MOVE_FILE="$CONTROL_DIR/vps_move"; VPS_MOVED_FILE="$CONTROL_DIR/vps_moved"
+        IFACE=en0; GATEWAY=192.168.71.1; GATEWAY6=""; VPS_IP=192.0.2.1; BYPASS_ADDED=1; BYPASS6_ADDED=0
+        ROUTE_WORKS=1
+        unpin_gateway_arp() { echo "unpin"; }
+        check_gateway_pin() { echo "pin"; }
+        switch_vps_bypass_route() { echo "route $VPS_IP $1 $2"; [ "$ROUTE_WORKS" -eq 1 ] && BYPASS_ADDED=1; }
+        move_vps_route; echo "nothing asked: $VPS_IP"
+        printf 192.0.2.2 > "$VPS_MOVE_FILE"; move_vps_route
+        echo "answer: $(cat "$VPS_MOVED_FILE") vps=$VPS_IP left=$(ls "$CONTROL_DIR" | tr '\\n' ' ')"
+        ROUTE_WORKS=0
+        printf 192.0.2.3 > "$VPS_MOVE_FILE"; move_vps_route
+        echo "answer: $(cat "$VPS_MOVED_FILE") added=$BYPASS_ADDED"
+        """)
+        XCTAssertEqual(r.output, """
+        nothing asked: 192.0.2.1
+        [helper] moving the VPS route from 192.0.2.1 to 192.0.2.2; the tunnel stays up
+        route 192.0.2.2 en0 192.168.71.1
+        pin
+        answer: 192.0.2.2 ok vps=192.0.2.2 left=vps_moved 
+        [helper] moving the VPS route from 192.0.2.2 to 192.0.2.3; the tunnel stays up
+        route 192.0.2.3 en0 192.168.71.1
+        pin
+        answer: 192.0.2.3 failed added=0
+
+        """)
+    }
+
     func testOnlyANetworkChangeArmsTheRouteFollowUp() throws {
         // The main loop is not extracted; check the wiring in its text. An app-requested
         // rebuild already re-adds the route late enough (30 of 31 worked in round 7).

@@ -3,7 +3,7 @@ import Foundation
 /// Shared control protocol contract and policy models between `SwiftSshVPN`,
 /// `SwiftSshVPNHelper`, and the unit test suite.
 public enum HelperProtocol {
-    public static let version = "10"
+    public static let version = "11"
 
     /// Validates that a decoded request carries the expected protocol version.
     /// Read-only `info` requests bypass version checking so an older or mismatched app
@@ -228,12 +228,20 @@ public enum HelperRunOwnership {
         return requestedRunId == activeRunId
     }
 
-    /// True when a `refresh_routes` request naming `requestedRunId` may touch the active run.
+    /// True when a `refresh_routes` or `move_vps` request naming `requestedRunId` may touch the active run.
     /// Unlike `poll`, the run must be named: a refresh from a stale client must not disturb
     /// a successor run.
     public static func routeRefreshAllowed(requestedRunId: String?, activeRunId: String?) -> Bool {
         guard let requestedRunId, !requestedRunId.isEmpty, let activeRunId else { return false }
         return requestedRunId == activeRunId
+    }
+
+    /// Reads the script's answer to a `move_vps` request: nil until it names `vpsIP`, then
+    /// whether the route to that VPS was added.
+    public static func vpsMoveResult(_ text: String?, vpsIP: String) -> Bool? {
+        let parts = (text ?? "").split(whereSeparator: \.isWhitespace)
+        guard parts.count == 2, parts[0] == vpsIP else { return nil }
+        return parts[1] == "ok"
     }
 
     /// True when a client `stop` naming `requestedRunId` may stop the active process.

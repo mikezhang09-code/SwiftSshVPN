@@ -55,6 +55,14 @@ final class TunnelHelperClient: @unchecked Sendable {
         lock.withLock { pfStatus }
     }
 
+    /// Whether PF rules loaded for this client's run may still be in place.
+    var mayHoldKillSwitch: Bool {
+        switch systemKillSwitchStatus {
+        case .notRequested, .released: return false
+        case .requestedAtStart, .armed, .blocking, .unconfirmed, .preservedForSuccessor: return true
+        }
+    }
+
     var onLog: ((String) -> Void)?
     var onUnexpectedStop: ((String) -> Void)?
     var onNetworkRefresh: ((String?) -> Void)?
@@ -317,6 +325,15 @@ final class TunnelHelperClient: @unchecked Sendable {
             )
         }
 
+        guard lock.withLock({ activeRunId == runId }) else {
+            // `stop` was called while the request was out, and its own request may have reached
+            // the daemon first, when there was nothing to stop yet.
+            if let request = Self.stopRequest(runId: runId) {
+                _ = try? await Self.sendSocketRequestAsync(request)
+            }
+            throw CancellationError()
+        }
+
         tailscaleExitNodePausedOnStart = false
         var logOffset: UInt64 = 0
         let deadline = Date().addingTimeInterval(15)
@@ -409,7 +426,7 @@ final class TunnelHelperClient: @unchecked Sendable {
         lock.withLock {
             switch outcome {
             case .confirmed:
-                pfStatus = block ? .blocking : .armed
+                pfStatus = block ? .blocking : .released
             case .notOwner(let reason), .failed(let reason):
                 pfStatus = .unconfirmed(reason)
             }
@@ -438,6 +455,33 @@ final class TunnelHelperClient: @unchecked Sendable {
         } catch {
             return error.localizedDescription
         }
+    }
+
+    /// Asks the helper to route `vpsIP` around the tunnel instead of the VPS it started with,
+    /// while utun, its routes and DNS stay up. Returns nil once the route is in place, or why
+    /// it is not.
+    func moveVpsRoute(to vpsIP: String) async -> String? {
+        guard let runId = lock.withLock({ activeRunId }) else {
+            return "No active helper run"
+        }
+        do {
+            let resp = try await Self.sendSocketRequestAsync(HelperControlRequest(cmd: "move_vps", runId: runId, vpsIP: vpsIP))
+            return resp.ok ? nil : (resp.error ?? "Helper rejected the VPS route change")
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// Stops watching the run without stopping it, before another client's start replaces it.
+    /// `stop` still works afterwards, and changes nothing once the run has been replaced.
+    func stopWatching() {
+        let monitor = lock.withLock { () -> Task<Void, Never>? in
+            stopping = true
+            let m = monitorTask
+            monitorTask = nil
+            return m
+        }
+        monitor?.cancel()
     }
 
     /// Non-blocking helper stop for synchronous callers (e.g. `disconnectSync` on the main actor):
@@ -627,6 +671,8 @@ final class TunnelHelperClient: @unchecked Sendable {
             return 12.0
         case "stop", "killswitch":
             return 8.0
+        case "move_vps":
+            return HelperSocket.vpsMoveWaitSeconds + 2
         default:
             return 4.0
         }
