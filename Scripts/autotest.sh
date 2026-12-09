@@ -1,0 +1,517 @@
+#!/bin/bash
+# SwiftSshVPN: a Mac test round run by itself, through swiftsshvpnctl (round 21 onwards).
+#
+#   Scripts/autotest.sh                 all tests: lossy failover switch small cli-off
+#   Scripts/autotest.sh lossy small     only those, in that order
+#
+#   lossy     10% loss and 100 ms delay on the line to VPS 1 for 3 minutes, while downloading
+#             and loading GitHub: the VPN must stay on VPS 1 without a full reconnect
+#   failover  ssh blocked on VPS 1 for 5 minutes: the app must move to VPS 2, without traffic
+#             leaving outside the VPN; then back to VPS 1 once the block has ended
+#   switch    a 200 MB upload while you switch the Mac to the other iPhone's hotspot: it must go
+#             on soon after, and arrive intact
+#   small     500 small files up to VPS 1 and back
+#   cli-off   you turn command-line control off: the tool must be refused
+#
+# Needs: the app built from this branch, running, with Preferences > Allow command-line control
+# on; ssh to VPS 1 by key, with sudo there without a password; sudo on this Mac (asked once).
+# Settings, as environment variables: VPS1_PROFILE (a1-ubuntu), VPS2_PROFILE (e2-ubuntu),
+# VPS1_SSH (user@host of VPS 1's profile), BIG_MB (200), SMALL_FILES (500), LOSSY_SECONDS (180),
+# SWITCH_SSID (join this Wi-Fi network by itself in the switch test, instead of asking you),
+# VPNCTL (the tool), OUT (the results folder).
+#
+# Everything goes into one folder, printed at the start and the end; upload it as a whole.
+# Written for macOS's bash 3.2.
+
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CTL="${VPNCTL:-$ROOT/build/SwiftSshVPN.app/Contents/Resources/swiftsshvpnctl}"
+VPS1="${VPS1_PROFILE:-a1-ubuntu}"
+VPS2="${VPS2_PROFILE:-e2-ubuntu}"
+BIG_MB="${BIG_MB:-200}"
+SMALL_FILES="${SMALL_FILES:-500}"
+LOSSY_SECONDS="${LOSSY_SECONDS:-180}"
+RUN_ID="$(date +%Y%m%d-%H%M%S)"
+BASE="$HOME/swiftsshvpn-autotest"
+OUT="${OUT:-$BASE/run-$RUN_ID}"
+WORK="$BASE/work"
+TMPD="$(mktemp -d /tmp/swiftsshvpn-autotest.XXXXXX)"
+PF_ANCHOR="com.apple/swiftsshvpn-test"
+TRACE_URL="https://1.1.1.1/cdn-cgi/trace"
+
+TESTS="$*"
+[ -n "$TESTS" ] || TESTS="lossy failover switch small cli-off"
+for t in $TESTS; do
+    case "$t" in
+        lossy|failover|switch|small|cli-off) ;;
+        *) echo "Unknown test: $t (tests: lossy failover switch small cli-off)"; exit 2 ;;
+    esac
+done
+
+mkdir -p "$OUT" "$WORK"
+exec > >(tee -a "$OUT/report.txt") 2>&1
+
+PASS=0
+FAIL=0
+WARN=0
+BG_PIDS=""
+LOSSY_ON=0
+PF_TOKEN=""
+VPS1_BLOCKED_AT=0
+
+result() { echo "$1  [$2] $3"; echo "$1  [$2] $3" >> "$OUT/summary.txt"; }
+pass() { PASS=$((PASS + 1)); result PASS "$1" "$2"; }
+fail() { FAIL=$((FAIL + 1)); result FAIL "$1" "$2"; }
+warn() { WARN=$((WARN + 1)); result WARN "$1" "$2"; }
+info() { result INFO "$1" "$2"; }
+step() { echo; echo "== $(date +%T) $*"; }
+event() { echo "$(date +%s) $(date +%T) $*" >> "$OUT/events.txt"; echo "   $(date +%T) $*"; }
+die() { echo "STOP: $*"; exit 1; }
+
+jget() { plutil -extract "$2" raw -o - "$1" 2>/dev/null; }
+secs_of_day() { echo "$1" | awk -F: '{print $1 * 3600 + $2 * 60 + $3}'; }
+route_if() { /sbin/route -n get "$1" 2>/dev/null | awk '/interface:/{print $2; exit}'; }
+egress_now() { curl -s -m 5 "$TRACE_URL" 2>/dev/null | sed -n 's/^ip=//p'; }
+
+# --- VPS 1 over ssh --------------------------------------------------------------------------
+
+SSH_PORT_OPT=""
+vps1() {
+    # shellcheck disable=SC2086
+    ssh $SSH_PORT_OPT -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 \
+        -o ServerAliveCountMax=2 "$VPS1_SSH" "$@"
+}
+
+# --- Recorders ---------------------------------------------------------------------------------
+
+# One line a second: time, VPN state, profile, holding the tunnel, transfer state, phase, bytes.
+status_loop() {
+    local t f="$TMPD/status-loop.json"
+    while :; do
+        t="$(date +%s)"
+        if "$CTL" --json status > "$f" 2>/dev/null; then
+            echo "$t,$(date +%T),$(jget "$f" status.state),$(jget "$f" status.profile),$(jget "$f" status.holdingTunnel),$(jget "$f" status.transfer.state),$(jget "$f" status.transfer.detail | tr ',' ';'),$(jget "$f" status.transfer.bytesDone)"
+        else
+            echo "$t,$(date +%T),unreachable,,,,,"
+        fi >> "$OUT/status.csv"
+        sleep 1
+    done
+}
+
+# One line a second: time, the public address traffic leaves from ("blocked" if none), interface.
+egress_loop() {
+    local ip
+    while :; do
+        ip="$(curl -s -m 2 "$TRACE_URL" 2>/dev/null | sed -n 's/^ip=//p')"
+        echo "$(date +%s),$(date +%T),${ip:-blocked},$(route_if 198.51.100.1)" >> "$OUT/egress.csv"
+        sleep 1
+    done
+}
+
+# The app keeps its last 300 log lines; new ones are added to app.log every 3 s.
+log_loop() {
+    touch "$OUT/app.log"
+    while :; do
+        if "$CTL" log 300 > "$TMPD/log.new" 2>/dev/null; then
+            awk 'FILENAME == ARGV[1] { seen[$0] = 1; next } !($0 in seen) { print; seen[$0] = 1 }' \
+                "$OUT/app.log" "$TMPD/log.new" >> "$OUT/app.log"
+        fi
+        sleep 3
+    done
+}
+
+# The line count of app.log once the collector has caught up.
+log_mark() { sleep 4; wc -l < "$OUT/app.log" | tr -d ' '; }
+log_since() { sed -n "$(($1 + 1)),\$p" "$OUT/app.log"; }
+
+start_recorders() {
+    echo "time,clock,state,profile,holding,transfer,phase,bytes" > "$OUT/status.csv"
+    echo "time,clock,ip,interface" > "$OUT/egress.csv"
+    status_loop & BG_PIDS="$BG_PIDS $!"
+    egress_loop & BG_PIDS="$BG_PIDS $!"
+    log_loop & BG_PIDS="$BG_PIDS $!"
+}
+
+# --- Clean-up ----------------------------------------------------------------------------------
+
+lossy_off() {
+    [ "$LOSSY_ON" = 1 ] || return 0
+    sudo -n pfctl -a "$PF_ANCHOR" -F all >/dev/null 2>&1
+    sudo -n dnctl -q flush >/dev/null 2>&1
+    [ -n "$PF_TOKEN" ] && sudo -n pfctl -X "$PF_TOKEN" >/dev/null 2>&1
+    if sudo -n dnctl list 2>/dev/null | grep -q plr; then
+        echo "!! The lossy line may still be on. Run: sudo pfctl -a $PF_ANCHOR -F all; sudo dnctl -q flush; sudo pfctl -X $PF_TOKEN"
+    else
+        LOSSY_ON=0
+        event "lossy line off"
+    fi
+}
+
+cleanup() {
+    lossy_off
+    # shellcheck disable=SC2086
+    [ -n "$BG_PIDS" ] && kill $BG_PIDS 2>/dev/null
+    rm -rf "$TMPD"
+    if [ "$VPS1_BLOCKED_AT" -gt 0 ] && [ $(($(date +%s) - VPS1_BLOCKED_AT)) -lt 320 ]; then
+        echo "Note: ssh on VPS 1 is still blocked; the block ends by itself 5 minutes after $(date -r "$VPS1_BLOCKED_AT" +%T)."
+    fi
+}
+trap cleanup EXIT
+trap 'echo; echo "Stopped."; exit 130' INT TERM
+
+# --- Common steps ------------------------------------------------------------------------------
+
+connect_to() {
+    step "Connecting to $1"
+    if "$CTL" connect "$1" --wait 120 > "$TMPD/connect.txt" 2>&1; then
+        event "connected to $1"
+        sleep 5
+        # The VPS's public address may differ from the one ssh uses.
+        local ip
+        ip="$(egress_now)"
+        case " $ALLOWED_IPS " in *" $ip "*) ;; *) [ -n "$ip" ] && ALLOWED_IPS="$ALLOWED_IPS $ip" ;; esac
+        return 0
+    fi
+    cat "$TMPD/connect.txt"
+    return 1
+}
+
+# Rows of status.csv between two times that are not "connected to $3".
+not_connected_rows() {
+    awk -F, -v a="$1" -v b="$2" -v p="$3" 'NR > 1 && $1 >= a && $1 <= b && ($3 != "connected" || $4 != p) { n++ } END { print n + 0 }' "$OUT/status.csv"
+}
+
+# Public addresses seen between two times that are neither "blocked" nor a VPS of the profiles.
+leaks_between() {
+    awk -F, -v a="$1" -v b="$2" -v ok=" $ALLOWED_IPS " 'NR > 1 && $1 >= a && $1 <= b && $3 != "blocked" && index(ok, " " $3 " ") == 0 { print $2 " " $3 " " $4 }' "$OUT/egress.csv"
+}
+
+# --- Preflight ---------------------------------------------------------------------------------
+
+step "Results go to $OUT"
+[ -x "$CTL" ] || die "swiftsshvpnctl not found at $CTL. Run ./build-app.sh, or set VPNCTL."
+"$CTL" status > "$TMPD/status.txt" 2>&1
+case $? in
+    0) ;;
+    3) die "the app is not running, or Preferences > Allow command-line control is off." ;;
+    *) cat "$TMPD/status.txt"; die "swiftsshvpnctl status failed." ;;
+esac
+
+"$CTL" --json profiles > "$OUT/profiles.json" || die "could not list the profiles."
+ALLOWED_IPS=""
+VPS1_NAME=""
+VPS2_NAME=""
+VPS1_HOST=""
+i=0
+while name="$(jget "$OUT/profiles.json" "profiles.$i.name")"; do
+    host="$(jget "$OUT/profiles.json" "profiles.$i.host")"
+    address="${host#*@}"
+    address="${address%:*}"
+    ALLOWED_IPS="$ALLOWED_IPS $address"
+    lower="$(echo "$name" | tr '[:upper:]' '[:lower:]')"
+    [ "$lower" = "$(echo "$VPS1" | tr '[:upper:]' '[:lower:]')" ] && { VPS1_NAME="$name"; VPS1_HOST="$host"; }
+    [ "$lower" = "$(echo "$VPS2" | tr '[:upper:]' '[:lower:]')" ] && VPS2_NAME="$name"
+    i=$((i + 1))
+done
+[ -n "$VPS1_NAME" ] || die "no profile named $VPS1; set VPS1_PROFILE. Profiles: $("$CTL" profiles)"
+[ -n "$VPS2_NAME" ] || die "no profile named $VPS2; set VPS2_PROFILE."
+VPS1="$VPS1_NAME"
+VPS2="$VPS2_NAME"
+VPS1_ADDR="${VPS1_HOST#*@}"
+VPS1_ADDR="${VPS1_ADDR%:*}"
+VPS1_PORT="${VPS1_HOST##*:}"
+if [ -z "${VPS1_SSH:-}" ]; then
+    VPS1_SSH="${VPS1_HOST%:*}"
+    SSH_PORT_OPT="-p $VPS1_PORT"
+fi
+info setup "VPS 1 = $VPS1 ($VPS1_HOST), VPS 2 = $VPS2; addresses of the profiles:$ALLOWED_IPS"
+
+step "Checking ssh to VPS 1 ($VPS1_SSH)"
+vps1 'sudo -n true && command -v systemd-run >/dev/null && command -v sha256sum >/dev/null' \
+    || die "need ssh to $VPS1_SSH by key, and sudo there without a password. Test with: ssh $VPS1_SSH sudo -n true"
+
+step "sudo on this Mac (for the lossy line); enter your password if asked"
+sudo -v || die "sudo is needed."
+( while :; do sudo -n true 2>/dev/null; sleep 50; done ) & BG_PIDS="$BG_PIDS $!"
+
+step "The Mac's own public address, with the VPN off for a moment"
+"$CTL" disconnect --wait 30 > /dev/null 2>&1
+sleep 5
+DIRECT_IP="$(egress_now)"
+[ -n "$DIRECT_IP" ] || DIRECT_IP="$(egress_now)"
+info setup "without the VPN, traffic leaves from ${DIRECT_IP:-unknown}"
+
+echo "Reminder: System Kill Switch should be off in the profiles."
+start_recorders
+connect_to "$VPS1" || die "could not connect to $VPS1."
+"$CTL" status | tee "$OUT/status-at-start.txt"
+info setup "build $(awk '/^build:/{print $2}' "$OUT/status-at-start.txt"), tests: $TESTS"
+
+# --- Test: lossy line --------------------------------------------------------------------------
+
+test_lossy() {
+    step "Test lossy: 10% loss and 100 ms delay to $VPS1_ADDR:$VPS1_PORT for $LOSSY_SECONDS s"
+    connect_to "$VPS1" || { fail lossy "could not connect to $VPS1"; return; }
+    curl -s -o /dev/null -m $((LOSSY_SECONDS + 240)) -w '%{http_code} %{size_download} %{speed_download}\n' \
+        'https://speed.cloudflare.com/__down?bytes=500000000' > "$OUT/lossy-download.txt" 2>&1 &
+    local download=$! code ok=0 n=0
+    sleep 15
+    local mark t_on t_off
+    mark="$(log_mark)"
+    sudo -v
+    sudo dnctl pipe 1 config plr 0.1 delay 100
+    echo "dummynet out proto tcp from any to $VPS1_ADDR port $VPS1_PORT pipe 1" | sudo pfctl -a "$PF_ANCHOR" -f - 2>/dev/null
+    PF_TOKEN="$(sudo pfctl -E 2>&1 | sed -n 's/^Token : //p')"
+    LOSSY_ON=1
+    t_on="$(date +%s)"
+    event "lossy line on (pf token $PF_TOKEN)"
+    while [ "$(date +%s)" -lt $((t_on + LOSSY_SECONDS)) ]; do
+        code="$(curl -s -o /dev/null -m 20 -w '%{http_code}' https://github.com/ 2>/dev/null)"
+        n=$((n + 1))
+        case "$code" in 2*|3*) ok=$((ok + 1)) ;; esac
+        echo "$(date +%T) github.com $code" >> "$OUT/lossy-github.txt"
+        sleep 5
+    done
+    lossy_off
+    t_off="$(date +%s)"
+    sleep 30
+    wait "$download"
+    local download_exit=$?
+    local slice="$TMPD/lossy-log.txt"
+    log_mark > /dev/null
+    log_since "$mark" > "$slice"
+
+    local bad
+    bad="$(not_connected_rows "$t_on" $((t_off + 30)) "$VPS1")"
+    if [ "$bad" = 0 ]; then pass lossy "stayed connected to $VPS1 throughout"; else fail lossy "not connected to $VPS1 for $bad s of the test"; fi
+    if grep -q "full reconnect" "$slice"; then
+        fail lossy "the app gave up the SSH pool: $(grep -m1 "full reconnect" "$slice")"
+    else
+        pass lossy "no full reconnect"
+    fi
+    info lossy "\"keeping the SSH pool on a slow network\" $(grep -c "slow network" "$slice") time(s)"
+    local got
+    got="$(cat "$OUT/lossy-download.txt")"
+    if [ "${got%% *}" != 200 ]; then
+        warn lossy "the download was refused (HTTP ${got%% *}); only the GitHub loads count"
+    else
+        case "$download_exit" in
+            0|28) pass lossy "the download kept going (HTTP code, bytes, bytes/s: $got)" ;;
+            *) fail lossy "the download broke (curl exit $download_exit; $got)" ;;
+        esac
+    fi
+    if [ $((ok * 10)) -ge $((n * 8)) ]; then pass lossy "github.com loaded $ok of $n times"; else warn lossy "github.com loaded only $ok of $n times"; fi
+}
+
+# --- Test: failover ----------------------------------------------------------------------------
+
+test_failover() {
+    step "Test failover: ssh blocked on $VPS1 for 5 minutes"
+    connect_to "$VPS1" || { fail failover "could not connect to $VPS1"; return; }
+    local mark t_block clock_block
+    mark="$(log_mark)"
+    t_block="$(date +%s)"
+    clock_block="$(date +%T)"
+    # The session freezes once the block is in, so it is not waited for.
+    vps1 "sudo systemd-run --on-active=5min --timer-property=AccuracySec=1s iptables -D INPUT -p tcp --dport 22 -j DROP && sudo iptables -I INPUT -p tcp --dport 22 -j DROP" > "$OUT/failover-block.txt" 2>&1 &
+    local blocker=$!
+    sleep 8
+    kill "$blocker" 2>/dev/null
+    wait "$blocker" 2>/dev/null
+    VPS1_BLOCKED_AT="$t_block"
+    event "ssh blocked on $VPS1"
+    if vps1 true 2>/dev/null; then
+        fail failover "VPS 1 still answers ssh; the block did not work ($(cat "$OUT/failover-block.txt"))"
+        return
+    fi
+
+    "$CTL" wait connected --profile "$VPS2" --timeout 240 > "$OUT/failover-wait.txt" 2>&1
+    local waited=$? t_conn
+    t_conn="$(date +%s)"
+    local took=$((t_conn - t_block))
+    if [ "$waited" = 0 ]; then
+        event "connected to $VPS2"
+        if [ "$took" -le 75 ]; then pass failover "on $VPS2 $took s after the block"
+        elif [ "$took" -le 150 ]; then warn failover "on $VPS2 only $took s after the block (round 20: about 50 to 60 s)"
+        else fail failover "on $VPS2 only $took s after the block"; fi
+    else
+        fail failover "not on $VPS2 within 240 s: $(tail -1 "$OUT/failover-wait.txt")"
+    fi
+    log_mark > /dev/null
+    local line
+    line="$(log_since "$mark" | grep -m1 "Auto-failing over")"
+    if [ -n "$line" ]; then
+        local at
+        at="$(echo "$line" | sed -n 's/^\[\([0-9:]*\)\].*/\1/p')"
+        info failover "\"Auto-failing over\" $(($(secs_of_day "$at") - $(secs_of_day "$clock_block"))) s after the block (round 20: 44 to 54 s)"
+    fi
+    local leaks direct
+    leaks="$(leaks_between "$t_block" $((t_conn + 10)))"
+    direct="$(echo "$leaks" | awk -v d="$DIRECT_IP" 'd != "" && $2 == d')"
+    if [ -n "$direct" ]; then fail failover "traffic left outside the VPN: $(echo "$direct" | head -3 | tr '\n' ';')"
+    elif [ -n "$leaks" ]; then warn failover "an address that is no VPS of the profiles: $(echo "$leaks" | head -3 | tr '\n' ';')"
+    else pass failover "no traffic left outside the VPN during the switch"; fi
+    local held
+    held="$(awk -F, -v a="$t_block" -v b="$t_conn" 'NR > 1 && $1 >= a && $1 <= b && ($5 == "true" || $5 == "1") { n++ } END { print n + 0 }' "$OUT/status.csv")"
+    info failover "tunnel held, traffic blocked, for $held s"
+
+    step "Waiting for the block on $VPS1 to end (5 minutes after $clock_block)"
+    while ! vps1 true 2>/dev/null; do
+        [ $(($(date +%s) - t_block)) -gt 480 ] && { fail failover "VPS 1 still blocked 8 minutes later"; return; }
+        sleep 15
+    done
+    VPS1_BLOCKED_AT=0
+    event "ssh on $VPS1 open again"
+    connect_to "$VPS1" || fail failover "could not connect back to $VPS1"
+}
+
+# --- Test: transfer during a network switch ----------------------------------------------------
+
+switch_network() {
+    if [ -n "${SWITCH_SSID:-}" ]; then
+        local device answer
+        device="$(networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/ { getline; print $2; exit }')"
+        answer="$(networksetup -setairportnetwork "$device" "$SWITCH_SSID" 2>&1)"
+        if [ -z "$answer" ]; then
+            event "joined $SWITCH_SSID"
+            return
+        fi
+        echo "   Could not join $SWITCH_SSID by itself: $answer"
+    fi
+    printf '\a'
+    (say "Switch to the other hotspot now" 2>/dev/null &)
+    echo
+    echo ">>> Now switch the Mac's Wi-Fi to the OTHER iPhone's hotspot."
+    echo ">>> Press Enter at the moment you click it."
+    read -r _
+    event "switched to the other hotspot"
+}
+
+test_switch() {
+    step "Test switch: a ${BIG_MB} MB upload across a hotspot switch"
+    connect_to "$VPS1" || { fail switch "could not connect to $VPS1"; return; }
+    local big="$WORK/r21-big.bin"
+    if [ ! -f "$big" ] || [ "$(stat -f %z "$big")" != $((BIG_MB * 1048576)) ]; then
+        dd if=/dev/urandom of="$big" bs=1048576 count="$BIG_MB" 2>/dev/null
+    fi
+    local mine
+    mine="$(shasum -a 256 "$big" | awk '{print $1}')"
+    local mark
+    mark="$(log_mark)"
+    "$CTL" upload "$big" --to '~' --existing replace > "$TMPD/upload.txt" 2>&1 \
+        || { fail switch "the upload did not start: $(cat "$TMPD/upload.txt")"; return; }
+    event "upload started"
+    local quarter=$((BIG_MB * 1048576 / 4)) bytes state f="$TMPD/switch.json"
+    while :; do
+        "$CTL" --json status > "$f" 2>/dev/null
+        state="$(jget "$f" status.transfer.state)"
+        bytes="$(jget "$f" status.transfer.bytesDone)"
+        [ "$state" = running ] || break
+        [ "${bytes:-0}" -ge "$quarter" ] && break
+        sleep 1
+    done
+    if [ "$state" != running ]; then
+        warn switch "the upload ended ($state) before the switch; try a larger BIG_MB"
+        return
+    fi
+    switch_network
+    local t_switch
+    t_switch="$(date +%s)"
+    "$CTL" wait transfer --timeout 900 > "$OUT/switch-wait.txt" 2>&1
+    local waited=$? t_end
+    t_end="$(date +%s)"
+    event "upload ended"
+    if [ "$waited" = 0 ]; then pass switch "the upload finished, $((t_end - t_switch)) s after the switch"
+    else fail switch "the upload did not finish: $(tail -1 "$OUT/switch-wait.txt")"; fi
+
+    # The longest time without progress, from the switch on.
+    local stall
+    stall="$(awk -F, -v a="$t_switch" -v b="$t_end" 'NR > 1 && $1 >= a && $1 <= b && $6 == "running" {
+            if (last == "") { last = $1; prev = $8; next }
+            if ($8 + 0 > prev + 0) { if ($1 - last > max) max = $1 - last; last = $1; prev = $8 } }
+        END { if (last != "" && b - last > max) max = b - last; print max + 0 }' "$OUT/status.csv")"
+    if [ "$stall" -le 20 ]; then pass switch "it stalled for at most $stall s after the switch (round 19: 29 s)"
+    elif [ "$stall" -le 35 ]; then warn switch "it stalled for $stall s after the switch (target 10 to 15 s)"
+    else fail switch "it stalled for $stall s after the switch"; fi
+    log_mark > /dev/null
+    info switch "\"no answer for 8 s\" logged: $(log_since "$mark" | grep -c "no answer for")x; transfer reconnects: $(log_since "$mark" | grep -c "connection lost after")"
+    info switch "VPN not connected to $VPS1 for $(not_connected_rows "$t_switch" "$t_end" "$VPS1") s after the switch"
+
+    local theirs
+    theirs="$(vps1 "sha256sum r21-big.bin" 2>/dev/null | awk '{print $1}')"
+    if [ -n "$theirs" ] && [ "$theirs" = "$mine" ]; then pass switch "checksums match"
+    else fail switch "checksums differ (Mac $mine, VPS ${theirs:-none})"; fi
+}
+
+# --- Test: many small files --------------------------------------------------------------------
+
+test_small() {
+    step "Test small: $SMALL_FILES small files up to $VPS1 and back"
+    connect_to "$VPS1" || { fail small "could not connect to $VPS1"; return; }
+    local name="r21-small-$RUN_ID"
+    local dir="$WORK/$name" back="$WORK/back-$RUN_ID" i
+    mkdir -p "$dir" "$back"
+    for i in $(seq 1 "$SMALL_FILES"); do echo "file $i" > "$dir/f$i.txt"; done
+    local t0 t1 t2
+    t0="$(date +%s)"
+    "$CTL" upload "$dir" --to '~' --wait 900 > "$OUT/small-upload.txt" 2>&1 || fail small "upload: $(tail -1 "$OUT/small-upload.txt")"
+    t1="$(date +%s)"
+    "$CTL" download "~/$name" --to "$back" --wait 900 > "$OUT/small-download.txt" 2>&1 || fail small "download: $(tail -1 "$OUT/small-download.txt")"
+    t2="$(date +%s)"
+    local up=$((t1 - t0)) down=$((t2 - t1))
+    if [ "$up" -lt 40 ]; then pass small "upload took $up s (round 19 rate: 67 s)"
+    elif [ "$up" -lt 67 ]; then warn small "upload took $up s (round 19 rate: 67 s)"
+    else fail small "upload took $up s (round 19 rate: 67 s)"; fi
+    info small "download took $down s"
+    local here there
+    here="$(ls "$back/$name" 2>/dev/null | wc -l | tr -d ' ')"
+    there="$(vps1 "ls $name | wc -l" 2>/dev/null | tr -d ' ')"
+    if [ "$here" = "$SMALL_FILES" ] && [ "$there" = "$SMALL_FILES" ]; then pass small "$SMALL_FILES files on both sides"
+    else fail small "files: $here back on the Mac, ${there:-?} on VPS 1, of $SMALL_FILES"; fi
+    vps1 "rm -rf $name" 2>/dev/null
+    rm -rf "$dir" "$back"
+}
+
+# --- Run ---------------------------------------------------------------------------------------
+
+for t in $TESTS; do
+    case "$t" in
+        lossy) test_lossy ;;
+        failover) test_failover ;;
+        switch) test_switch ;;
+        small) test_small ;;
+    esac
+done
+
+step "Support bundle and logs"
+connect_to "$VPS1" > /dev/null 2>&1
+"$CTL" bundle "$OUT/support-bundle.json" || warn finish "no support bundle"
+"$CTL" status > "$OUT/status-at-end.txt"
+for f in "$ROOT/logs/disconnects.log" "$HOME/Library/Logs/SwiftSshVPN/disconnects.log"; do
+    if [ -f "$f" ]; then cp "$f" "$OUT/disconnects.log"; break; fi
+done
+vps1 "rm -f r21-big.bin" 2>/dev/null
+
+case " $TESTS " in
+    *" cli-off "*)
+        step "Test cli-off"
+        printf '\a'
+        echo ">>> In the app: Preferences > turn OFF Allow command-line control. Then press Enter (or type s and Enter to skip)."
+        read -r answer
+        if [ "$answer" != s ]; then
+            # The recorders now get refusals; stop them first.
+            # shellcheck disable=SC2086
+            kill $BG_PIDS 2>/dev/null
+            BG_PIDS=""
+            "$CTL" status > /dev/null 2>&1
+            code=$?
+            if [ "$code" = 3 ]; then pass cli-off "refused while off (exit 3)"; else fail cli-off "exit $code while off; expected 3"; fi
+            echo "   Turn it back on for the next run."
+        fi
+        ;;
+esac
+
+echo
+echo "Result: $PASS passed, $FAIL failed, $WARN warnings"
+echo "Upload this folder: $OUT"
