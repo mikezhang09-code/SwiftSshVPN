@@ -57,6 +57,9 @@ struct TransferPlan: Sendable {
     private(set) var files: [File] = []
     private(set) var problems: [TransferProblem] = []
     private(set) var skippedCount = 0
+    /// Names of the partial copies that the destination folders held when they were listed.
+    /// Each name has the source file in it, so the folder does not matter.
+    private(set) var partialNames: Set<[UInt8]> = []
     private let ignoresCase: Bool
     /// The names in use in each destination folder, including those this plan adds.
     private var usedNames: [TransferPath: Set<[UInt8]>] = [:]
@@ -262,6 +265,10 @@ struct TransferPlan: Sendable {
     private mutating func claim(_ entries: [DirectoryEntry], in folder: TransferPath) -> [[UInt8]: DirectoryEntry] {
         let byName = Dictionary(entries.map { (key($0.name), $0) }, uniquingKeysWith: { first, _ in first })
         usedNames[folder, default: []].formUnion(byName.keys)
+        let prefix = Array(TransferJob.partialPrefix.utf8), suffix = Array(TransferJob.partialSuffix.utf8)
+        for entry in entries where entry.name.starts(with: prefix) && entry.name.reversed().starts(with: suffix.reversed()) {
+            partialNames.insert(entry.name)
+        }
         return byName
     }
 

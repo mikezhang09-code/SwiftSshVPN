@@ -20,6 +20,9 @@ protocol OpenFile: Sendable {
     /// Sets the final permissions and modification time.
     func setAttributes(permissions: UInt32, modified: UInt32) async throws
     func close() async throws
+    /// Sets the final permissions and time if the file system can, then closes the file. Throws
+    /// only when the file could not be closed, or the job must stop.
+    func close(settingPermissions permissions: UInt32, modified: UInt32) async throws
 }
 
 /// The file operations a transfer needs, the same for this Mac and for the server.
@@ -222,6 +225,11 @@ private final class LocalFile: OpenFile, @unchecked Sendable {
         try LocalFiles.check([time, time].withUnsafeBufferPointer { futimens(fd, $0.baseAddress!) })
     }
 
+    func close(settingPermissions permissions: UInt32, modified: UInt32) async throws {
+        try? await setAttributes(permissions: permissions, modified: modified)
+        try await close()
+    }
+
     func close() async throws {
         let closing: Int32 = lock.withLock {
             defer { fd = -1 }
@@ -378,5 +386,25 @@ private final class RemoteFile: OpenFile, @unchecked Sendable {
             return isClosed
         }
         if !alreadyClosed { try await connection.closeHandle(handle).done() }
+    }
+
+    /// Both requests go out together, so this costs one round trip instead of two. The server
+    /// handles them in order, so the time is set before the file is closed.
+    func close(settingPermissions permissions: UInt32, modified: UInt32) async throws {
+        let attributes = connection.send(SftpType.fsetstat) {
+            $0.string(handle)
+            $0.attributes(permissions: permissions, modified: modified)
+        }
+        let alreadyClosed = lock.withLock {
+            defer { isClosed = true }
+            return isClosed
+        }
+        let closing = alreadyClosed ? nil : connection.closeHandle(handle)
+        do {
+            try await attributes.done()
+        } catch SftpError.status {
+            // Not supported there; the contents are complete.
+        }
+        try await closing?.done()
     }
 }

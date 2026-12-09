@@ -395,6 +395,12 @@ final class ProfileStore: ObservableObject {
             UserDefaults.standard.set(autoFailover, forKey: "autoFailover")
         }
     }
+    /// Lets `swiftsshvpnctl` control the app through a socket only this macOS user can open.
+    @Published var allowCommandLineControl: Bool = UserDefaults.standard.bool(forKey: "allowCommandLineControl") {
+        didSet {
+            UserDefaults.standard.set(allowCommandLineControl, forKey: "allowCommandLineControl")
+        }
+    }
     @Published var launchAtLogin: Bool = false
 
     func setLaunchAtLogin(_ enabled: Bool) -> Error? {

@@ -1,5 +1,6 @@
 import Foundation
 import FileTransfer
+import Network
 
 /// One line of a file list.
 struct FileRow: Identifiable, Equatable {
@@ -226,6 +227,12 @@ final class FileTransferModel: ObservableObject {
     private var job: TransferJob?
     private var running: Task<Void, Never>?
     private var activity: NSObjectProtocol?
+    private let pathMonitor = NWPathMonitor()
+    private var lastPath: String?
+    private var isCheckingConnections = false
+
+    /// How long the server may stay silent after the network changed.
+    static let connectionCheckSeconds: TimeInterval = 8
 
     init(
         macHome: TransferPath = TransferPath(NSHomeDirectory()),
@@ -240,6 +247,45 @@ final class FileTransferModel: ObservableObject {
             return (real, try await files.list(real))
         }
         server = FilePaneModel(home: TransferPath("."), load: nil)
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let summary = Self.pathSummary(path)
+            Task { @MainActor [weak self] in self?.networkPathChanged(summary) }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "FileTransferModel.path"))
+    }
+
+    // MARK: - Network
+
+    /// What a change of which matters to an ssh connection: whether there is a network, the
+    /// physical interfaces and the gateways.
+    nonisolated static func pathSummary(_ path: NWPath) -> String {
+        guard path.status == .satisfied else { return "down" }
+        let uplinks = NetworkPathSnapshot.uplinkInterfaces(from: path.availableInterfaces.map(\.name)).sorted()
+        let gateways = path.gateways.map { "\($0)" }.sorted()
+        return "up:" + uplinks.joined(separator: ",") + "@" + gateways.joined(separator: ",")
+    }
+
+    /// The transfer's ssh notices a dead connection only when its keepalive gives up, after
+    /// about 25 s; round 19 waited 29 s after each switch. After a network change the
+    /// connections are asked for an answer, and closed, so they reconnect, if none comes soon.
+    private func networkPathChanged(_ summary: String) {
+        let previous = lastPath
+        lastPath = summary
+        guard let previous, previous != summary, !isCheckingConnections else { return }
+        let transfer = running == nil ? nil : job
+        let browsing = session
+        guard transfer != nil || browsing != nil else { return }
+        isCheckingConnections = true
+        let seconds = Self.connectionCheckSeconds
+        Task {
+            defer { isCheckingConnections = false }
+            async let transferAnswered = transfer?.checkConnection(within: seconds)
+            async let browsingAnswered = browsing?.checkConnection(within: seconds)
+            if await transferAnswered == false {
+                log("[Files] no answer for \(Int(seconds)) s after the network changed; reconnecting the transfer")
+            }
+            _ = await browsingAnswered
+        }
     }
 
     static func serverName(_ profile: VPNProfile) -> String {
@@ -303,18 +349,36 @@ final class FileTransferModel: ObservableObject {
 
     func copySelection(_ direction: TransferDirection) {
         let (from, to) = direction == .upload ? (mac, server) : (server, mac)
-        let sources = from.selectedPaths
-        guard !status.isBusy, let profile, let folder = to.folder, !sources.isEmpty else { return }
+        guard let folder = to.folder else { return }
         let status = status
+        startTransfer(direction, sources: from.selectedPaths, destination: folder) { conflicts in
+            await status.ask(conflicts)
+        }
+    }
+
+    /// Starts a transfer with the VPS on show; `choose` picks another first. Returns why it
+    /// cannot start, or nil.
+    @discardableResult
+    func startTransfer(
+        _ direction: TransferDirection,
+        sources: [TransferPath],
+        destination: TransferPath,
+        resolveConflicts: @escaping TransferJob.ResolveConflicts
+    ) -> String? {
+        guard !status.isBusy else {
+            return "Another transfer is running or waiting to be resumed in the Files window."
+        }
+        guard let profile else { return "No VPS is chosen for file transfers." }
+        guard !sources.isEmpty else { return "Nothing to copy." }
         let token = UUID()
         currentToken = token
         let newJob = TransferJob(
             direction: direction,
             sources: sources,
-            destination: folder,
+            destination: destination,
             serverName: Self.serverName(profile),
             connect: connector(for: profile),
-            resolveConflicts: { conflicts in await status.ask(conflicts) },
+            resolveConflicts: resolveConflicts,
             onProgress: { [weak self] progress in
                 Task { @MainActor in self?.update(progress, token: token) }
             }
@@ -323,6 +387,7 @@ final class FileTransferModel: ObservableObject {
         status.direction = direction
         log("[Files] \(Self.word(direction)) started: \(sources.count) selected")
         start(newJob)
+        return nil
     }
 
     /// Continues a transfer that a lost connection stopped.
@@ -382,6 +447,9 @@ final class FileTransferModel: ObservableObject {
         case .success(let summary):
             status.state = .finished(summary)
             log("[Files] finished: \(summary.copied) copied, \(summary.skipped) skipped, \(summary.problems.count) not copied")
+            for problem in summary.problems.prefix(10) {
+                log("[Files] not copied: \(problem.name): \(problem.reason)")
+            }
             self.job = nil
         case .failure(is CancellationError):
             cleanUp(job)

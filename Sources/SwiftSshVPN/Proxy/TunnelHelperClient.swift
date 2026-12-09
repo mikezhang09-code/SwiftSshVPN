@@ -484,6 +484,11 @@ final class TunnelHelperClient: @unchecked Sendable {
         monitor?.cancel()
     }
 
+    /// Stop requests sent and not answered yet, from every client. A new connection waits for
+    /// them: until the helper has removed the old run's routes, a connection to the next VPS
+    /// goes into the old tunnel and is reset there (round 21).
+    static let pendingStops = PendingWork()
+
     /// Non-blocking helper stop for synchronous callers (e.g. `disconnectSync` on the main actor):
     /// cancels the poll monitor immediately and performs the Unix-socket `stop` request in the
     /// background so the UI can never freeze behind an unresponsive helper.
@@ -503,8 +508,10 @@ final class TunnelHelperClient: @unchecked Sendable {
         lock.withLock {
             if pfStatus != .notRequested { pfStatus = .released }
         }
+        Self.pendingStops.begin()
         DispatchQueue.global(qos: .userInitiated).async {
             _ = try? Self.sendSocketRequest(request)
+            Self.pendingStops.end()
         }
     }
 

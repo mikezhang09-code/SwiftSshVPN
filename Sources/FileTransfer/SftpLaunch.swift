@@ -187,6 +187,13 @@ public actor SftpSession {
         }
     }
 
+    /// See `SftpConnection.checkAlive(within:)`. Nil when no session is open.
+    @discardableResult
+    public func checkConnection(within seconds: TimeInterval) async -> Bool? {
+        guard let current, current.isOpen else { return nil }
+        return await current.checkAlive(within: seconds)
+    }
+
     public func close() {
         closed = true
         opening?.cancel()

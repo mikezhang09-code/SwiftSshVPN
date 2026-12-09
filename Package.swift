@@ -9,7 +9,8 @@ let package = Package(
     ],
     products: [
         .executable(name: "SwiftSshVPN", targets: ["SwiftSshVPN"]),
-        .executable(name: "SwiftSshVPNHelper", targets: ["SwiftSshVPNHelper"])
+        .executable(name: "SwiftSshVPNHelper", targets: ["SwiftSshVPNHelper"]),
+        .executable(name: "swiftsshvpnctl", targets: ["swiftsshvpnctl"])
     ],
     dependencies: [
         .package(url: "https://github.com/DimaRU/Libssh2Prebuild", exact: "1.11.0-OpenSSL-1-1-1w"),
@@ -22,7 +23,8 @@ let package = Package(
                 .product(name: "CSSH", package: "Libssh2Prebuild"),
                 .product(name: "SwiftTerm", package: "SwiftTerm"),
                 "HelperAuthorization",
-                "FileTransfer"
+                "FileTransfer",
+                "CommandLineControl"
             ],
             resources: [
                 .copy("Resources/hev-socks5-tunnel"),
@@ -42,13 +44,25 @@ let package = Package(
         .target(
             name: "FileTransfer"
         ),
+        .target(
+            name: "CommandLineControl"
+        ),
+        .executableTarget(
+            name: "swiftsshvpnctl",
+            dependencies: ["CommandLineControl"],
+            path: "Sources/swiftsshvpnctl"
+        ),
         .testTarget(
             name: "SwiftSshVPNTests",
-            dependencies: ["SwiftSshVPN", "HelperAuthorization", "FileTransfer"]
+            dependencies: ["SwiftSshVPN", "HelperAuthorization", "FileTransfer", "CommandLineControl"]
         ),
         .testTarget(
             name: "FileTransferTests",
             dependencies: ["FileTransfer"]
+        ),
+        .testTarget(
+            name: "CommandLineControlTests",
+            dependencies: ["CommandLineControl"]
         )
     ]
 )

@@ -37,6 +37,7 @@ swift build -c release
 BIN_DIR="$(swift build -c release --show-bin-path)"
 BIN_PATH="$BIN_DIR/SwiftSshVPN"
 HELPER_PATH="$BIN_DIR/SwiftSshVPNHelper"
+CTL_PATH="$BIN_DIR/swiftsshvpnctl"
 BUNDLE_PATH="$BIN_DIR/SwiftSshVPN_SwiftSshVPN.bundle"
 
 rm -rf "$APP_DIR"
@@ -51,11 +52,13 @@ if [ -d "$BUNDLE_PATH" ]; then
     cp "$BUILT_HEV" "$RESOURCES_DIR/$(basename "$BUNDLE_PATH")/hev-socks5-tunnel"
 fi
 cp "$HELPER_PATH" "$RESOURCES_DIR/SwiftSshVPNHelper"
+# The command-line tool; Preferences > Allow command-line control turns it on.
+cp "$CTL_PATH" "$RESOURCES_DIR/swiftsshvpnctl"
 cp "$BUILT_HEV" "$RESOURCES_DIR/hev-socks5-tunnel"
 cp "$ROOT_DIR/Sources/SwiftSshVPN/Resources/vpn-helper.sh" "$RESOURCES_DIR/vpn-helper.sh"
 cp "$ROOT_DIR/Sources/SwiftSshVPN/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 cp "$ROOT_DIR/Sources/SwiftSshVPN/Resources/china_ipv4.txt" "$RESOURCES_DIR/china_ipv4.txt"
-chmod +x "$RESOURCES_DIR/SwiftSshVPNHelper" "$RESOURCES_DIR/hev-socks5-tunnel" "$RESOURCES_DIR/vpn-helper.sh"
+chmod +x "$RESOURCES_DIR/SwiftSshVPNHelper" "$RESOURCES_DIR/swiftsshvpnctl" "$RESOURCES_DIR/hev-socks5-tunnel" "$RESOURCES_DIR/vpn-helper.sh"
 
 cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>

@@ -20,6 +20,8 @@ public final class SftpConnection: @unchecked Sendable {
     private var nextId: UInt32 = 1
     private var closeError: SftpError?
     private var extensions: [String: String] = [:]
+    /// When the last packet arrived, in uptime nanoseconds.
+    private var lastReceivedNs: UInt64 = 0
 
     /// Takes over both descriptors. `onClose` runs once, when the session ends for any reason;
     /// it must make the other side close its ends, for example by ending the ssh process.
@@ -62,6 +64,24 @@ public final class SftpConnection: @unchecked Sendable {
     /// Ends the session. Every request without an answer fails with `connectionLost`.
     public func close() {
         finish(.connectionLost(nil))
+    }
+
+    /// Asks the server something and waits up to `seconds` for anything to arrive: that answer,
+    /// or one to a request already in flight. Closes the session if nothing does, and returns
+    /// whether something did. ssh only notices a dead path when its keepalive gives up.
+    public func checkAlive(within seconds: TimeInterval) async -> Bool {
+        let start = DispatchTime.now().uptimeNanoseconds
+        let deadline = start + UInt64(max(0, seconds) * 1_000_000_000)
+        _ = info(TransferPath("."), followLinks: false)
+        while true {
+            let (open, heard) = lock.withLock { (closeError == nil, lastReceivedNs > start) }
+            if !open { return false }
+            if heard { return true }
+            if DispatchTime.now().uptimeNanoseconds >= deadline { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        finish(.connectionLost("no answer for \(Int(seconds)) s after the network changed"))
+        return false
     }
 
     func send(_ type: UInt8, _ build: (inout SftpWriter) -> Void) -> SftpReply {
@@ -182,6 +202,8 @@ public final class SftpConnection: @unchecked Sendable {
                 break
             }
             guard let packet = Self.readExactly(readFD, length) else { break }
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.withLock { lastReceivedNs = now }
             let type = packet[0]
             if !sawVersion {
                 guard type == SftpType.version else {

@@ -44,7 +44,13 @@ public struct TransferSettings: Sendable {
     var chunkBytes = 32 * 1024
     /// How much of one file may be in flight. OpenSSH's own channel window is the same size.
     var windowBytes: UInt64 = 2 * 1024 * 1024
+    /// Large files at once.
     var filesAtOnce = 6
+    /// Files at once, small ones included. A small file is mostly waiting for answers, three
+    /// round trips for an upload, so many go at once. Round 19: 6 at a time took 0.13 s a file.
+    var smallFilesAtOnce = 32
+    /// Up to this size a file counts as small.
+    var smallFileBytes: UInt64 = 256 * 1024
 
     public init() {}
 }
@@ -163,6 +169,15 @@ public final class TransferJob: @unchecked Sendable {
 
     /// Whether unfinished files have a partial copy at the destination.
     public var hasPartialFiles: Bool { lock.withLock { !partialFiles.isEmpty } }
+
+    /// Closes the connection if the server sends nothing for `seconds`, so the job reconnects
+    /// at once instead of after ssh's own keepalive gives up (25 s). For a moment after the
+    /// network changed. Returns nil when there is no open connection, true when it answered.
+    @discardableResult
+    public func checkConnection(within seconds: TimeInterval) async -> Bool? {
+        guard let current = lock.withLock({ connection }), current.isOpen else { return nil }
+        return await current.checkAlive(within: seconds)
+    }
 
     // MARK: - Connection
 
@@ -322,28 +337,41 @@ public final class TransferJob: @unchecked Sendable {
         let (files, waiting) = lock.withLock {
             (plan?.files ?? [], outcomes.indices.filter { outcomes[$0] == .waiting })
         }
-        var next = waiting.makeIterator()
+        var position = 0
+        var running = 0
+        var runningLarge = 0
         var stop: Error?
+        let isLarge = { (index: Int) in files[index].info.size > self.settings.smallFileBytes }
         await withTaskGroup(of: (Int, Error?).self) { group in
-            func startNext() {
-                guard stop == nil, let index = next.next() else { return }
-                group.addTask {
-                    do {
-                        try await self.copyFile(index, files[index], from: source, to: destination)
-                        return (index, nil)
-                    } catch {
-                        return (index, error)
+            // In order; a large file waits for a large file's place.
+            func startMore() {
+                while stop == nil, position < waiting.count, running < max(settings.smallFilesAtOnce, 1) {
+                    let index = waiting[position]
+                    let large = isLarge(index)
+                    if large, runningLarge >= max(settings.filesAtOnce, 1) { return }
+                    position += 1
+                    running += 1
+                    if large { runningLarge += 1 }
+                    group.addTask {
+                        do {
+                            try await self.copyFile(index, files[index], from: source, to: destination)
+                            return (index, nil)
+                        } catch {
+                            return (index, error)
+                        }
                     }
                 }
             }
-            for _ in 0..<settings.filesAtOnce { startNext() }
+            startMore()
             for await (index, error) in group {
+                running -= 1
+                if isLarge(index) { runningLarge -= 1 }
                 if let error, Self.stopsTheJob(error) {
                     stop = stop ?? error
                 } else {
                     finish(index, files[index], error: error)
                 }
-                startNext()
+                startMore()
             }
         }
         if let stop { throw stop }
@@ -381,7 +409,13 @@ public final class TransferJob: @unchecked Sendable {
         }
 
         let partial = final.parent.appending(partialName(source: file.source, info: info))
-        let leftover = try await destination.info(partial, followLinks: false)
+        // The scan listed the destination folders, so only a partial copy seen there, or one
+        // this job may have made, needs a look. That saves a round trip for every new file.
+        // A link's target may be in a folder that was not listed.
+        let mayHaveLeftover = final != file.destination || lock.withLock {
+            plan?.partialNames.contains(partial.name) != false || partialFiles.contains(partial) || renameRequested.contains(index)
+        }
+        let leftover = mayHaveLeftover ? try await destination.info(partial, followLinks: false) : nil
         if leftover == nil, lock.withLock({ renameRequested.contains(index) }),
            let placed = try await destination.info(final, followLinks: false),
            placed.size == info.size, placed.modified == info.modified {
@@ -401,17 +435,16 @@ public final class TransferJob: @unchecked Sendable {
 
         do {
             let input = try await source.openForReading(file.source)
-            let output = try await destination.openForWriting(partial, resuming: start > 0)
+            // Before the request: if its answer is lost, the file may exist all the same.
             lock.withLock { _ = partialFiles.insert(partial) }
+            let output = try await destination.openForWriting(partial, resuming: start > 0)
             setFileBytes(index, start)
             try await copyBytes(index, from: input, to: output, start: start, size: info.size)
-            try? await input.close()
-            do {
-                try await output.setAttributes(permissions: permissions, modified: info.modified)
-            } catch where !Self.stopsTheJob(error) {
-                // Some file systems have no permissions or times. The contents are complete.
-            }
-            try await output.close()
+            // Not waited for before the rest: nothing else depends on it.
+            async let inputClosed: Void? = try? input.close()
+            // Some file systems have no permissions or times; the contents are complete anyway.
+            try await output.close(settingPermissions: permissions, modified: info.modified)
+            _ = await inputClosed
             lock.withLock { _ = renameRequested.insert(index) }
             do {
                 try await destination.move(partial, to: final, replacing: file.replaces)
