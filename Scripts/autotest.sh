@@ -409,6 +409,52 @@ test_failover() {
 
 # --- Test: transfer during a network switch ----------------------------------------------------
 
+# Waits for the transfer to end, printing its progress every 10 s. It gives up only when no
+# bytes have moved for 6 minutes: round 21d's upload took 16 minutes on a slow network, past
+# a fixed 15-minute limit. Returns 0 when it finished; otherwise TRANSFER_RESULT says why.
+TRANSFER_RESULT=""
+wait_for_transfer() {
+    local f="$TMPD/wait-$1.json" state bytes total phase now
+    local last_bytes=-1 last_move shown=0 ended=0
+    last_move="$(date +%s)"
+    while :; do
+        "$CTL" --json status > "$f" 2>/dev/null
+        cp "$f" "$OUT/$1-wait.json"
+        state="$(jget "$f" status.transfer.state)"
+        bytes="$(jget "$f" status.transfer.bytesDone)"
+        total="$(jget "$f" status.transfer.bytesTotal)"
+        phase="$(jget "$f" status.transfer.detail)"
+        now="$(date +%s)"
+        if [ "$state" = finished ]; then
+            if [ "$(jget "$f" status.transfer.filesFailed)" = 0 ]; then return 0; fi
+            TRANSFER_RESULT="$phase"
+            return 1
+        elif [ "$state" != running ]; then
+            # A failover passes through other states; three seconds in a row are an end.
+            ended=$((ended + 1))
+            if [ "$ended" -ge 3 ]; then
+                TRANSFER_RESULT="${state:-no transfer}: $phase"
+                return 1
+            fi
+        else
+            ended=0
+            if [ "${bytes:-0}" != "$last_bytes" ]; then
+                last_bytes="${bytes:-0}"
+                last_move="$now"
+            fi
+            if [ $((now - shown)) -ge 10 ]; then
+                echo "   $(date +%T) $phase: $((${bytes:-0} / 1048576)) of $((${total:-0} / 1048576)) MB"
+                shown="$now"
+            fi
+            if [ $((now - last_move)) -ge 360 ]; then
+                TRANSFER_RESULT="no progress for 6 minutes ($phase, $((${bytes:-0} / 1048576)) MB)"
+                return 1
+            fi
+        fi
+        sleep 1
+    done
+}
+
 # The time the switch was asked for is in SWITCH_ASKED, when it was done in SWITCH_DONE.
 SWITCH_ASKED=0
 SWITCH_DONE=0
@@ -480,14 +526,14 @@ test_switch() {
         return
     fi
     switch_network
-    "$CTL" wait transfer --timeout 900 > "$OUT/switch-wait.txt" 2>&1
+    wait_for_transfer switch
     local waited=$? t_end
     t_end="$(date +%s)"
     event "upload ended"
     local last_running
     last_running="$(awk -F, 'NR > 1 && $6 == "running" { t = $1 } END { print t + 0 }' "$OUT/status.csv")"
     if [ "$waited" != 0 ]; then
-        fail switch "the upload did not finish: $(tail -1 "$OUT/switch-wait.txt")"
+        fail switch "the upload did not finish: $TRANSFER_RESULT"
     elif [ "$last_running" -lt "$SWITCH_DONE" ]; then
         warn switch "the upload ended $((SWITCH_DONE - last_running)) s before the switch was done, so the switch was not tested; try a larger BIG_MB"
     else

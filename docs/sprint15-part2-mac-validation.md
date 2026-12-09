@@ -146,3 +146,30 @@ The second network was a different one, since the second hotspot had stopped wor
 ## Round 21d
 
 Just the switch: `caffeinate -dis Scripts/autotest.sh switch`. Start on the first network. Switch only when it says **"Switch now"**, then press Enter. Upload the run folder to `test_results/round21d/`.
+
+## Round 21d results (2026-12-09, build `4059f39` app, `3f3b794` script)
+
+- **switch: the upload came through the switch, and it arrived intact.**
+
+  | Time | What happened |
+  |---|---|
+  | 22:58:16 | Last progress on the first network, at 65 MB. macOS lost the network. |
+  | 22:58:17 | macOS reported the new one. |
+  | 22:58:19 | The VPN had fresh workers. Traffic was blocked for 7 s in all. |
+  | 22:58:24 | The file window logged "no answer for 8 s after the network changed; reconnecting the transfer". |
+  | 22:58:28–30 | The upload was moving again, from 66 MB on, using the partial copy. |
+
+  - **The stall was about 12 s,** within the target of 10 to 15 s; round 19 took 29 s. VPS 1 answered directly 3 s after the switch. The checksums on the Mac and VPS 1 match.
+  - **The FAIL in the summary is the script's.** The second network gave about 0.6 MB/s instead of 6 MB/s, so the 500 MB took until 23:14:19, past the script's fixed 15-minute wait.
+- **Script change:** while it waits, it shows the transfer's progress every 10 s. It gives up only after 6 minutes without progress.
+
+## Sprint 15 on the Mac: done
+
+| Change | Round | Result |
+|---|---|---|
+| A slow connection is not mistaken for a dead one | 21, 21b | The VPN stayed through 3 minutes of 10% loss and 100 ms delay, twice, with no full reconnect. The pool never looked stuck, so the "slow network" rule itself was not needed. |
+| A transfer reconnects soon after a network change | 21d | It stalled for about 12 s (round 19: 29 s), and the checksums match. |
+| Small files are copied faster | 21, 21c | 500 files went up in 11 to 12 s, against 67 s at round 19's rate. |
+| Failover still works | 21, 21b | VPS 2 was in use after 55 to 56 s. No traffic got out off the VPN. |
+| `swiftsshvpnctl` and `Scripts/autotest.sh` | 21 to 21d | Every round was run through them; the tool is refused while off. |
+| A connect waits for the previous tunnel to be removed | 21b | It waited 2.9 s, and the connect after it worked at the first try. |
