@@ -1674,56 +1674,68 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     canMaintain: self.canMaintainPool(attemptId: attemptId)
                 )
             }
+            // Both at once, so a dead pool is known after one timeout instead of two, and the
+            // timeout can allow for a line that loses packets.
             let endpoints: [(String, Int)] = [("1.1.1.1", 443), ("8.8.8.8", 443)]
-            var probeSucceeded = false
+            var picks: [(host: String, port: Int, worker: PoolWorker)] = []
             for (host, port) in endpoints {
-                guard isCurrent() else {
-                    self.recordStalePoolProbe()
-                    return
-                }
                 guard let worker = pool.nextWorker() else { break }
-                let workerPort = worker.port
-                let workerGeneration: UInt64? = worker.generation
-                do {
-                    let (conn, _) = try await Socks5Dialer.openStream(
-                        to: host,
-                        port: port,
-                        viaSocksPort: workerPort,
-                        queue: self.probeQueue,
-                        timeoutSeconds: 2.5
-                    )
-                    conn.cancel()
-                    guard isCurrent() else {
-                        self.recordStalePoolProbe()
-                        return
-                    }
-                    pool.recordDialSuccess(on: workerPort, generation: workerGeneration)
-                    probeSucceeded = true
-                    break
-                } catch {
-                    guard isCurrent() else {
-                        self.recordStalePoolProbe()
-                        return
-                    }
-                    let kind = pool.recordDialFailure(on: workerPort, error: error, generation: workerGeneration)
-                    if kind == .remoteRejection {
-                        // A SOCKS remote rejection from 1.1.1.1 / 8.8.8.8 still proves the SSH
-                        // worker is forwarding requests cleanly.
-                        probeSucceeded = true
-                        break
+                picks.append((host, port, worker))
+            }
+            let queue = self.probeQueue
+            let timeout = Self.poolProbeTimeoutSeconds
+            let outcomes = await withTaskGroup(of: (worker: PoolWorker, error: Error?).self) { group in
+                for pick in picks {
+                    group.addTask {
+                        do {
+                            let (conn, _) = try await Socks5Dialer.openStream(
+                                to: pick.host,
+                                port: pick.port,
+                                viaSocksPort: pick.worker.port,
+                                queue: queue,
+                                timeoutSeconds: timeout
+                            )
+                            conn.cancel()
+                            return (pick.worker, nil)
+                        } catch {
+                            return (pick.worker, error)
+                        }
                     }
                 }
+                var all: [(worker: PoolWorker, error: Error?)] = []
+                for await outcome in group { all.append(outcome) }
+                return all
             }
-
             guard isCurrent() else {
                 self.recordStalePoolProbe()
                 return
             }
+            var probeSucceeded = false
+            for outcome in outcomes {
+                if let error = outcome.error {
+                    let kind = pool.recordDialFailure(on: outcome.worker.port, error: error, generation: outcome.worker.generation)
+                    // A SOCKS remote rejection from 1.1.1.1 / 8.8.8.8 still proves the SSH
+                    // worker is forwarding requests cleanly.
+                    if kind == .remoteRejection { probeSucceeded = true }
+                } else {
+                    pool.recordDialSuccess(on: outcome.worker.port, generation: outcome.worker.generation)
+                    probeSucceeded = true
+                }
+            }
+            let receivedRecently = pool.hasRecentActivity(
+                onPorts: pool.allPorts,
+                withinSeconds: Self.poolProbeActivityWindowSeconds
+            )
+
             self.consecutiveAllQuarantinedTicks = 0
-            if probeSucceeded {
+            switch Self.poolLivenessVerdict(probeSucceeded: probeSucceeded, receivedRecently: receivedRecently) {
+            case .alive:
                 self.recordEvent(category: .pool, eventName: "pool_probe_passed", reasonCode: "tunnel_alive_dest_issue")
                 self.appendLog("[ssh] Independent liveness probe passed; keeping live SSH pool")
-            } else {
+            case .slow:
+                self.recordEvent(category: .pool, eventName: "pool_probe_slow", reasonCode: "data_still_arriving")
+                self.appendLog("[ssh] Liveness probes timed out, but data arrived from the VPS in the last \(Int(Self.poolProbeActivityWindowSeconds)) s; keeping the SSH pool on a slow network")
+            case .dead:
                 self.poolEscalationBudget.recordEscalation()
                 self.recordEvent(category: .pool, eventName: "pool_probe_failed", reasonCode: "all_probes_failed")
                 self.escalateStalledOpenSshPoolToReconnect(
@@ -1733,6 +1745,28 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 )
             }
         }
+    }
+
+    /// How long each liveness probe waits. 2.5 s, one after the other, gave up on pools that
+    /// still worked when the line lost packets: a lost SYN alone is resent after 1 s.
+    nonisolated static let poolProbeTimeoutSeconds: Double = 4
+
+    /// A pool that received data from the VPS this recently is slow, not dead, whatever the
+    /// probes say.
+    nonisolated static let poolProbeActivityWindowSeconds: TimeInterval = 5
+
+    enum PoolLivenessVerdict: Equatable {
+        /// A probe got through.
+        case alive
+        /// No probe got through, but flows still receive data.
+        case slow
+        /// Nothing got through; reconnect.
+        case dead
+    }
+
+    nonisolated static func poolLivenessVerdict(probeSucceeded: Bool, receivedRecently: Bool) -> PoolLivenessVerdict {
+        if probeSucceeded { return .alive }
+        return receivedRecently ? .slow : .dead
     }
 
     /// True when a liveness probe begun for (`capturedAttemptId`, `capturedEpoch`) may still

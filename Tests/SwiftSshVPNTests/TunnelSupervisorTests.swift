@@ -805,6 +805,27 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertEqual(pool.activeFlowCount(onPorts: [6101, 6102, 6103]), 0)
     }
 
+    func testAPoolThatStillReceivesDataIsSlowNotDead() throws {
+        XCTAssertEqual(VPNManager.poolLivenessVerdict(probeSucceeded: true, receivedRecently: false), .alive)
+        XCTAssertEqual(VPNManager.poolLivenessVerdict(probeSucceeded: false, receivedRecently: true), .slow,
+                       "probes that time out on a lossy line do not end a pool whose flows still receive data")
+        XCTAssertEqual(VPNManager.poolLivenessVerdict(probeSucceeded: false, receivedRecently: false), .dead)
+        XCTAssertGreaterThan(VPNManager.poolProbeTimeoutSeconds, 3, "longer than one SYN resend after a loss")
+
+        // What the verdict reads: data on any registered worker within the window.
+        let pool = OpenSshPortPool(ports: [6251, 6252])
+        let worker = try XCTUnwrap(pool.nextWorker())
+        let lease = pool.beginFlow(on: worker)
+        let t0: UInt64 = 1_000_000_000_000
+        let window = VPNManager.poolProbeActivityWindowSeconds
+        XCTAssertFalse(pool.hasRecentActivity(onPorts: pool.allPorts, withinSeconds: window, nowNs: t0))
+        lease.noteUpstreamBytes(nowNs: t0)
+        XCTAssertTrue(pool.hasRecentActivity(onPorts: pool.allPorts, withinSeconds: window, nowNs: t0 + 4_000_000_000))
+        XCTAssertFalse(pool.hasRecentActivity(onPorts: pool.allPorts, withinSeconds: window, nowNs: t0 + 6_000_000_000),
+                       "a pool that has received nothing for longer than the window is dead")
+        lease.end()
+    }
+
     func testRetiredWorkerActivityIsTrackedWhileItDrains() throws {
         let pool = OpenSshPortPool(ports: [6201])
         let worker = try XCTUnwrap(pool.nextWorker())

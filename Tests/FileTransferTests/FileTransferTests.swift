@@ -443,6 +443,66 @@ final class FileTransferTests: XCTestCase {
         XCTAssertEqual(try names(server), ["a"])
     }
 
+    func testANewJobContinuesThePartialFileOfAnEarlierOne() async throws {
+        // The scan finds the earlier job's partial copy; new files are not looked up one by one.
+        let data = Self.pattern(9_000_000)
+        try write(data, server, "big")
+        try write(Data("small".utf8), server, "small")
+        var settings = TransferSettings()
+        settings.reconnectDelays = [0.02]
+        settings.reconnectLimit = 0.2
+        let opened = Counter()
+        let first = job(.download, ["big"], settings: settings, connect: {
+            opened.add()
+            if opened.value > 1 { throw SftpError.connectionLost("no network") }
+            return try await FaultyProxy.connect(Self.sftpServer!, .cutAfterReceiving(5_000_000))
+        })
+        do {
+            _ = try await first.run()
+            XCTFail("expected the first job to give up")
+        } catch is SftpError {}
+        XCTAssertTrue(first.hasPartialFiles)
+
+        let last = Box(TransferProgress())
+        let summary = try await job(.download, ["big", "small"], onProgress: { last.set($0) }).run()
+        XCTAssertEqual(summary.copied, 2)
+        XCTAssertEqual(try Data(contentsOf: mac.appendingPathComponent("big")), data)
+        XCTAssertEqual(text(mac, "small"), "small")
+        XCTAssertEqual(try names(mac), ["big", "small"])
+        XCTAssertLessThan(last.value.bytesMoved, 9_000_000, "it must continue the earlier partial copy, not start again")
+    }
+
+    func testASilentConnectionIsClosedSoTheJobReconnects() async throws {
+        let data = Self.pattern(3_000_000)
+        try write(data, mac, "big")
+        let opened = Counter()
+        let transfer = job(.upload, ["big"], connect: {
+            opened.add()
+            // The first connection passes a megabyte on and then goes silent, like a network
+            // that changed under it.
+            if opened.value == 1 { return try await FaultyProxy.connect(Self.sftpServer!, .stallAfterSending(1_000_000)) }
+            return try await Self.launch().connect()
+        })
+        let running = Task { try await transfer.run() }
+        for _ in 0..<500 where !transfer.hasPartialFiles { try await Task.sleep(nanoseconds: 10_000_000) }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let answered = await transfer.checkConnection(within: 0.5)
+        XCTAssertEqual(answered, false)
+        let summary = try await running.value
+        XCTAssertEqual(summary.copied, 1)
+        XCTAssertEqual(opened.value, 2)
+        XCTAssertEqual(try Data(contentsOf: server.appendingPathComponent("big")), data)
+    }
+
+    func testAConnectionThatAnswersStaysOpen() async throws {
+        let connection = try await Self.launch().connect()
+        defer { connection.close() }
+        let answered = await connection.checkAlive(within: 5)
+        XCTAssertTrue(answered)
+        XCTAssertTrue(connection.isOpen)
+        _ = try await RemoteFiles(connection).list(TransferPath(server.path))
+    }
+
     func testCancellingRemovesThePartialFile() async throws {
         try write(Self.pattern(3_000_000), mac, "big")
         // Passes the first megabyte on and then stalls, like a dead network.
