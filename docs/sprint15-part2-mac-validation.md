@@ -132,3 +132,17 @@ Only the two tests the hotspot spoiled, on a day both hotspots work:
 2. **Mac:** `git pull && ./build-app.sh && open build/SwiftSshVPN.app`, and turn on Allow command-line control.
 3. **Mac:** `caffeinate -dis Scripts/autotest.sh switch small`
 4. Upload the run folder to `test_results/round21c/`.
+
+## Round 21c results (2026-12-09, build `4059f39`)
+
+The second network was a different one, since the second hotspot had stopped working. A check with `nc -b en0` showed it reached VPS 1 directly.
+
+- **small: passed.** 500 files went up in 11 s and came back in 23 s. All 500 arrived on both sides.
+- **switch: not tested again.** The network changed at 22:40:17, 18 s after the "get ready" request; Enter came about 13 s later. The gateway's hardware address changed from 92:2c:9:19:99:64 to 4e:9f:f1:22:f:64. As in round 21b, the request to get ready was taken for the switch itself. The fault is in the request, not the tester.
+- **By the way, the VPN came through that switch well.** The app saw the change at 22:40:17, and fresh workers were ready at 22:40:19. Traffic was blocked from 22:40:19 to 22:40:21, about 2 s. VPS 1 answered directly throughout.
+
+**Script change:** the switch test now asks once. It says "Upload starting, do not switch yet", starts a 500 MB upload at once, and says "Switch now" at a tenth of the way.
+
+## Round 21d
+
+Just the switch: `caffeinate -dis Scripts/autotest.sh switch`. Start on the first network. Switch only when it says **"Switch now"**, then press Enter. Upload the run folder to `test_results/round21d/`.

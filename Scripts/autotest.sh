@@ -8,7 +8,7 @@
 #             and loading GitHub: the VPN must stay on VPS 1 without a full reconnect
 #   failover  ssh blocked on VPS 1 for 5 minutes: the app must move to VPS 2, without traffic
 #             leaving outside the VPN; then back to VPS 1 once the block has ended
-#   switch    a 300 MB upload while you switch the Mac to the other iPhone's hotspot: it must go
+#   switch    a 500 MB upload while you switch the Mac to the other iPhone's hotspot: it must go
 #             on soon after, and arrive intact
 #   small     500 small files up to VPS 1 and back
 #   cli-off   you turn command-line control off: the tool must be refused
@@ -16,7 +16,7 @@
 # Needs: the app built from this branch, running, with Preferences > Allow command-line control
 # on; ssh to VPS 1 by key, with sudo there without a password; sudo on this Mac (asked once).
 # Settings, as environment variables: VPS1_PROFILE (a1-ubuntu), VPS2_PROFILE (e2-ubuntu),
-# VPS1_SSH (user@host of VPS 1's profile), BIG_MB (300), SMALL_FILES (500), LOSSY_SECONDS (180),
+# VPS1_SSH (user@host of VPS 1's profile), BIG_MB (500), SMALL_FILES (500), LOSSY_SECONDS (180),
 # SWITCH_SSID (join this Wi-Fi network by itself in the switch test, instead of asking you),
 # VPNCTL (the tool), OUT (the results folder).
 #
@@ -29,7 +29,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CTL="${VPNCTL:-$ROOT/build/SwiftSshVPN.app/Contents/Resources/swiftsshvpnctl}"
 VPS1="${VPS1_PROFILE:-a1-ubuntu}"
 VPS2="${VPS2_PROFILE:-e2-ubuntu}"
-BIG_MB="${BIG_MB:-300}"
+BIG_MB="${BIG_MB:-500}"
 SMALL_FILES="${SMALL_FILES:-500}"
 LOSSY_SECONDS="${LOSSY_SECONDS:-180}"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
@@ -428,7 +428,7 @@ switch_network() {
     printf '\a'
     (say "Switch now" 2>/dev/null &)
     echo
-    echo ">>> SWITCH NOW to the other iPhone's hotspot, then press Enter."
+    echo ">>> SWITCH NOW to the other network, then press Enter."
     read -r _
     SWITCH_DONE="$(date +%s)"
     event "switched to the other hotspot ($((SWITCH_DONE - SWITCH_ASKED)) s after being asked)"
@@ -446,18 +446,18 @@ test_switch() {
     local ready_mark
     ready_mark="$(log_mark)"
     if [ -z "${SWITCH_SSID:-}" ]; then
-        # Round 21: the upload took 30 s, and ended before the switch it waited for.
+        # One request only. Rounds 21b and 21c: a "get ready, then press Enter" request was taken
+        # for the switch itself, and the network changed before the upload began.
         printf '\a'
-        (say "Get ready to switch hotspots" 2>/dev/null &)
+        (say "Upload starting. Do not switch yet; wait for: switch now" 2>/dev/null &)
         echo
-        echo ">>> Get ready: open the Wi-Fi menu so that the OTHER iPhone's hotspot is one click away."
-        echo ">>> Press Enter when ready. The upload starts, and a few seconds later it says \"Switch now\"."
-        read -r _
+        echo ">>> The upload starts now. DO NOT switch yet."
+        echo ">>> Open the Wi-Fi menu if you like, and wait until it says \"Switch now\"."
     fi
     local mark
     mark="$(log_mark)"
     if log_since "$ready_mark" | grep -q "\[Network\] Path changed"; then
-        warn switch "the network changed while you got ready, before the upload began; the switch is not tested"
+        warn switch "the network changed before the upload began; the switch is not tested"
         return
     fi
     "$CTL" upload "$big" --to '~' --existing replace > "$TMPD/upload.txt" 2>&1 \
