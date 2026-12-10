@@ -676,6 +676,10 @@ final class TunnelSupervisorTests: XCTestCase {
         // Another network change after the excused timeout excuses one more.
         XCTAssertTrue(VPNManager.excusesFailedReconnect(
             fault: .networkChanging, timedOut: true, pathChangeAt: t(60), lastExcusedTimeoutAt: t(52)))
+        // Round 23b: a fresh worker timed out at 20:48:16, after the switch's last path event
+        // at 20:48:10; that timeout was the excused one, so the reconnect's first one counts.
+        XCTAssertFalse(VPNManager.excusesFailedReconnect(
+            fault: .networkChanging, timedOut: true, pathChangeAt: t(70), lastExcusedTimeoutAt: t(76)))
         // Instant local faults and failures with no uplink are always excused.
         XCTAssertTrue(VPNManager.excusesFailedReconnect(
             fault: .addressNotAvailable, timedOut: false, pathChangeAt: lastChange, lastExcusedTimeoutAt: t(52)))

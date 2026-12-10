@@ -86,3 +86,32 @@ caffeinate -dis Scripts/autotest.sh netfail
 ```
 
 Turn on **Allow command-line control**, switch when it says **"Switch now"** and press Enter straight away. Upload the run folder to `test_results/round23b/`.
+
+## Round 23b results (2026-12-10, build `8726806`)
+
+**netfail: both changes worked; VPS 2 at 67 s (WARN by 2 s).**
+
+| Time | After the switch | What happened |
+|---|---|---|
+| 20:48:04 | 0 | The switch (address .3 to .2); the block went in at 20:48:05 |
+| 20:48:05 | 1 s | Fresh workers: no usable source address; retried |
+| 20:48:16 | 12 s | Fresh workers timed out. **New:** the existing workers were tested at once |
+| 20:48:20 | 16 s | They were dead; the full reconnect began (round 21b: 39 s) |
+| 20:48:29 | 25 s | Reconnect #1 timed out, excused as the network settling |
+| 20:48:39 to 20:49:08 | 35 to 64 s | #2 to #4 timed out and counted (**new:** only one excused, round 23 had three) |
+| 20:49:08 | 64 s | Failover began; VPS 2 in use at 67 s (round 21b: 84 s) |
+
+Nothing left outside the VPN.
+
+**Fix (build after `8726806`):** the fresh worker's timeout at 20:48:16 already was the one timeout this network change excuses, so the reconnect no longer excuses its own first one. Here, failover would have begun at about 47 s and VPS 2 been in use at about 50 s.
+
+## Round 23c (about 10 minutes)
+
+As round 23b:
+
+```bash
+git pull && ./build-app.sh && open build/SwiftSshVPN.app
+caffeinate -dis Scripts/autotest.sh netfail
+```
+
+Upload the run folder to `test_results/round23c/`.

@@ -1516,7 +1516,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                                 verdict,
                                 config: config,
                                 attemptId: attemptId,
-                                deadReason: "existing workers failed their liveness probes after fresh workers could not reach the VPS"
+                                deadReason: "existing workers failed their liveness probes after fresh workers could not reach the VPS",
+                                excusedTimeoutAt: probeStarted
                             )
                             if verdict == .dead { return }
                         }
@@ -1669,7 +1670,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private func escalateStalledOpenSshPoolToReconnect(
         config: ActiveOpenSshConfig,
         attemptId: UUID,
-        reason: String
+        reason: String,
+        excusedTimeoutAt: Date? = nil
     ) {
         guard canMaintainPool(attemptId: attemptId), activeProfile?.autoReconnect == true else { return }
         beginRecoveryEpisode("pool_escalation", reason: reason)
@@ -1689,7 +1691,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
         appendLog("[ssh] \(reason); retiring \(zombies.count) unresponsive worker(s) and escalating to full reconnect")
         recordEvent(category: .pool, eventName: "zombie_pool_escalated", reasonCode: reason, detail: "retired=\(zombies.count)")
-        startReconnectLoop(config: config, attemptId: attemptId)
+        startReconnectLoop(config: config, attemptId: attemptId, excusedTimeoutAt: excusedTimeoutAt)
     }
 
     /// Runs independent probes to multiple endpoints through the OpenSSH pool to confirm whether
@@ -1794,11 +1796,16 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     }
 
     /// Keeps a live or slow pool, and escalates a dead one to a full reconnect.
+    ///
+    /// - Parameter excusedTimeoutAt: when a fresh worker last timed out reaching the VPS since
+    ///   the network changed; that timeout was the one a network change excuses, so the
+    ///   reconnect does not excuse another (round 23b).
     private func actOnPoolLivenessVerdict(
         _ verdict: PoolLivenessVerdict,
         config: ActiveOpenSshConfig,
         attemptId: UUID,
-        deadReason: String
+        deadReason: String,
+        excusedTimeoutAt: Date? = nil
     ) {
         switch verdict {
         case .alive:
@@ -1810,7 +1817,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         case .dead:
             poolEscalationBudget.recordEscalation()
             recordEvent(category: .pool, eventName: "pool_probe_failed", reasonCode: "all_probes_failed")
-            escalateStalledOpenSshPoolToReconnect(config: config, attemptId: attemptId, reason: deadReason)
+            escalateStalledOpenSshPoolToReconnect(
+                config: config,
+                attemptId: attemptId,
+                reason: deadReason,
+                excusedTimeoutAt: excusedTimeoutAt
+            )
         }
     }
 
@@ -1959,7 +1971,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
     }
 
-    private func startReconnectLoop(config: ActiveOpenSshConfig, attemptId: UUID) {
+    /// - Parameter excusedTimeoutAt: a timeout reaching the VPS that the latest network change
+    ///   already excused, so that the loop's first timeout counts toward failover.
+    private func startReconnectLoop(config: ActiveOpenSshConfig, attemptId: UUID, excusedTimeoutAt: Date? = nil) {
         guard !isReconnecting else { return }
         isReconnecting = true
         beginRecoveryEpisode("openssh_reconnect", reason: "all OpenSSH workers exited")
@@ -1987,7 +2001,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             var serverAttributableFailures = 0
             var localFaultsSince: Date?
             // When the last timed-out attempt excused by a network change failed.
-            var lastExcusedTimeoutAt: Date?
+            var lastExcusedTimeoutAt: Date? = excusedTimeoutAt
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
                 let waitSec = Self.reconnectWaitSeconds(
                     attempt: retryIdx,
