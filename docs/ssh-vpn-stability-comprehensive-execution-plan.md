@@ -1066,6 +1066,8 @@ Round 22: each change of VPS by hand disconnected first, and traffic took the Ma
 
 **Done when:** in round 24, four changes leave no traffic outside the VPN, each within 30 s, and the window's Switch button works.
 
+**Status (2026-12-10): done.** Round 24: four changes through the tool took 2 to 5 s each, kept utun25 up, and let no traffic outside the VPN; the window's Switch button worked both ways.
+
 ## Review evidence and limitations
 
 Reviewed history through `c8f67a6`, including:

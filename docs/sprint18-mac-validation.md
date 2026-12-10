@@ -53,4 +53,6 @@ If the next VPS cannot be reached, the change ends in an error, as a failed conn
 | VPS 1 to VPS 2 | 3 s | 2 | none |
 | VPS 2 to VPS 1 | 2 s | 1 | none |
 
-The window's **Switch to** button was tried after the script had finished, so it is not in these logs.
+The window's **Switch to** button was tried after the script had finished, so it is not in these logs. The user confirmed it switched to the other VPS and back.
+
+**Sprint 18 is done.**
