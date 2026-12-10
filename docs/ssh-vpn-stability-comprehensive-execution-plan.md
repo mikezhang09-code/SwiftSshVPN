@@ -1058,6 +1058,8 @@ Round 21b: after a hotspot switch to a network that could not reach VPS 1, the a
 
 **Done when:** in round 23, VPS 2 is in use within 65 s of the switch (round 21b: 84 s), with no traffic outside the VPN, and the plain failover is no slower than in round 21.
 
+**Status (2026-12-10): done.** Round 23c: VPS 2 in use 49 s after the switch, the full reconnect at 14 s, nothing outside the VPN. Rounds 23 and 23b also found that reconnect timeouts were excused as the network settling for up to 15 s after each path event, three in a row after one switch. A timeout is now excused only once per network change, and a fresh worker's timeout uses up that once.
+
 ## Review evidence and limitations
 
 Reviewed history through `c8f67a6`, including:

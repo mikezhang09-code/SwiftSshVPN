@@ -115,3 +115,27 @@ caffeinate -dis Scripts/autotest.sh netfail
 ```
 
 Upload the run folder to `test_results/round23c/`.
+
+## Round 23c results (2026-12-10, build `0bb871b`): passed
+
+| Time | After the switch | What happened |
+|---|---|---|
+| 21:35:28 | 0 | The switch; the block went in at 21:35:29 |
+| 21:35:38 | 10 s | Fresh workers timed out; the existing workers were tested at once |
+| 21:35:42 | 14 s | They were dead; the full reconnect began |
+| 21:35:51 to 21:36:14 | 23 to 46 s | Reconnects #1 to #3 timed out, and all three counted |
+| 21:36:14 | 46 s | Failover began |
+| 21:36:21 | 53 s | On VPS 2 (49 s by the script's clock, from the Enter after the click) |
+
+Nothing left outside the VPN.
+
+## Sprint 17 on the Mac
+
+| Round | Switch to VPS 2 | Full reconnect began | Excused timeouts |
+|---|---|---|---|
+| 21b (before) | 84 s | 39 s | none, but the old workers were kept for 38 s |
+| 23 (first fix) | 86 s | before the switch (the plain check) | 3 |
+| 23b (second fix) | 67 s | 16 s | 1 |
+| 23c (third fix) | 49 s | 14 s | 0 (the fresh worker's timeout was the one) |
+
+The plain failover, with no network change, was unchanged in round 23: VPS 2 at 61 s, failover at 57 s.
