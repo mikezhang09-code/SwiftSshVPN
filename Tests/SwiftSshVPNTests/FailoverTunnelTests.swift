@@ -73,4 +73,22 @@ final class FailoverTunnelTests: XCTestCase {
         XCTAssertEqual(HelperRunOwnership.vpsMoveResult("192.0.2.2 ok\n", vpsIP: "192.0.2.2"), true)
         XCTAssertEqual(HelperRunOwnership.vpsMoveResult("192.0.2.2 failed\n", vpsIP: "192.0.2.2"), false)
     }
+
+    func testAChangeByHandKeepsTheTunnelOnlyBetweenFullVpnProfiles() {
+        // Round 22: each hourly change by hand disconnected first, and traffic took the Mac's
+        // own route for a few seconds.
+        var current = VPNProfile()
+        current.proxyMode = .fullVPN
+        var next = VPNProfile()
+        next.proxyMode = .fullVPN
+        XCTAssertTrue(VPNManager.canSwitchKeepingTunnel(from: current, to: next, tunnelUp: true))
+        XCTAssertFalse(VPNManager.canSwitchKeepingTunnel(from: current, to: next, tunnelUp: false),
+                       "without a running tunnel there is nothing to keep")
+        XCTAssertFalse(VPNManager.canSwitchKeepingTunnel(from: nil, to: next, tunnelUp: true))
+        XCTAssertFalse(VPNManager.canSwitchKeepingTunnel(from: current, to: current, tunnelUp: true))
+        var proxyOnly = next
+        proxyOnly.proxyMode = .systemProxy
+        XCTAssertFalse(VPNManager.canSwitchKeepingTunnel(from: current, to: proxyOnly, tunnelUp: true))
+        XCTAssertFalse(VPNManager.canSwitchKeepingTunnel(from: proxyOnly, to: next, tunnelUp: true))
+    }
 }

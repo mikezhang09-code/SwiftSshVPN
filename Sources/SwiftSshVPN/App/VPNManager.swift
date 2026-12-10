@@ -2582,6 +2582,55 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         monitor.start(queue: probeQueue)
     }
 
+    /// Connects to `profile`. When the Full VPN is connected to another VPS, moves it there the
+    /// way a failover does: the tunnel stays up and traffic stays blocked until `profile` is
+    /// connected. Before Sprint 18 a change by hand disconnected first, and traffic took the
+    /// Mac's own route for a few seconds (round 22: 4 s at two hourly changes).
+    func connectOrSwitch(to profile: VPNProfile) {
+        if state.isConnected, activeProfile?.id == profile.id { return }
+        guard state.isConnected, Self.canSwitchKeepingTunnel(from: activeProfile, to: profile, tunnelUp: tunnelRun != nil) else {
+            if state.isConnected || state.isBusy { disconnect() }
+            store.selectedProfileId = profile.id
+            connect(profile: profile)
+            return
+        }
+        let attemptId = connectionAttemptId
+        store.selectedProfileId = profile.id
+        Task { @MainActor in
+            // Names can still be looked up through the VPN now, but not once traffic is held.
+            let host = profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+            if Self.heldTunnelAddress(hostname: host, known: self.knownAddresses) == nil {
+                let address = await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        cont.resume(returning: SocketSession.resolveIPv4(hostname: host))
+                    }
+                }
+                if let address { self.knownAddresses[host.lowercased()] = address }
+            }
+            // The user may have disconnected, or a reconnect begun, meanwhile.
+            guard self.connectionAttemptId == attemptId, self.state.isConnected,
+                  self.activeProfile?.id != profile.id else { return }
+            guard Self.heldTunnelAddress(hostname: host, known: self.knownAddresses) != nil,
+                  self.canHoldTunnel(for: profile) else {
+                self.appendLog("[VPN] Switching to \(profile.name) by disconnecting first; traffic is not protected until it connects")
+                self.disconnect()
+                self.connect(profile: profile)
+                return
+            }
+            self.appendLog("[VPN] Switching to \(profile.name); keeping \(self.activeUtunName ?? "the tunnel") up, so traffic stays blocked until it is connected")
+            self.recordEvent(category: .helper, eventName: "switch_tunnel_held", reasonCode: "user_switch", detail: self.activeUtunName ?? "")
+            self.disconnectSync(nextState: .disconnected, holdTunnel: true)
+            self.connect(profile: profile, holdingTunnel: true)
+        }
+    }
+
+    /// Whether a change by hand from `current` to `next` can keep the tunnel up: both use the
+    /// Full VPN and its tunnel is running.
+    nonisolated static func canSwitchKeepingTunnel(from current: VPNProfile?, to next: VPNProfile, tunnelUp: Bool) -> Bool {
+        guard let current, tunnelUp, current.id != next.id else { return false }
+        return current.proxyMode == .fullVPN && next.proxyMode == .fullVPN
+    }
+
     private func failOver(to profile: VPNProfile, failures: Int) {
         store.selectedProfileId = profile.id
         let hold = canHoldTunnel(for: profile)

@@ -1,7 +1,7 @@
 #!/bin/bash
 # SwiftSshVPN: a Mac test round run by itself, through swiftsshvpnctl (round 21 onwards).
 #
-#   Scripts/autotest.sh                 all tests: lossy failover switch small cli-off
+#   Scripts/autotest.sh                 all tests: lossy failover vpsswitch switch small cli-off
 #   Scripts/autotest.sh lossy small     only those, in that order
 #
 #   lossy     10% loss and 100 ms delay on the line to VPS 1 for 3 minutes, while downloading
@@ -10,6 +10,7 @@
 #             leaving outside the VPN; then back to VPS 1 once the block has ended
 #   netfail   ssh blocked on VPS 1, then you switch network (round 21b): the app must move to
 #             VPS 2 within 65 s of the switch. Not part of "all"; ask for it by name.
+#   vpsswitch four changes of VPS through swiftsshvpnctl: no traffic may leave outside the VPN
 #   switch    a 500 MB upload while you switch the Mac to the other iPhone's hotspot: it must go
 #             on soon after, and arrive intact
 #   small     500 small files up to VPS 1 and back
@@ -48,11 +49,11 @@ TRACE_URL="https://1.1.1.1/cdn-cgi/trace"
 DOWNLOAD_URL="${DOWNLOAD_URL:-https://sin-speed.hetzner.com/1GB.bin}"
 
 TESTS="$*"
-[ -n "$TESTS" ] || TESTS="lossy failover switch small cli-off"
+[ -n "$TESTS" ] || TESTS="lossy failover vpsswitch switch small cli-off"
 for t in $TESTS; do
     case "$t" in
-        lossy|failover|netfail|switch|small|cli-off|soak) ;;
-        *) echo "Unknown test: $t (tests: lossy failover netfail switch small cli-off soak)"; exit 2 ;;
+        lossy|failover|netfail|vpsswitch|switch|small|cli-off|soak) ;;
+        *) echo "Unknown test: $t (tests: lossy failover netfail vpsswitch switch small cli-off soak)"; exit 2 ;;
     esac
 done
 
@@ -443,6 +444,47 @@ test_failover() {
     held="$(awk -F, -v a="$t_block" -v b="$t_conn" 'NR > 1 && $1 >= a && $1 <= b && ($5 == "true" || $5 == "1") { n++ } END { print n + 0 }' "$OUT/status.csv")"
     info failover "tunnel held, traffic blocked, for $held s"
     unblock_vps1_and_return failover
+}
+
+# --- Test: changing VPS by hand ----------------------------------------------------------------
+
+# Four changes through swiftsshvpnctl, VPS 1 to VPS 2 and back, twice. Since Sprint 18 each
+# keeps the tunnel up, so no traffic may leave outside the VPN (round 22: 4 s at two changes).
+test_vpsswitch() {
+    step "Test vpsswitch: four changes of VPS by hand"
+    connect_to "$VPS1" || { fail vpsswitch "could not connect to $VPS1"; return; }
+    sleep 10
+    local target t0 t1 took leaks blocked mark held n=0 worst=0 leaked=0
+    for target in "$VPS2" "$VPS1" "$VPS2" "$VPS1"; do
+        n=$((n + 1))
+        mark="$(log_mark)"
+        t0="$(date +%s)"
+        if ! "$CTL" connect "$target" --wait 120 > "$OUT/vpsswitch-$n.txt" 2>&1; then
+            fail vpsswitch "change $n to $target failed: $(tail -1 "$OUT/vpsswitch-$n.txt")"
+            connect_to "$target" || return
+            continue
+        fi
+        t1="$(date +%s)"
+        took=$((t1 - t0))
+        [ "$took" -gt "$worst" ] && worst=$took
+        event "change $n: on $target after $took s"
+        sleep 5
+        log_mark > /dev/null
+        held="$(log_since "$mark" | grep -c "Switching to .*keeping")"
+        [ "$held" -gt 0 ] || warn vpsswitch "change $n did not keep the tunnel up: $(log_since "$mark" | grep -m1 "Switching to" | cut -c1-160)"
+        leaks="$(leaks_between "$t0" $((t1 + 5)))"
+        if [ -n "$leaks" ]; then
+            leaked=$((leaked + $(echo "$leaks" | wc -l | tr -d ' ')))
+            info vpsswitch "change $n: traffic outside the VPN: $(echo "$leaks" | head -3 | tr '\n' ';')"
+        fi
+        blocked="$(awk -F, -v a="$t0" -v b="$((t1 + 5))" 'NR > 1 && $1 >= a && $1 <= b && $3 == "blocked" { n++ } END { print n + 0 }' "$OUT/egress.csv")"
+        info vpsswitch "change $n to $target: $took s, $blocked traffic check(s) blocked"
+        sleep 20
+    done
+    if [ "$leaked" = 0 ]; then pass vpsswitch "no traffic left outside the VPN in four changes (round 22: 4 s in two)"
+    else fail vpsswitch "traffic left outside the VPN for $leaked s in four changes"; fi
+    if [ "$worst" -le 30 ]; then pass vpsswitch "each change took at most $worst s"
+    else warn vpsswitch "a change took $worst s"; fi
 }
 
 # --- Test: VPS 1 unreachable after a network switch (round 21b) --------------------------------
@@ -856,7 +898,7 @@ soak_report() {
             if [ -n "$ts" ] && in_scheduled "$ts" "$ts"; then during=$((during + 1)); else outside=$((outside + 1)); fi
         done <<< "$leaks"
     fi
-    [ "$during" = 0 ] || info soak "traffic took the Mac's own route for $during s during scheduled VPS changes (known: a change by hand disconnects first)"
+    [ "$during" = 0 ] || warn soak "traffic took the Mac's own route for $during s during scheduled VPS changes (a change by hand keeps the tunnel up since Sprint 18)"
     if [ "$outside" = 0 ]; then pass soak "no traffic left outside the VPN otherwise"
     else fail soak "traffic left outside the VPN for $outside s outside the scheduled changes: $(echo "$leaks" | head -3 | tr '\n' ';')"; fi
 
@@ -922,6 +964,7 @@ for t in $TESTS; do
         small) test_small ;;
         soak) test_soak ;;
         netfail) test_netfail ;;
+        vpsswitch) test_vpsswitch ;;
     esac
 done
 

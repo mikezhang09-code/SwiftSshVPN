@@ -118,13 +118,12 @@ final class CommandLineControlService {
             let word = vpn.state.isConnected ? "Already connected to" : "Already connecting to"
             return ControlResponse(ok: true, message: "\(word) \(profile.name).", status: status())
         }
-        if inUse { vpn.disconnect() }
-        store.selectedProfileId = profile.id
-        vpn.connect(profile: profile)
+        let switching = vpn.state.isConnected
+        vpn.connectOrSwitch(to: profile)
         if case .error(let message) = vpn.state {
             return ControlResponse(ok: false, message: message, status: status())
         }
-        return ControlResponse(ok: true, message: "Connecting to \(profile.name).", status: status())
+        return ControlResponse(ok: true, message: "\(switching ? "Switching" : "Connecting") to \(profile.name).", status: status())
     }
 
     private func writeBundle(_ path: String?) -> ControlResponse {
