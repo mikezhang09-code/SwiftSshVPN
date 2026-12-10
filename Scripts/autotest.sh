@@ -12,6 +12,9 @@
 #             on soon after, and arrive intact
 #   small     500 small files up to VPS 1 and back
 #   cli-off   you turn command-line control off: the tool must be refused
+#   soak      3 hours on one network (SOAK_MINUTES), switching VPS every hour (SOAK_SWITCH_MINUTES,
+#             0 for never): every outage is explained, no traffic leaves the VPN, memory and
+#             open files do not keep growing. Not part of "all"; ask for it by name.
 #
 # Needs: the app built from this branch, running, with Preferences > Allow command-line control
 # on; ssh to VPS 1 by key, with sudo there without a password; sudo on this Mac (asked once).
@@ -46,13 +49,14 @@ TESTS="$*"
 [ -n "$TESTS" ] || TESTS="lossy failover switch small cli-off"
 for t in $TESTS; do
     case "$t" in
-        lossy|failover|switch|small|cli-off) ;;
-        *) echo "Unknown test: $t (tests: lossy failover switch small cli-off)"; exit 2 ;;
+        lossy|failover|switch|small|cli-off|soak) ;;
+        *) echo "Unknown test: $t (tests: lossy failover switch small cli-off soak)"; exit 2 ;;
     esac
 done
 
 mkdir -p "$OUT" "$WORK"
-exec > >(tee -a "$OUT/report.txt") 2>&1
+# tee ignores Ctrl-C, so that the script can still write what follows it (the soak's report).
+exec > >(trap '' INT; exec tee -a "$OUT/report.txt") 2>&1
 
 PASS=0
 FAIL=0
@@ -269,13 +273,21 @@ if [ -z "${VPS1_SSH:-}" ]; then
 fi
 info setup "VPS 1 = $VPS1 ($VPS1_HOST), VPS 2 = $VPS2; addresses of the profiles:$ALLOWED_IPS"
 
-step "Checking ssh to VPS 1 ($VPS1_SSH)"
-vps1 'sudo -n true && command -v systemd-run >/dev/null && command -v sha256sum >/dev/null' \
-    || die "need ssh to $VPS1_SSH by key, and sudo there without a password. Test with: ssh $VPS1_SSH sudo -n true"
-
-step "sudo on this Mac (for the lossy line); enter your password if asked"
-sudo -v || die "sudo is needed."
-( while :; do sudo -n true 2>/dev/null; sleep 50; done ) & BG_PIDS="$BG_PIDS $!"
+# Only the tests that need them ask for ssh to VPS 1 and for sudo.
+case " $TESTS " in
+    *" failover "*|*" switch "*|*" small "*)
+        step "Checking ssh to VPS 1 ($VPS1_SSH)"
+        vps1 'sudo -n true && command -v systemd-run >/dev/null && command -v sha256sum >/dev/null' \
+            || die "need ssh to $VPS1_SSH by key, and sudo there without a password. Test with: ssh $VPS1_SSH sudo -n true"
+        ;;
+esac
+case " $TESTS " in
+    *" lossy "*)
+        step "sudo on this Mac (for the lossy line); enter your password if asked"
+        sudo -v || die "sudo is needed."
+        ( while :; do sudo -n true 2>/dev/null; sleep 50; done ) & BG_PIDS="$BG_PIDS $!"
+        ;;
+esac
 
 step "The Mac's own public address, with the VPN off for a moment"
 "$CTL" disconnect --wait 30 > /dev/null 2>&1
@@ -599,6 +611,220 @@ test_small() {
     rm -rf "$dir" "$back"
 }
 
+# --- Test: soak --------------------------------------------------------------------------------
+
+SOAK_MINUTES="${SOAK_MINUTES:-180}"
+SOAK_SWITCH_MINUTES="${SOAK_SWITCH_MINUTES:-60}"
+HEV_PATTERN='^/Library/PrivilegedHelperTools/com\.swiftsshvpn\.helper/hev-socks5-tunnel( |$)'
+
+# Every 30 s: the app's CPU, memory and open files, hev's CPU and memory, the SSH workers.
+resource_loop() {
+    local app hev line
+    while :; do
+        line="$(date +%s),$(date +%T)"
+        app="$(pgrep -x SwiftSshVPN | head -1)"
+        if [ -n "$app" ]; then
+            line="$line,$(ps -o pcpu=,rss= -p "$app" | awk '{printf "%s,%.1f", $1, $2 / 1024}'),$(lsof -p "$app" 2>/dev/null | wc -l | tr -d ' ')"
+        else
+            line="$line,,,"
+        fi
+        hev="$(pgrep -f "$HEV_PATTERN" | head -1)"
+        if [ -n "$hev" ]; then
+            line="$line,$(ps -o pcpu=,rss= -p "$hev" | awk '{printf "%s,%.1f", $1, $2 / 1024}')"
+        else
+            line="$line,,"
+        fi
+        echo "$line,$(pgrep -f 'ssh .*-D 127\.0\.0\.1:' | wc -l | tr -d ' ')" >> "$OUT/resources.csv"
+        sleep 30
+    done
+}
+
+# Every 15 s: github.com over HTTPS, as a browser would load it (DNS, TCP, TLS, a page); then
+# the same small request to 1.1.1.1 through the VPN and straight out of the Wi-Fi interface,
+# so that a slow network can be told from a slow tunnel (round 22: pages took 4 s on a hotspot).
+web_loop() {
+    local result vpn direct uplink
+    while :; do
+        result="$(curl -s -o /dev/null -m 20 -w '%{http_code},%{time_total}' https://github.com/ 2>/dev/null)"
+        vpn="$(curl -s -o /dev/null -m 10 -w '%{time_total}' "$TRACE_URL" 2>/dev/null)"
+        uplink="$(route_if "$VPS1_ADDR")"
+        direct=""
+        [ -n "$uplink" ] && direct="$(curl -s -o /dev/null -m 10 --interface "$uplink" -w '%{time_total}' "$TRACE_URL" 2>/dev/null)"
+        echo "$(date +%s),$(date +%T),${result:-000,},${vpn:-},${direct:-}" >> "$OUT/web.csv"
+        sleep 15
+    done
+}
+
+# Log lines from app.log whose clock time falls between two epoch times, give or take.
+clock_of() { date -r "$1" +%T 2>/dev/null || date -d "@$1" +%T; }
+
+log_between() {
+    awk -v a="$(clock_of "$1")" -v b="$(clock_of "$2")" '
+        function s(t) { split(t, p, ":"); return p[1] * 3600 + p[2] * 60 + p[3] }
+        BEGIN { sa = s(a); span = (s(b) - sa + 86400) % 86400 }
+        match($0, /^\[[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\]/) {
+            if ((s(substr($0, 2, 8)) - sa + 86400) % 86400 <= span) print }' "$OUT/app.log"
+}
+
+# The scheduled VPS changes, "start end" per line, in soak-switches.txt.
+in_scheduled() {
+    awk -v a="$1" -v b="$2" '$1 <= b + 15 && $2 >= a - 5 { hit = 1 } END { exit !hit }' "$OUT/soak-switches.txt"
+}
+
+test_soak() {
+    step "Test soak: $SOAK_MINUTES minutes, a VPS change every $SOAK_SWITCH_MINUTES minutes (0: none)"
+    connect_to "$VPS1" || { fail soak "could not connect to $VPS1"; return; }
+    echo "time,clock,app_cpu,app_rss_mb,app_files,hev_cpu,hev_rss_mb,ssh_workers" > "$OUT/resources.csv"
+    echo "time,clock,code,seconds,vpn_trace_s,direct_trace_s" > "$OUT/web.csv"
+    : > "$OUT/soak-switches.txt"
+    resource_loop & local resources=$!
+    web_loop & local web=$!
+    BG_PIDS="$BG_PIDS $resources $web"
+    echo ">>> Leave the Mac on this network, plugged in, with the lid open. Light use is fine."
+    echo ">>> Ctrl-C ends the soak early; the report is still written for the part that ran."
+    SOAK_STOP=0
+    trap 'SOAK_STOP=1' INT
+
+    local t0 now end next_switch next_beat target=$VPS2 started
+    t0="$(date +%s)"
+    end=$((t0 + SOAK_MINUTES * 60))
+    next_beat=$((t0 + 300))
+    next_switch=$((t0 + SOAK_SWITCH_MINUTES * 60))
+    [ "$SOAK_SWITCH_MINUTES" -gt 0 ] || next_switch=$((end + 1))
+    local mark
+    mark="$(log_mark)"
+    while [ "$SOAK_STOP" = 0 ]; do
+        now="$(date +%s)"
+        [ "$now" -ge "$end" ] && break
+        if [ "$now" -ge "$next_switch" ]; then
+            started="$now"
+            connect_to "$target" || warn soak "the scheduled change to $target failed"
+            echo "$started $(date +%s)" >> "$OUT/soak-switches.txt"
+            if [ "$target" = "$VPS2" ]; then target=$VPS1; else target=$VPS2; fi
+            next_switch=$((next_switch + SOAK_SWITCH_MINUTES * 60))
+        fi
+        if [ "$now" -ge "$next_beat" ]; then
+            echo "   $(date +%T) $(((now - t0) / 60)) of $SOAK_MINUTES min: $("$CTL" status 2>/dev/null | awk -F': ' '/^state:/{s=$2} /^profile:/{p=$2} END{print s, p}'), no traffic for $(awk -F, -v a="$t0" 'NR > 1 && $1 >= a && $3 == "blocked" { n++ } END { print n + 0 }' "$OUT/egress.csv") s so far"
+            next_beat=$((next_beat + 300))
+        fi
+        sleep 5
+    done
+    trap 'echo; echo "Stopped."; exit 130' INT
+    [ "$SOAK_STOP" = 0 ] || info soak "ended early by Ctrl-C after $((($(date +%s) - t0) / 60)) minutes"
+    kill "$resources" "$web" 2>/dev/null
+    local t1
+    t1="$(date +%s)"
+    log_mark > /dev/null
+    soak_report "$t0" "$t1" "$mark"
+}
+
+soak_report() {
+    local t0=$1 t1=$2 mark=$3
+    step "Soak report"
+    local outages="$OUT/soak-outages.txt"
+    : > "$outages"
+
+    # Gaps in traffic: from the first failed second to the next good one.
+    awk -F, -v a="$t0" -v b="$t1" 'NR > 1 && $1 >= a && $1 <= b {
+            if ($3 == "blocked") { if (start == "") start = $1 }
+            else if (start != "") { print start, $1; start = "" } }
+        END { if (start != "") print start, b }' "$OUT/egress.csv" > "$TMPD/gaps.txt"
+    local start stop len n_sched=0 n_short=0 n_long=0 longest=0 unexplained=0 worst=""
+    while read -r start stop; do
+        len=$((stop - start))
+        # The check times out after 2 s and runs about every 2 s, so on a slow network two late
+        # answers in a row already make 5 s (round 22: 39 such, with nothing wrong in the app).
+        [ "$len" -ge 10 ] || { n_short=$((n_short + 1)); continue; }
+        if in_scheduled "$start" "$stop"; then
+            n_sched=$((n_sched + 1))
+            echo "== $(clock_of "$start") $len s, during a scheduled VPS change" >> "$outages"
+            continue
+        fi
+        n_long=$((n_long + 1))
+        [ "$len" -gt "$longest" ] && { longest=$len; worst="$(clock_of "$start")"; }
+        {
+            echo "== $(clock_of "$start") $len s without traffic"
+            log_between $((start - 20)) $((stop + 5)) | grep -E '\[(ssh|VPN|helper|Network|Files)\]|Reconnect|Disconnect|Starting|error' | grep -v 'CONNECT' | head -25
+            echo
+        } >> "$outages"
+        log_between $((start - 20)) $((stop + 5)) | grep -qE 'Path changed|path changed|network changed|gateway changed|Woke from sleep|Auto-failing|escalating|Reconnect' || unexplained=$((unexplained + 1))
+    done < "$TMPD/gaps.txt"
+    local total blocked
+    total="$(awk -F, -v a="$t0" -v b="$t1" 'NR > 1 && $1 >= a && $1 <= b { n++ } END { print n + 0 }' "$OUT/egress.csv")"
+    blocked="$(awk -F, -v a="$t0" -v b="$t1" 'NR > 1 && $1 >= a && $1 <= b && $3 == "blocked" { n++ } END { print n + 0 }' "$OUT/egress.csv")"
+    info soak "$total traffic checks, $blocked failed; $n_short gap(s) under 10 s, $n_sched during scheduled VPS changes, $n_long other gap(s) of 10 s or more (longest $longest s${worst:+ at $worst})"
+    if [ "$n_long" = 0 ]; then pass soak "no unscheduled gap in traffic of 10 s or more"
+    elif [ "$longest" -le 30 ]; then pass soak "$n_long unscheduled gap(s), none over 30 s; details in soak-outages.txt"
+    elif [ "$longest" -le 120 ]; then warn soak "$n_long unscheduled gap(s), the longest $longest s at $worst; details in soak-outages.txt"
+    else fail soak "a gap of $longest s at $worst; details in soak-outages.txt"; fi
+    [ "$unexplained" = 0 ] || warn soak "$unexplained gap(s) with no network change, reconnect or failover in the log around them"
+
+    # Traffic outside the VPN. A scheduled change disconnects for a moment, and without the
+    # kill switch traffic then takes the Mac's own route: a known gap, reported apart.
+    local leaks lstart lrest ts outside=0 during=0
+    leaks="$(leaks_between "$t0" "$t1")"
+    if [ -n "$leaks" ]; then
+        while read -r lstart lrest; do
+            ts="$(awk -F, -v c="$lstart" -v a="$t0" 'NR > 1 && $2 == c && $1 >= a { print $1; exit }' "$OUT/egress.csv")"
+            if [ -n "$ts" ] && in_scheduled "$ts" "$ts"; then during=$((during + 1)); else outside=$((outside + 1)); fi
+        done <<< "$leaks"
+    fi
+    [ "$during" = 0 ] || info soak "traffic took the Mac's own route for $during s during scheduled VPS changes (known: a change by hand disconnects first)"
+    if [ "$outside" = 0 ]; then pass soak "no traffic left outside the VPN otherwise"
+    else fail soak "traffic left outside the VPN for $outside s outside the scheduled changes: $(echo "$leaks" | head -3 | tr '\n' ';')"; fi
+
+    # What the app did.
+    local slice="$TMPD/soak-log.txt"
+    log_since "$mark" > "$slice"
+    info soak "app log: $(grep -c 'escalating to full reconnect' "$slice") full reconnect(s), $(grep -c 'Auto-failing over' "$slice") failover(s), $(grep -c 'network path changed\|physical gateway changed' "$slice") worker refresh(es) after a network change, $(grep -c 'fresh workers failed' "$slice") failed refresh(es), $(grep -c 'slow network' "$slice") slow-network keep(s)"
+    local helper_trouble
+    helper_trouble="$(grep -E '\[helper\].*(fail|timed out|not respond|unresponsive|error)' "$slice" | grep -vc 'route batch')"
+    [ "$helper_trouble" = 0 ] || warn soak "$helper_trouble helper line(s) with a failure; see app.log"
+
+    # Resources: growth from the first ten minutes to the last ten.
+    awk -F, -v a="$t0" -v b="$t1" 'NR > 1 && $1 >= a && $1 <= b && $4 != "" {
+            if ($1 <= a + 600) { r0 += $4; f0 += $5; n0++ }
+            if ($1 >= b - 600) { r1 += $4; f1 += $5; n1++ }
+            if ($4 + 0 > rmax) rmax = $4 + 0
+            if ($5 + 0 > fmax) fmax = $5 + 0
+            if ($7 + 0 > hmax) hmax = $7 + 0
+            if ($8 + 0 > wmax) wmax = $8 + 0
+            cpu += $3; n++ }
+        END { if (n0 == 0 || n1 == 0) { print "none"; exit }
+              printf "%.0f %.0f %.0f %.0f %.0f %.0f %.0f %d %.1f\n", r0 / n0, r1 / n1, rmax, f0 / n0, f1 / n1, fmax, hmax, wmax, cpu / n }' \
+        "$OUT/resources.csv" > "$TMPD/res.txt"
+    local r0 r1 rmax f0 f1 fmax hmax wmax cpu
+    read -r r0 r1 rmax f0 f1 fmax hmax wmax cpu < "$TMPD/res.txt"
+    if [ "$r0" = none ]; then
+        warn soak "no resource samples"
+    else
+        info soak "app memory $r0 -> $r1 MB (max $rmax), open files $f0 -> $f1 (max $fmax), average CPU $cpu%; hev up to $hmax MB; up to $wmax SSH worker(s)"
+        if [ $((r1 - r0)) -gt 150 ] || [ $((f1 - f0)) -gt 300 ]; then warn soak "memory or open files kept growing (memory +$((r1 - r0)) MB, files +$((f1 - f0)))"
+        else pass soak "no steady growth in memory or open files"; fi
+        [ "$wmax" -le 8 ] || warn soak "up to $wmax SSH worker processes at once; old workers may not be retired"
+    fi
+
+    local speeds
+    speeds="$(awk -F, 'NR > 1 && $5 != "" && $6 != "" { v[++n] = $5; d[n] = $6 }
+        function med(a, n,   i, j, t) { for (i = 2; i <= n; i++) { t = a[i]; for (j = i - 1; j >= 1 && a[j] > t; j--) a[j + 1] = a[j]; a[j + 1] = t } return a[int((n + 1) / 2)] }
+        END { if (n) printf "%.2f %.2f %d", med(v, n), med(d, n), n }' "$OUT/web.csv")"
+    if [ -n "$speeds" ]; then
+        set -- $speeds
+        info soak "a small HTTPS request took $1 s through the VPN and $2 s straight out of the Wi-Fi (medians of $3)"
+    fi
+
+    local ok all
+    ok="$(awk -F, 'NR > 1 && $3 ~ /^[23]/ { n++ } END { print n + 0 }' "$OUT/web.csv")"
+    all="$(awk -F, 'NR > 1 { n++ } END { print n + 0 }' "$OUT/web.csv")"
+    if [ $((ok * 100)) -ge $((all * 98)) ]; then pass soak "github.com loaded $ok of $all times"
+    else warn soak "github.com loaded only $ok of $all times"; fi
+
+    local state
+    state="$("$CTL" status 2>/dev/null | awk -F': ' '/^state:/{print $2}')"
+    if [ "$state" = connected ]; then pass soak "still connected at the end"
+    else fail soak "the VPN is $state at the end"; fi
+}
+
 # --- Run ---------------------------------------------------------------------------------------
 
 for t in $TESTS; do
@@ -607,6 +833,7 @@ for t in $TESTS; do
         failover) test_failover ;;
         switch) test_switch ;;
         small) test_small ;;
+        soak) test_soak ;;
     esac
 done
 

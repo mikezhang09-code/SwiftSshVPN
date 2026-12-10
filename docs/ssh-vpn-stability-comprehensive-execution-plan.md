@@ -1044,6 +1044,12 @@ Later sprints have their own documents (`sprint5-mac-validation.md` to `sprint15
 - **Done when:** a Mac round connects, switches VPS, disconnects and exports a bundle from Terminal alone, and the tool is refused while the setting is off.
 - **Status:** done in rounds 21 and 21b. `Scripts/autotest.sh` runs a whole round through the tool.
 
+### Sprint 16: the 3-hour soak, run by itself
+
+`Scripts/autotest.sh soak` keeps the VPN on for 3 hours and changes VPS once an hour, recording traffic every second and the app's resources every 30 s. It explains every gap in traffic from the app's log, and checks for traffic outside the VPN and for growth in memory or open files. Steps and pass rules: `docs/sprint16-mac-validation.md` (round 22).
+
+**Done when:** round 22 passes, or its findings are written down here as the next sprint.
+
 ### Next: give up sooner on workers left behind by a network change
 
 Round 21b: after a hotspot switch to a network that could not reach VPS 1, the app kept the old workers through three failed refreshes, 38 s. Failover began 70 s after the switch. Test the old workers as soon as the first fresh attempt fails. Keep them if they still answer, as on a settling network (Sprint 13); otherwise start the full reconnect then. This needs the liveness check and the refresh retries reordered, because today a retried refresh makes a probe's result stale.
