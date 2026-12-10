@@ -643,6 +643,56 @@ final class TunnelSupervisorTests: XCTestCase {
         )
     }
 
+    func testExistingWorkersAreTestedAsSoonAsFreshWorkersTimeOut() {
+        // Round 21b: after a switch to a network that could not reach the VPS, fresh workers
+        // timed out three times and the dead existing workers were kept for 38 s.
+        XCTAssertTrue(VPNManager.shouldProbeExistingWorkers(
+            afterFreshFailure: "OpenSSH exited with status 255: ssh: connect to host 168.138.193.187 port 22: Operation timed out"))
+        XCTAssertTrue(VPNManager.shouldProbeExistingWorkers(afterFreshFailure: "Connection timeout during banner exchange"))
+        // Instant local faults while the network settles say nothing yet about the VPS.
+        XCTAssertFalse(VPNManager.shouldProbeExistingWorkers(
+            afterFreshFailure: "ssh: connect to host 168.138.193.187 port 22: Can't assign requested address"))
+        XCTAssertFalse(VPNManager.shouldProbeExistingWorkers(
+            afterFreshFailure: "ssh: connect to host 168.138.193.187 port 22: Network is unreachable"))
+        // Neither do other server answers.
+        XCTAssertFalse(VPNManager.shouldProbeExistingWorkers(afterFreshFailure: "Permission denied (publickey)"))
+        XCTAssertFalse(VPNManager.shouldProbeExistingWorkers(afterFreshFailure: "Connection refused"))
+        // One probe fits before the first retry is due, so testing first delays little.
+        XCTAssertLessThanOrEqual(VPNManager.poolProbeTimeoutSeconds, VPNManager.freshWorkerRetryDelays.reduce(0, +))
+    }
+
+    func testOnlyOneTimeoutIsExcusedPerNetworkChange() {
+        // Round 23: path changes at 20:08:45 and 20:08:50 (one switch), then reconnect timeouts
+        // ending 20:08:52, 20:09:02 and 20:09:13, each within 15 s of a change. All three were
+        // excused, and failover came after three more.
+        let t = { (s: Double) in Date(timeIntervalSince1970: 1_000_000 + s) }
+        let firstChange = t(45), lastChange = t(50)
+        // The first timeout after the switch is excused.
+        XCTAssertTrue(VPNManager.excusesFailedReconnect(
+            fault: .networkChanging, timedOut: true, pathChangeAt: firstChange, lastExcusedTimeoutAt: nil))
+        // The next, with only the same switch's later path event before it, counts.
+        XCTAssertFalse(VPNManager.excusesFailedReconnect(
+            fault: .networkChanging, timedOut: true, pathChangeAt: lastChange, lastExcusedTimeoutAt: t(52)))
+        // Another network change after the excused timeout excuses one more.
+        XCTAssertTrue(VPNManager.excusesFailedReconnect(
+            fault: .networkChanging, timedOut: true, pathChangeAt: t(60), lastExcusedTimeoutAt: t(52)))
+        // Round 23b: a fresh worker timed out at 20:48:16, after the switch's last path event
+        // at 20:48:10; that timeout was the excused one, so the reconnect's first one counts.
+        XCTAssertFalse(VPNManager.excusesFailedReconnect(
+            fault: .networkChanging, timedOut: true, pathChangeAt: t(70), lastExcusedTimeoutAt: t(76)))
+        // Instant local faults and failures with no uplink are always excused.
+        XCTAssertTrue(VPNManager.excusesFailedReconnect(
+            fault: .addressNotAvailable, timedOut: false, pathChangeAt: lastChange, lastExcusedTimeoutAt: t(52)))
+        XCTAssertTrue(VPNManager.excusesFailedReconnect(
+            fault: .noUplink, timedOut: true, pathChangeAt: lastChange, lastExcusedTimeoutAt: t(52)))
+        // A quick failure while the network changes is excused as before.
+        XCTAssertTrue(VPNManager.excusesFailedReconnect(
+            fault: .networkChanging, timedOut: false, pathChangeAt: lastChange, lastExcusedTimeoutAt: t(52)))
+
+        XCTAssertTrue(VPNManager.isTimeoutFailure("ssh: connect to host 168.138.193.187 port 22: Operation timed out"))
+        XCTAssertFalse(VPNManager.isTimeoutFailure("ssh: connect to host 168.138.193.187 port 22: Can't assign requested address"))
+    }
+
     func testReconnectRetriesQuicklyWhileTheLocalNetworkSettles() {
         // Round 7: a switch that dropped the interface killed every worker; the reconnect loop
         // backed off 1, 2, 4, 8 s through instant EADDRNOTAVAIL failures and the tunnel came

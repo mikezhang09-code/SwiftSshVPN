@@ -1502,13 +1502,36 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     if let fault, fault.asksForRouteRebuild {
                         await self.requestHelperRouteRefreshIfDue(fault: fault, reason: "fresh SSH workers: \(fault.logDescription)")
                     }
-                    if let retryDelay {
+                    var retryAfter = retryDelay
+                    if Self.shouldProbeExistingWorkers(afterFreshFailure: error.localizedDescription),
+                       let pool = self.openSshPool {
+                        // The network answered, but the VPS did not: the existing workers'
+                        // paths are likely gone too. Test them now rather than after the
+                        // retries (round 21b: 38 s), and reconnect at once if they are dead.
+                        // Probing before the retry starts keeps the result current.
+                        let probeStarted = Date()
+                        self.appendLog("[ssh] the VPS did not answer fresh workers; testing the existing workers now")
+                        if let verdict = await self.runPoolLivenessProbe(pool: pool, attemptId: attemptId) {
+                            self.actOnPoolLivenessVerdict(
+                                verdict,
+                                config: config,
+                                attemptId: attemptId,
+                                deadReason: "existing workers failed their liveness probes after fresh workers could not reach the VPS",
+                                excusedTimeoutAt: probeStarted
+                            )
+                            if verdict == .dead { return }
+                        }
+                        if let delay = retryAfter {
+                            retryAfter = max(0, delay - Date().timeIntervalSince(probeStarted))
+                        }
+                    }
+                    if let retryAfter {
                         self.scheduleFreshWorkerRetry(
                             config: config,
                             attemptId: attemptId,
                             reason: reason,
                             retry: retry + 1,
-                            delay: retryDelay,
+                            delay: retryAfter,
                             afterRefresh: refreshSerial
                         )
                     }
@@ -1590,6 +1613,14 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// this recently. Each flow reports at most twice a second.
     nonisolated static let retiredWorkerActivityWindowSeconds: TimeInterval = 1.0
 
+    /// Whether a failed refresh should test the existing workers at once: when fresh workers
+    /// timed out reaching the VPS. A failure that is itself a local fault (no source address,
+    /// no route) comes within a second of a network change while the network settles, and says
+    /// nothing yet about the VPS; a timeout comes after the network carried the attempt.
+    nonisolated static func shouldProbeExistingWorkers(afterFreshFailure message: String) -> Bool {
+        isTimeoutFailure(message)
+    }
+
     /// The delay before retry number `retry + 1`, or nil when the failure is not a local
     /// network fault or the retries are used up.
     nonisolated static func freshWorkerRetryDelay(fault: LocalNetworkFault?, retry: Int) -> TimeInterval? {
@@ -1639,7 +1670,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private func escalateStalledOpenSshPoolToReconnect(
         config: ActiveOpenSshConfig,
         attemptId: UUID,
-        reason: String
+        reason: String,
+        excusedTimeoutAt: Date? = nil
     ) {
         guard canMaintainPool(attemptId: attemptId), activeProfile?.autoReconnect == true else { return }
         beginRecoveryEpisode("pool_escalation", reason: reason)
@@ -1659,7 +1691,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
         appendLog("[ssh] \(reason); retiring \(zombies.count) unresponsive worker(s) and escalating to full reconnect")
         recordEvent(category: .pool, eventName: "zombie_pool_escalated", reasonCode: reason, detail: "retired=\(zombies.count)")
-        startReconnectLoop(config: config, attemptId: attemptId)
+        startReconnectLoop(config: config, attemptId: attemptId, excusedTimeoutAt: excusedTimeoutAt)
     }
 
     /// Runs independent probes to multiple endpoints through the OpenSSH pool to confirm whether
@@ -1669,7 +1701,23 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         config: ActiveOpenSshConfig,
         attemptId: UUID
     ) {
-        guard !isProbingPoolLiveness, canMaintainPool(attemptId: attemptId) else { return }
+        Task { @MainActor [weak self] in
+            guard let self,
+                  let verdict = await self.runPoolLivenessProbe(pool: pool, attemptId: attemptId) else { return }
+            self.actOnPoolLivenessVerdict(
+                verdict,
+                config: config,
+                attemptId: attemptId,
+                deadReason: "independent tunnel liveness probes failed across all workers"
+            )
+        }
+    }
+
+    /// Probes the pool and returns its verdict, or nil when no verdict applies: another probe
+    /// is running, the pool cannot be maintained, the escalation budget is spent, or the pool
+    /// changed while the probe waited.
+    private func runPoolLivenessProbe(pool: OpenSshPortPool, attemptId: UUID) async -> PoolLivenessVerdict? {
+        guard !isProbingPoolLiveness, canMaintainPool(attemptId: attemptId) else { return nil }
         guard poolEscalationBudget.canEscalate() else {
             consecutiveAllQuarantinedTicks = 0
             recordEvent(
@@ -1677,95 +1725,104 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 eventName: "pool_escalation_suppressed",
                 reasonCode: "escalation_budget_exhausted"
             )
-            return
+            return nil
         }
         isProbingPoolLiveness = true
+        defer { isProbingPoolLiveness = false }
         // The probe's verdict applies only to the pool it measured. A refresh, reconnect or
         // disconnect while it awaits a result bumps the supervisor epoch (and re-registers
         // ports), and the stale result must then change nothing.
         let probeEpoch = poolEpoch
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.isProbingPoolLiveness = false }
-            let isCurrent = {
-                Self.isPoolProbeCurrent(
-                    capturedAttemptId: attemptId,
-                    capturedEpoch: probeEpoch,
-                    currentAttemptId: self.connectionAttemptId,
-                    currentEpoch: self.poolEpoch,
-                    canMaintain: self.canMaintainPool(attemptId: attemptId)
-                )
-            }
-            // Both at once, so a dead pool is known after one timeout instead of two, and the
-            // timeout can allow for a line that loses packets.
-            let endpoints: [(String, Int)] = [("1.1.1.1", 443), ("8.8.8.8", 443)]
-            var picks: [(host: String, port: Int, worker: PoolWorker)] = []
-            for (host, port) in endpoints {
-                guard let worker = pool.nextWorker() else { break }
-                picks.append((host, port, worker))
-            }
-            let queue = self.probeQueue
-            let timeout = Self.poolProbeTimeoutSeconds
-            let outcomes = await withTaskGroup(of: (worker: PoolWorker, error: Error?).self) { group in
-                for pick in picks {
-                    group.addTask {
-                        do {
-                            let (conn, _) = try await Socks5Dialer.openStream(
-                                to: pick.host,
-                                port: pick.port,
-                                viaSocksPort: pick.worker.port,
-                                queue: queue,
-                                timeoutSeconds: timeout
-                            )
-                            conn.cancel()
-                            return (pick.worker, nil)
-                        } catch {
-                            return (pick.worker, error)
-                        }
+        // Both at once, so a dead pool is known after one timeout instead of two, and the
+        // timeout can allow for a line that loses packets.
+        let endpoints: [(String, Int)] = [("1.1.1.1", 443), ("8.8.8.8", 443)]
+        var picks: [(host: String, port: Int, worker: PoolWorker)] = []
+        for (host, port) in endpoints {
+            guard let worker = pool.nextWorker() else { break }
+            picks.append((host, port, worker))
+        }
+        let queue = probeQueue
+        let timeout = Self.poolProbeTimeoutSeconds
+        let outcomes = await withTaskGroup(of: (worker: PoolWorker, error: Error?).self) { group in
+            for pick in picks {
+                group.addTask {
+                    do {
+                        let (conn, _) = try await Socks5Dialer.openStream(
+                            to: pick.host,
+                            port: pick.port,
+                            viaSocksPort: pick.worker.port,
+                            queue: queue,
+                            timeoutSeconds: timeout
+                        )
+                        conn.cancel()
+                        return (pick.worker, nil)
+                    } catch {
+                        return (pick.worker, error)
                     }
                 }
-                var all: [(worker: PoolWorker, error: Error?)] = []
-                for await outcome in group { all.append(outcome) }
-                return all
             }
-            guard isCurrent() else {
-                self.recordStalePoolProbe()
-                return
+            var all: [(worker: PoolWorker, error: Error?)] = []
+            for await outcome in group { all.append(outcome) }
+            return all
+        }
+        guard Self.isPoolProbeCurrent(
+            capturedAttemptId: attemptId,
+            capturedEpoch: probeEpoch,
+            currentAttemptId: connectionAttemptId,
+            currentEpoch: poolEpoch,
+            canMaintain: canMaintainPool(attemptId: attemptId)
+        ) else {
+            recordStalePoolProbe()
+            return nil
+        }
+        var probeSucceeded = false
+        for outcome in outcomes {
+            if let error = outcome.error {
+                let kind = pool.recordDialFailure(on: outcome.worker.port, error: error, generation: outcome.worker.generation)
+                // A SOCKS remote rejection from 1.1.1.1 / 8.8.8.8 still proves the SSH
+                // worker is forwarding requests cleanly.
+                if kind == .remoteRejection { probeSucceeded = true }
+            } else {
+                pool.recordDialSuccess(on: outcome.worker.port, generation: outcome.worker.generation)
+                probeSucceeded = true
             }
-            var probeSucceeded = false
-            for outcome in outcomes {
-                if let error = outcome.error {
-                    let kind = pool.recordDialFailure(on: outcome.worker.port, error: error, generation: outcome.worker.generation)
-                    // A SOCKS remote rejection from 1.1.1.1 / 8.8.8.8 still proves the SSH
-                    // worker is forwarding requests cleanly.
-                    if kind == .remoteRejection { probeSucceeded = true }
-                } else {
-                    pool.recordDialSuccess(on: outcome.worker.port, generation: outcome.worker.generation)
-                    probeSucceeded = true
-                }
-            }
-            let receivedRecently = pool.hasRecentActivity(
-                onPorts: pool.allPorts,
-                withinSeconds: Self.poolProbeActivityWindowSeconds
-            )
+        }
+        let receivedRecently = pool.hasRecentActivity(
+            onPorts: pool.allPorts,
+            withinSeconds: Self.poolProbeActivityWindowSeconds
+        )
+        consecutiveAllQuarantinedTicks = 0
+        return Self.poolLivenessVerdict(probeSucceeded: probeSucceeded, receivedRecently: receivedRecently)
+    }
 
-            self.consecutiveAllQuarantinedTicks = 0
-            switch Self.poolLivenessVerdict(probeSucceeded: probeSucceeded, receivedRecently: receivedRecently) {
-            case .alive:
-                self.recordEvent(category: .pool, eventName: "pool_probe_passed", reasonCode: "tunnel_alive_dest_issue")
-                self.appendLog("[ssh] Independent liveness probe passed; keeping live SSH pool")
-            case .slow:
-                self.recordEvent(category: .pool, eventName: "pool_probe_slow", reasonCode: "data_still_arriving")
-                self.appendLog("[ssh] Liveness probes timed out, but data arrived from the VPS in the last \(Int(Self.poolProbeActivityWindowSeconds)) s; keeping the SSH pool on a slow network")
-            case .dead:
-                self.poolEscalationBudget.recordEscalation()
-                self.recordEvent(category: .pool, eventName: "pool_probe_failed", reasonCode: "all_probes_failed")
-                self.escalateStalledOpenSshPoolToReconnect(
-                    config: config,
-                    attemptId: attemptId,
-                    reason: "independent tunnel liveness probes failed across all workers"
-                )
-            }
+    /// Keeps a live or slow pool, and escalates a dead one to a full reconnect.
+    ///
+    /// - Parameter excusedTimeoutAt: when a fresh worker last timed out reaching the VPS since
+    ///   the network changed; that timeout was the one a network change excuses, so the
+    ///   reconnect does not excuse another (round 23b).
+    private func actOnPoolLivenessVerdict(
+        _ verdict: PoolLivenessVerdict,
+        config: ActiveOpenSshConfig,
+        attemptId: UUID,
+        deadReason: String,
+        excusedTimeoutAt: Date? = nil
+    ) {
+        switch verdict {
+        case .alive:
+            recordEvent(category: .pool, eventName: "pool_probe_passed", reasonCode: "tunnel_alive_dest_issue")
+            appendLog("[ssh] Independent liveness probe passed; keeping live SSH pool")
+        case .slow:
+            recordEvent(category: .pool, eventName: "pool_probe_slow", reasonCode: "data_still_arriving")
+            appendLog("[ssh] Liveness probes timed out, but data arrived from the VPS in the last \(Int(Self.poolProbeActivityWindowSeconds)) s; keeping the SSH pool on a slow network")
+        case .dead:
+            poolEscalationBudget.recordEscalation()
+            recordEvent(category: .pool, eventName: "pool_probe_failed", reasonCode: "all_probes_failed")
+            escalateStalledOpenSshPoolToReconnect(
+                config: config,
+                attemptId: attemptId,
+                reason: deadReason,
+                excusedTimeoutAt: excusedTimeoutAt
+            )
         }
     }
 
@@ -1914,7 +1971,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         }
     }
 
-    private func startReconnectLoop(config: ActiveOpenSshConfig, attemptId: UUID) {
+    /// - Parameter excusedTimeoutAt: a timeout reaching the VPS that the latest network change
+    ///   already excused, so that the loop's first timeout counts toward failover.
+    private func startReconnectLoop(config: ActiveOpenSshConfig, attemptId: UUID, excusedTimeoutAt: Date? = nil) {
         guard !isReconnecting else { return }
         isReconnecting = true
         beginRecoveryEpisode("openssh_reconnect", reason: "all OpenSSH workers exited")
@@ -1941,6 +2000,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             // backup VPS.
             var serverAttributableFailures = 0
             var localFaultsSince: Date?
+            // When the last timed-out attempt excused by a network change failed.
+            var lastExcusedTimeoutAt: Date? = excusedTimeoutAt
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
                 let waitSec = Self.reconnectWaitSeconds(
                     attempt: retryIdx,
@@ -1990,7 +2051,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     return
                 } catch {
                     self.appendLog("[ssh] Reconnect attempt #\(retryIdx) failed: \(error.localizedDescription)")
-                    if let fault = self.localFault(forFailure: error.localizedDescription, attemptStartedAt: attemptStartedAt) {
+                    if let fault = self.excusedLocalFault(
+                        forFailure: error.localizedDescription,
+                        attemptStartedAt: attemptStartedAt,
+                        lastExcusedTimeoutAt: &lastExcusedTimeoutAt
+                    ) {
                         self.recordEvent(
                             category: .pool,
                             eventName: "reconnect_local_network_fault",
@@ -2143,6 +2208,53 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         return nil
     }
 
+    /// The local fault that excuses a failed reconnect attempt from counting toward failover,
+    /// or nil when it counts. Records when a timeout was excused, so that the next one is
+    /// excused only after another network change.
+    private func excusedLocalFault(
+        forFailure message: String,
+        attemptStartedAt: Date,
+        lastExcusedTimeoutAt: inout Date?
+    ) -> LocalNetworkFault? {
+        guard let fault = localFault(forFailure: message, attemptStartedAt: attemptStartedAt) else { return nil }
+        let timedOut = Self.isTimeoutFailure(message)
+        guard Self.excusesFailedReconnect(
+            fault: fault,
+            timedOut: timedOut,
+            pathChangeAt: lastPathChangeAt,
+            lastExcusedTimeoutAt: lastExcusedTimeoutAt
+        ) else {
+            appendLog("[ssh] The VPS timed out again with no network change since; counting this attempt toward failover")
+            return nil
+        }
+        if fault == .networkChanging, timedOut { lastExcusedTimeoutAt = Date() }
+        return fault
+    }
+
+    /// Whether a failed reconnect attempt is put down to this Mac's network and so does not
+    /// count toward failing over. Instant faults (no source address, no route, no uplink) always
+    /// are. An attempt that timed out reaching the VPS while the network had just changed is
+    /// excused only if the network changed again since the last timeout excused this way: one
+    /// switch reports several path changes within seconds, and round 23 had three 8-second
+    /// timeouts in a row excused because the path had changed within 15 s of their start, so
+    /// failover came 85 s after the switch instead of about 45 s.
+    nonisolated static func excusesFailedReconnect(
+        fault: LocalNetworkFault,
+        timedOut: Bool,
+        pathChangeAt: Date?,
+        lastExcusedTimeoutAt: Date?
+    ) -> Bool {
+        guard fault == .networkChanging, timedOut, let pathChangeAt else { return true }
+        guard let lastExcusedTimeoutAt else { return true }
+        return pathChangeAt > lastExcusedTimeoutAt
+    }
+
+    /// An ssh failure that came from waiting for the VPS, not from this Mac refusing at once.
+    nonisolated static func isTimeoutFailure(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return (lower.contains("timed out") || lower.contains("timeout")) && localNetworkFault(message) == nil
+    }
+
     /// The reason a failed reconnect attempt does not count toward failover, or nil when it does.
     private func localFault(forFailure message: String, attemptStartedAt: Date) -> LocalNetworkFault? {
         Self.localNetworkFault(message)
@@ -2214,6 +2326,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             var consecutiveAuthFailures = 0
             var serverAttributableFailures = 0
             var localFaultsSince: Date?
+            // When the last timed-out attempt excused by a network change failed.
+            var lastExcusedTimeoutAt: Date?
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
                 let waitSec = Self.reconnectWaitSeconds(
                     attempt: attempt,
@@ -2294,7 +2408,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         consecutiveAuthFailures = 0
                     }
 
-                    if let fault = self.localFault(forFailure: reason, attemptStartedAt: attemptStartedAt) {
+                    if let fault = self.excusedLocalFault(
+                        forFailure: reason,
+                        attemptStartedAt: attemptStartedAt,
+                        lastExcusedTimeoutAt: &lastExcusedTimeoutAt
+                    ) {
                         self.appendLog("[CSSH] Local network not ready (\(fault.logDescription)); retrying without counting toward failover")
                         if localFaultsSince == nil { localFaultsSince = Date() }
                         if fault.asksForRouteRebuild {

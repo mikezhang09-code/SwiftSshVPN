@@ -1050,9 +1050,15 @@ Later sprints have their own documents (`sprint5-mac-validation.md` to `sprint15
 
 **Done when:** round 22 passes, or its findings are written down here as the next sprint.
 
-### Next: give up sooner on workers left behind by a network change
+### Sprint 17: give up sooner on workers left behind by a network change
 
-Round 21b: after a hotspot switch to a network that could not reach VPS 1, the app kept the old workers through three failed refreshes, 38 s. Failover began 70 s after the switch. Test the old workers as soon as the first fresh attempt fails. Keep them if they still answer, as on a settling network (Sprint 13); otherwise start the full reconnect then. This needs the liveness check and the refresh retries reordered, because today a retried refresh makes a probe's result stale.
+Round 21b: after a hotspot switch to a network that could not reach VPS 1, the app kept the old workers through three failed refreshes, 38 s. Failover began 71 s after the switch.
+
+**Built (2026-12-10):** when fresh workers time out reaching the VPS, the existing workers are probed at once, before the retry, so the result stays current. Dead workers start the full reconnect then; live or slow ones are kept, as on a settling network (Sprint 13). Instant local faults still only retry. New test `Scripts/autotest.sh netfail`. Steps: `docs/sprint17-mac-validation.md` (round 23).
+
+**Done when:** in round 23, VPS 2 is in use within 65 s of the switch (round 21b: 84 s), with no traffic outside the VPN, and the plain failover is no slower than in round 21.
+
+**Status (2026-12-10): done.** Round 23c: VPS 2 in use 49 s after the switch, the full reconnect at 14 s, nothing outside the VPN. Rounds 23 and 23b also found that reconnect timeouts were excused as the network settling for up to 15 s after each path event, three in a row after one switch. A timeout is now excused only once per network change, and a fresh worker's timeout uses up that once.
 
 ## Review evidence and limitations
 

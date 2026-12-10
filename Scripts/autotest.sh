@@ -8,6 +8,8 @@
 #             and loading GitHub: the VPN must stay on VPS 1 without a full reconnect
 #   failover  ssh blocked on VPS 1 for 5 minutes: the app must move to VPS 2, without traffic
 #             leaving outside the VPN; then back to VPS 1 once the block has ended
+#   netfail   ssh blocked on VPS 1, then you switch network (round 21b): the app must move to
+#             VPS 2 within 65 s of the switch. Not part of "all"; ask for it by name.
 #   switch    a 500 MB upload while you switch the Mac to the other iPhone's hotspot: it must go
 #             on soon after, and arrive intact
 #   small     500 small files up to VPS 1 and back
@@ -49,8 +51,8 @@ TESTS="$*"
 [ -n "$TESTS" ] || TESTS="lossy failover switch small cli-off"
 for t in $TESTS; do
     case "$t" in
-        lossy|failover|switch|small|cli-off|soak) ;;
-        *) echo "Unknown test: $t (tests: lossy failover switch small cli-off soak)"; exit 2 ;;
+        lossy|failover|netfail|switch|small|cli-off|soak) ;;
+        *) echo "Unknown test: $t (tests: lossy failover netfail switch small cli-off soak)"; exit 2 ;;
     esac
 done
 
@@ -275,7 +277,7 @@ info setup "VPS 1 = $VPS1 ($VPS1_HOST), VPS 2 = $VPS2; addresses of the profiles
 
 # Only the tests that need them ask for ssh to VPS 1 and for sudo.
 case " $TESTS " in
-    *" failover "*|*" switch "*|*" small "*)
+    *" failover "*|*" netfail "*|*" switch "*|*" small "*)
         step "Checking ssh to VPS 1 ($VPS1_SSH)"
         vps1 'sudo -n true && command -v systemd-run >/dev/null && command -v sha256sum >/dev/null' \
             || die "need ssh to $VPS1_SSH by key, and sudo there without a password. Test with: ssh $VPS1_SSH sudo -n true"
@@ -361,25 +363,57 @@ test_lossy() {
 
 # --- Test: failover ----------------------------------------------------------------------------
 
-test_failover() {
-    step "Test failover: ssh blocked on $VPS1 for 5 minutes"
-    connect_to "$VPS1" || { fail failover "could not connect to $VPS1"; return; }
-    local mark t_block clock_block
-    mark="$(log_mark)"
+# Blocks ssh on VPS 1 for 5 minutes; a timer on VPS 1 removes the block by itself. Sets
+# VPS1_BLOCKED_AT. Returns 1, with a FAIL for test $1, if VPS 1 still answers.
+block_vps1() {
+    local t_block
     t_block="$(date +%s)"
-    clock_block="$(date +%T)"
     # The session freezes once the block is in, so it is not waited for.
-    vps1 "sudo systemd-run --on-active=5min --timer-property=AccuracySec=1s iptables -D INPUT -p tcp --dport 22 -j DROP && sudo iptables -I INPUT -p tcp --dport 22 -j DROP" > "$OUT/failover-block.txt" 2>&1 &
+    vps1 "sudo systemd-run --on-active=5min --timer-property=AccuracySec=1s iptables -D INPUT -p tcp --dport 22 -j DROP && sudo iptables -I INPUT -p tcp --dport 22 -j DROP" > "$OUT/$1-block.txt" 2>&1 &
     local blocker=$!
     sleep 8
     kill "$blocker" 2>/dev/null
     wait "$blocker" 2>/dev/null
     VPS1_BLOCKED_AT="$t_block"
+    echo "$t_block" > "$OUT/$1-block-at.txt"
     event "ssh blocked on $VPS1"
     if vps1 true 2>/dev/null; then
-        fail failover "VPS 1 still answers ssh; the block did not work ($(cat "$OUT/failover-block.txt"))"
-        return
+        fail "$1" "VPS 1 still answers ssh; the block did not work ($(cat "$OUT/$1-block.txt"))"
+        return 1
     fi
+}
+
+# Waits for the block to end, then connects back to VPS 1.
+unblock_vps1_and_return() {
+    step "Waiting for the block on $VPS1 to end (5 minutes after $(clock_of "$VPS1_BLOCKED_AT"))"
+    while ! vps1 true 2>/dev/null; do
+        [ $(($(date +%s) - VPS1_BLOCKED_AT)) -gt 480 ] && { fail "$1" "VPS 1 still blocked 8 minutes later"; return; }
+        sleep 15
+    done
+    VPS1_BLOCKED_AT=0
+    event "ssh on $VPS1 open again"
+    connect_to "$VPS1" || fail "$1" "could not connect back to $VPS1"
+}
+
+# Seconds from clock time $2 to the first app.log line after mark $1 that matches $3, or "".
+log_seconds_after() {
+    local line at
+    line="$(log_since "$1" | grep -m1 -- "$3")"
+    [ -n "$line" ] || return 0
+    at="$(echo "$line" | sed -n 's/^\[\([0-9:]*\)\].*/\1/p')"
+    local d=$((($(secs_of_day "$at") - $(secs_of_day "$2") + 86400) % 86400))
+    [ "$d" -gt 43200 ] && d=$((d - 86400))
+    echo "$d"
+}
+
+test_failover() {
+    step "Test failover: ssh blocked on $VPS1 for 5 minutes"
+    connect_to "$VPS1" || { fail failover "could not connect to $VPS1"; return; }
+    local mark t_block clock_block
+    mark="$(log_mark)"
+    clock_block="$(date +%T)"
+    block_vps1 failover || return
+    t_block="$VPS1_BLOCKED_AT"
 
     "$CTL" wait connected --profile "$VPS2" --timeout 240 > "$OUT/failover-wait.txt" 2>&1
     local waited=$? t_conn
@@ -408,15 +442,68 @@ test_failover() {
     local held
     held="$(awk -F, -v a="$t_block" -v b="$t_conn" 'NR > 1 && $1 >= a && $1 <= b && ($5 == "true" || $5 == "1") { n++ } END { print n + 0 }' "$OUT/status.csv")"
     info failover "tunnel held, traffic blocked, for $held s"
+    unblock_vps1_and_return failover
+}
 
-    step "Waiting for the block on $VPS1 to end (5 minutes after $clock_block)"
-    while ! vps1 true 2>/dev/null; do
-        [ $(($(date +%s) - t_block)) -gt 480 ] && { fail failover "VPS 1 still blocked 8 minutes later"; return; }
-        sleep 15
-    done
-    VPS1_BLOCKED_AT=0
-    event "ssh on $VPS1 open again"
-    connect_to "$VPS1" || fail failover "could not connect back to $VPS1"
+# --- Test: VPS 1 unreachable after a network switch (round 21b) --------------------------------
+
+test_netfail() {
+    step "Test netfail: ssh blocked on $VPS1, then a network switch"
+    connect_to "$VPS1" || { fail netfail "could not connect to $VPS1"; return; }
+    if [ -z "${SWITCH_SSID:-}" ]; then
+        printf '\a'
+        (say "Get the other network one click away. Do not switch yet; wait for: switch now" 2>/dev/null &)
+        echo
+        echo ">>> Open the Wi-Fi menu so that the other network is one click away. DO NOT switch yet."
+        echo ">>> In a few seconds it blocks VPS 1 and says \"Switch now\"."
+    fi
+    local mark
+    mark="$(log_mark)"
+    # Round 23: asked only after the block was confirmed, the switch came 24 s after the block,
+    # after the app had noticed the block by itself. So the switch is asked for as soon as the
+    # block is sent, and the block is confirmed after it.
+    block_vps1 netfail &
+    local block_job=$!
+    sleep 2
+    switch_network
+    # The FAIL itself was written by the background job; count it here.
+    wait "$block_job" || { FAIL=$((FAIL + 1)); return; }
+    VPS1_BLOCKED_AT="$(cat "$OUT/netfail-block-at.txt")"
+    local t_sw clock_sw t_conn
+    t_sw="$SWITCH_DONE"
+    clock_sw="$(clock_of "$t_sw")"
+    local noticed
+    noticed="$(log_seconds_after "$mark" "$clock_sw" "escalating to full reconnect")"
+    if [ -n "$noticed" ] && [ "$noticed" -lt 0 ]; then
+        warn netfail "the app found VPS 1 dead $((-noticed)) s before the switch (switch $((t_sw - VPS1_BLOCKED_AT)) s after the block); this run is a plain failover"
+    fi
+
+    "$CTL" wait connected --profile "$VPS2" --timeout 240 > "$OUT/netfail-wait.txt" 2>&1
+    local waited=$?
+    t_conn="$(date +%s)"
+    log_mark > /dev/null
+    if [ "$waited" = 0 ]; then
+        event "connected to $VPS2"
+        local took=$((t_conn - t_sw))
+        if [ "$took" -le 65 ]; then pass netfail "on $VPS2 $took s after the switch (round 21b: 84 s)"
+        elif [ "$took" -le 90 ]; then warn netfail "on $VPS2 only $took s after the switch (round 21b: 84 s)"
+        else fail netfail "on $VPS2 only $took s after the switch"; fi
+    else
+        fail netfail "not on $VPS2 within 240 s: $(tail -1 "$OUT/netfail-wait.txt")"
+    fi
+    local probe dead failover
+    probe="$(log_seconds_after "$mark" "$clock_sw" "testing the existing workers now")"
+    dead="$(log_seconds_after "$mark" "$clock_sw" "escalating to full reconnect")"
+    failover="$(log_seconds_after "$mark" "$clock_sw" "Auto-failing over")"
+    if [ -n "$probe" ]; then info netfail "the existing workers were tested $probe s after the switch"
+    else info netfail "no fresh attempt timed out before the existing workers were found dead another way"; fi
+    [ -z "$dead" ] || [ "$dead" -lt 0 ] || info netfail "full reconnect began $dead s after the switch (round 21b: 39 s)"
+    [ -z "$failover" ] || info netfail "\"Auto-failing over\" $failover s after the switch (round 21b: 71 s)"
+    local leaks
+    leaks="$(leaks_between "$VPS1_BLOCKED_AT" $((t_conn + 10)))"
+    if [ -n "$leaks" ]; then fail netfail "traffic left outside the VPN ($(echo "$leaks" | wc -l | tr -d ' ') s): $(echo "$leaks" | head -3 | tr '\n' ';')"
+    else pass netfail "no traffic left outside the VPN"; fi
+    unblock_vps1_and_return netfail
 }
 
 # --- Test: transfer during a network switch ----------------------------------------------------
@@ -834,6 +921,7 @@ for t in $TESTS; do
         switch) test_switch ;;
         small) test_small ;;
         soak) test_soak ;;
+        netfail) test_netfail ;;
     esac
 done
 
