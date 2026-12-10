@@ -375,6 +375,7 @@ block_vps1() {
     kill "$blocker" 2>/dev/null
     wait "$blocker" 2>/dev/null
     VPS1_BLOCKED_AT="$t_block"
+    echo "$t_block" > "$OUT/$1-block-at.txt"
     event "ssh blocked on $VPS1"
     if vps1 true 2>/dev/null; then
         fail "$1" "VPS 1 still answers ssh; the block did not work ($(cat "$OUT/$1-block.txt"))"
@@ -400,7 +401,9 @@ log_seconds_after() {
     line="$(log_since "$1" | grep -m1 -- "$3")"
     [ -n "$line" ] || return 0
     at="$(echo "$line" | sed -n 's/^\[\([0-9:]*\)\].*/\1/p')"
-    echo $((($(secs_of_day "$at") - $(secs_of_day "$2") + 86400) % 86400))
+    local d=$((($(secs_of_day "$at") - $(secs_of_day "$2") + 86400) % 86400))
+    [ "$d" -gt 43200 ] && d=$((d - 86400))
+    echo "$d"
 }
 
 test_failover() {
@@ -452,17 +455,28 @@ test_netfail() {
         (say "Get the other network one click away. Do not switch yet; wait for: switch now" 2>/dev/null &)
         echo
         echo ">>> Open the Wi-Fi menu so that the other network is one click away. DO NOT switch yet."
-        echo ">>> In about 10 s it blocks VPS 1 and says \"Switch now\"."
+        echo ">>> In a few seconds it blocks VPS 1 and says \"Switch now\"."
     fi
     local mark
     mark="$(log_mark)"
-    block_vps1 netfail || return
+    # Round 23: asked only after the block was confirmed, the switch came 24 s after the block,
+    # after the app had noticed the block by itself. So the switch is asked for as soon as the
+    # block is sent, and the block is confirmed after it.
+    block_vps1 netfail &
+    local block_job=$!
+    sleep 2
     switch_network
+    # The FAIL itself was written by the background job; count it here.
+    wait "$block_job" || { FAIL=$((FAIL + 1)); return; }
+    VPS1_BLOCKED_AT="$(cat "$OUT/netfail-block-at.txt")"
     local t_sw clock_sw t_conn
     t_sw="$SWITCH_DONE"
     clock_sw="$(clock_of "$t_sw")"
-    [ $((t_sw - VPS1_BLOCKED_AT)) -le 20 ] \
-        || warn netfail "the switch came $((t_sw - VPS1_BLOCKED_AT)) s after the block; the app may have noticed the block first"
+    local noticed
+    noticed="$(log_seconds_after "$mark" "$clock_sw" "escalating to full reconnect")"
+    if [ -n "$noticed" ] && [ "$noticed" -lt 0 ]; then
+        warn netfail "the app found VPS 1 dead $((-noticed)) s before the switch (switch $((t_sw - VPS1_BLOCKED_AT)) s after the block); this run is a plain failover"
+    fi
 
     "$CTL" wait connected --profile "$VPS2" --timeout 240 > "$OUT/netfail-wait.txt" 2>&1
     local waited=$?
@@ -482,8 +496,8 @@ test_netfail() {
     dead="$(log_seconds_after "$mark" "$clock_sw" "escalating to full reconnect")"
     failover="$(log_seconds_after "$mark" "$clock_sw" "Auto-failing over")"
     if [ -n "$probe" ]; then info netfail "the existing workers were tested $probe s after the switch"
-    else warn netfail "the app never tested the existing workers after a fresh attempt timed out"; fi
-    [ -z "$dead" ] || info netfail "full reconnect began $dead s after the switch (round 21b: 39 s)"
+    else info netfail "no fresh attempt timed out before the existing workers were found dead another way"; fi
+    [ -z "$dead" ] || [ "$dead" -lt 0 ] || info netfail "full reconnect began $dead s after the switch (round 21b: 39 s)"
     [ -z "$failover" ] || info netfail "\"Auto-failing over\" $failover s after the switch (round 21b: 71 s)"
     local leaks
     leaks="$(leaks_between "$VPS1_BLOCKED_AT" $((t_conn + 10)))"

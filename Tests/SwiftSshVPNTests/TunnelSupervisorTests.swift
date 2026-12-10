@@ -661,6 +661,34 @@ final class TunnelSupervisorTests: XCTestCase {
         XCTAssertLessThanOrEqual(VPNManager.poolProbeTimeoutSeconds, VPNManager.freshWorkerRetryDelays.reduce(0, +))
     }
 
+    func testOnlyOneTimeoutIsExcusedPerNetworkChange() {
+        // Round 23: path changes at 20:08:45 and 20:08:50 (one switch), then reconnect timeouts
+        // ending 20:08:52, 20:09:02 and 20:09:13, each within 15 s of a change. All three were
+        // excused, and failover came after three more.
+        let t = { (s: Double) in Date(timeIntervalSince1970: 1_000_000 + s) }
+        let firstChange = t(45), lastChange = t(50)
+        // The first timeout after the switch is excused.
+        XCTAssertTrue(VPNManager.excusesFailedReconnect(
+            fault: .networkChanging, timedOut: true, pathChangeAt: firstChange, lastExcusedTimeoutAt: nil))
+        // The next, with only the same switch's later path event before it, counts.
+        XCTAssertFalse(VPNManager.excusesFailedReconnect(
+            fault: .networkChanging, timedOut: true, pathChangeAt: lastChange, lastExcusedTimeoutAt: t(52)))
+        // Another network change after the excused timeout excuses one more.
+        XCTAssertTrue(VPNManager.excusesFailedReconnect(
+            fault: .networkChanging, timedOut: true, pathChangeAt: t(60), lastExcusedTimeoutAt: t(52)))
+        // Instant local faults and failures with no uplink are always excused.
+        XCTAssertTrue(VPNManager.excusesFailedReconnect(
+            fault: .addressNotAvailable, timedOut: false, pathChangeAt: lastChange, lastExcusedTimeoutAt: t(52)))
+        XCTAssertTrue(VPNManager.excusesFailedReconnect(
+            fault: .noUplink, timedOut: true, pathChangeAt: lastChange, lastExcusedTimeoutAt: t(52)))
+        // A quick failure while the network changes is excused as before.
+        XCTAssertTrue(VPNManager.excusesFailedReconnect(
+            fault: .networkChanging, timedOut: false, pathChangeAt: lastChange, lastExcusedTimeoutAt: t(52)))
+
+        XCTAssertTrue(VPNManager.isTimeoutFailure("ssh: connect to host 168.138.193.187 port 22: Operation timed out"))
+        XCTAssertFalse(VPNManager.isTimeoutFailure("ssh: connect to host 168.138.193.187 port 22: Can't assign requested address"))
+    }
+
     func testReconnectRetriesQuicklyWhileTheLocalNetworkSettles() {
         // Round 7: a switch that dropped the interface killed every worker; the reconnect loop
         // backed off 1, 2, 4, 8 s through instant EADDRNOTAVAIL failures and the tunnel came

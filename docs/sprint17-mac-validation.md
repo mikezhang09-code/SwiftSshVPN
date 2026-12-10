@@ -54,3 +54,35 @@ The failover rule is unchanged: three failed reconnects (the profile's "fail ove
    - **netfail:** at "Switch now", click the other network and press Enter straight away.
    - **failover:** runs by itself on the new network; it checks that the usual failover (no network change) is as fast as before.
 5. **Upload** the run folder to `test_results/round23/`.
+
+## Round 23 results (2026-12-10, build `ae5a31b`)
+
+**netfail: did not test the new code, but found a bigger delay.**
+
+| Time | After the switch | What happened |
+|---|---|---|
+| 20:08:23 | | ssh blocked on VPS 1 |
+| 20:08:43 | −4 s | The periodic liveness check found the workers dead; the full reconnect began. This was before the switch, so the new check after a fresh timeout had no part. |
+| 20:08:47 | 0 | The switch (the network's address changed from .2 to .3). |
+| 20:08:52, 20:09:02, 20:09:13 | 5, 15, 26 s | Reconnect attempts #1 to #3 timed out. Each was excused as "the network changed during the attempt", because the path had changed within 15 s of its start (path events at 20:08:45 and 20:08:50). |
+| 20:09:29 to 20:10:10 | 42 to 83 s | Attempts #4 to #6 timed out and counted. |
+| 20:10:10 | 83 s | Failover to VPS 2 began. |
+
+So after a switch, every attempt that starts within 15 s of any path event is excused, and each takes 8 s to time out. One switch reports several path events within about 5 s.
+
+**plain failover: passed.** VPS 2 was in use 61 s after the block, and failover began 57 s after it (round 20: 44 to 54 s; the hotspot was slower). Three counted attempts, nothing leaked.
+
+**Fix (build after `ae5a31b`):** a reconnect attempt that **timed out** reaching the VPS is excused for a network change only if the network changed again since the last timeout excused this way. Quick local failures (no source address, no route, no uplink) are excused as before. In round 23 this counts attempts #2 onward, so failover would have begun at about 42 s instead of 83 s. Both reconnect loops (OpenSSH and the libssh2 fallback) use the rule.
+
+**Script fixes:** `netfail` now says "Switch now" two seconds after sending the block, not after confirming it (which took 18 s). Times before the switch show as negative, not as 86,396 s.
+
+## Round 23b (about 15 minutes)
+
+Same as round 23, with the new build: start on the first hotspot, with the other network one click away.
+
+```bash
+git pull && ./build-app.sh && open build/SwiftSshVPN.app
+caffeinate -dis Scripts/autotest.sh netfail
+```
+
+Turn on **Allow command-line control**, switch when it says **"Switch now"** and press Enter straight away. Upload the run folder to `test_results/round23b/`.

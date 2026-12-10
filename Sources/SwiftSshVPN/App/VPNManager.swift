@@ -1617,8 +1617,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// no route) comes within a second of a network change while the network settles, and says
     /// nothing yet about the VPS; a timeout comes after the network carried the attempt.
     nonisolated static func shouldProbeExistingWorkers(afterFreshFailure message: String) -> Bool {
-        let lower = message.lowercased()
-        return (lower.contains("timed out") || lower.contains("timeout")) && localNetworkFault(message) == nil
+        isTimeoutFailure(message)
     }
 
     /// The delay before retry number `retry + 1`, or nil when the failure is not a local
@@ -1987,6 +1986,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             // backup VPS.
             var serverAttributableFailures = 0
             var localFaultsSince: Date?
+            // When the last timed-out attempt excused by a network change failed.
+            var lastExcusedTimeoutAt: Date?
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
                 let waitSec = Self.reconnectWaitSeconds(
                     attempt: retryIdx,
@@ -2036,7 +2037,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                     return
                 } catch {
                     self.appendLog("[ssh] Reconnect attempt #\(retryIdx) failed: \(error.localizedDescription)")
-                    if let fault = self.localFault(forFailure: error.localizedDescription, attemptStartedAt: attemptStartedAt) {
+                    if let fault = self.excusedLocalFault(
+                        forFailure: error.localizedDescription,
+                        attemptStartedAt: attemptStartedAt,
+                        lastExcusedTimeoutAt: &lastExcusedTimeoutAt
+                    ) {
                         self.recordEvent(
                             category: .pool,
                             eventName: "reconnect_local_network_fault",
@@ -2189,6 +2194,53 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         return nil
     }
 
+    /// The local fault that excuses a failed reconnect attempt from counting toward failover,
+    /// or nil when it counts. Records when a timeout was excused, so that the next one is
+    /// excused only after another network change.
+    private func excusedLocalFault(
+        forFailure message: String,
+        attemptStartedAt: Date,
+        lastExcusedTimeoutAt: inout Date?
+    ) -> LocalNetworkFault? {
+        guard let fault = localFault(forFailure: message, attemptStartedAt: attemptStartedAt) else { return nil }
+        let timedOut = Self.isTimeoutFailure(message)
+        guard Self.excusesFailedReconnect(
+            fault: fault,
+            timedOut: timedOut,
+            pathChangeAt: lastPathChangeAt,
+            lastExcusedTimeoutAt: lastExcusedTimeoutAt
+        ) else {
+            appendLog("[ssh] The VPS timed out again with no network change since; counting this attempt toward failover")
+            return nil
+        }
+        if fault == .networkChanging, timedOut { lastExcusedTimeoutAt = Date() }
+        return fault
+    }
+
+    /// Whether a failed reconnect attempt is put down to this Mac's network and so does not
+    /// count toward failing over. Instant faults (no source address, no route, no uplink) always
+    /// are. An attempt that timed out reaching the VPS while the network had just changed is
+    /// excused only if the network changed again since the last timeout excused this way: one
+    /// switch reports several path changes within seconds, and round 23 had three 8-second
+    /// timeouts in a row excused because the path had changed within 15 s of their start, so
+    /// failover came 85 s after the switch instead of about 45 s.
+    nonisolated static func excusesFailedReconnect(
+        fault: LocalNetworkFault,
+        timedOut: Bool,
+        pathChangeAt: Date?,
+        lastExcusedTimeoutAt: Date?
+    ) -> Bool {
+        guard fault == .networkChanging, timedOut, let pathChangeAt else { return true }
+        guard let lastExcusedTimeoutAt else { return true }
+        return pathChangeAt > lastExcusedTimeoutAt
+    }
+
+    /// An ssh failure that came from waiting for the VPS, not from this Mac refusing at once.
+    nonisolated static func isTimeoutFailure(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return (lower.contains("timed out") || lower.contains("timeout")) && localNetworkFault(message) == nil
+    }
+
     /// The reason a failed reconnect attempt does not count toward failover, or nil when it does.
     private func localFault(forFailure message: String, attemptStartedAt: Date) -> LocalNetworkFault? {
         Self.localNetworkFault(message)
@@ -2260,6 +2312,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             var consecutiveAuthFailures = 0
             var serverAttributableFailures = 0
             var localFaultsSince: Date?
+            // When the last timed-out attempt excused by a network change failed.
+            var lastExcusedTimeoutAt: Date?
             while !Task.isCancelled && self.connectionAttemptId == attemptId && self.isReconnecting {
                 let waitSec = Self.reconnectWaitSeconds(
                     attempt: attempt,
@@ -2340,7 +2394,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                         consecutiveAuthFailures = 0
                     }
 
-                    if let fault = self.localFault(forFailure: reason, attemptStartedAt: attemptStartedAt) {
+                    if let fault = self.excusedLocalFault(
+                        forFailure: reason,
+                        attemptStartedAt: attemptStartedAt,
+                        lastExcusedTimeoutAt: &lastExcusedTimeoutAt
+                    ) {
                         self.appendLog("[CSSH] Local network not ready (\(fault.logDescription)); retrying without counting toward failover")
                         if localFaultsSince == nil { localFaultsSince = Date() }
                         if fault.asksForRouteRebuild {
