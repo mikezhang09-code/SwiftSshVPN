@@ -48,7 +48,7 @@ Every 5 minutes it prints a line with the time, the state and the seconds withou
 
 Ctrl-C stops it early; the report is still written for the part that ran.
 
-## Round 22 results (2026-12-09 23:07 to 2026-12-10 02:07 Mac time, build `1706ebc`)
+## Round 22 results (2026-12-10 15:07 to 18:07 Mac time, build `1706ebc`)
 
 One iPhone hotspot for the whole run, with no dropouts reported.
 
@@ -60,7 +60,7 @@ One iPhone hotspot for the whole run, with no dropouts reported.
 | Recovery | No full reconnect, no failover, and no worker refresh beyond the three connects |
 | Traffic outside the VPN | None, except 4 s during the two hourly changes, through the Mac's own route (the Tailscale exit). That is the known gap of a change by hand |
 | Memory | The app went from 144 to 120 MB (max 150); hev reached up to 91 MB |
-| Open files | 200 to 221, rising and falling with browsing, with one peak of 572 at 23:36 |
+| Open files | 200 to 221, rising and falling with browsing, with one peak of 572 at 16:36 |
 | github.com | Loaded 557 of 560 times. The 3 others were refused by GitHub (HTTP 403), not lost |
 | VPS 1 direct | Answered every one of 2,096 checks |
 
