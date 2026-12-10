@@ -41,3 +41,16 @@ If the next VPS cannot be reached, the change ends in an error, as a failed conn
 4. **Mac:** `caffeinate -dis Scripts/autotest.sh vpsswitch`
 5. **App, after it finishes:** select the other VPS in the sidebar, click **Switch to …**, and check that it connects there. Then switch back the same way.
 6. **Upload** the run folder to `test_results/round24/`.
+
+## Round 24 results (2026-12-10, build `c33d969`)
+
+**vpsswitch: passed.** Each change logged "Switching to …; keeping utun25 up", moved the VPS route, and came back on the same utun25.
+
+| Change | Took | Traffic checks blocked | Outside the VPN |
+|---|---|---|---|
+| VPS 1 to VPS 2 | 5 s | 3 | none |
+| VPS 2 to VPS 1 | 2 s | 1 | none |
+| VPS 1 to VPS 2 | 3 s | 2 | none |
+| VPS 2 to VPS 1 | 2 s | 1 | none |
+
+The window's **Switch to** button was tried after the script had finished, so it is not in these logs.
