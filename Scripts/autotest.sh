@@ -639,12 +639,18 @@ resource_loop() {
     done
 }
 
-# Every 15 s: github.com over HTTPS, as a browser would load it (DNS, TCP, TLS, a page).
+# Every 15 s: github.com over HTTPS, as a browser would load it (DNS, TCP, TLS, a page); then
+# the same small request to 1.1.1.1 through the VPN and straight out of the Wi-Fi interface,
+# so that a slow network can be told from a slow tunnel (round 22: pages took 4 s on a hotspot).
 web_loop() {
-    local result
+    local result vpn direct uplink
     while :; do
         result="$(curl -s -o /dev/null -m 20 -w '%{http_code},%{time_total}' https://github.com/ 2>/dev/null)"
-        echo "$(date +%s),$(date +%T),${result:-000,}" >> "$OUT/web.csv"
+        vpn="$(curl -s -o /dev/null -m 10 -w '%{time_total}' "$TRACE_URL" 2>/dev/null)"
+        uplink="$(route_if "$VPS1_ADDR")"
+        direct=""
+        [ -n "$uplink" ] && direct="$(curl -s -o /dev/null -m 10 --interface "$uplink" -w '%{time_total}' "$TRACE_URL" 2>/dev/null)"
+        echo "$(date +%s),$(date +%T),${result:-000,},${vpn:-},${direct:-}" >> "$OUT/web.csv"
         sleep 15
     done
 }
@@ -669,7 +675,7 @@ test_soak() {
     step "Test soak: $SOAK_MINUTES minutes, a VPS change every $SOAK_SWITCH_MINUTES minutes (0: none)"
     connect_to "$VPS1" || { fail soak "could not connect to $VPS1"; return; }
     echo "time,clock,app_cpu,app_rss_mb,app_files,hev_cpu,hev_rss_mb,ssh_workers" > "$OUT/resources.csv"
-    echo "time,clock,code,seconds" > "$OUT/web.csv"
+    echo "time,clock,code,seconds,vpn_trace_s,direct_trace_s" > "$OUT/web.csv"
     : > "$OUT/soak-switches.txt"
     resource_loop & local resources=$!
     web_loop & local web=$!
@@ -726,7 +732,9 @@ soak_report() {
     local start stop len n_sched=0 n_short=0 n_long=0 longest=0 unexplained=0 worst=""
     while read -r start stop; do
         len=$((stop - start))
-        [ "$len" -ge 5 ] || { n_short=$((n_short + 1)); continue; }
+        # The check times out after 2 s and runs about every 2 s, so on a slow network two late
+        # answers in a row already make 5 s (round 22: 39 such, with nothing wrong in the app).
+        [ "$len" -ge 10 ] || { n_short=$((n_short + 1)); continue; }
         if in_scheduled "$start" "$stop"; then
             n_sched=$((n_sched + 1))
             echo "== $(clock_of "$start") $len s, during a scheduled VPS change" >> "$outages"
@@ -744,8 +752,8 @@ soak_report() {
     local total blocked
     total="$(awk -F, -v a="$t0" -v b="$t1" 'NR > 1 && $1 >= a && $1 <= b { n++ } END { print n + 0 }' "$OUT/egress.csv")"
     blocked="$(awk -F, -v a="$t0" -v b="$t1" 'NR > 1 && $1 >= a && $1 <= b && $3 == "blocked" { n++ } END { print n + 0 }' "$OUT/egress.csv")"
-    info soak "$total traffic checks, $blocked failed; $n_short gap(s) under 5 s, $n_sched during scheduled VPS changes, $n_long other gap(s) of 5 s or more (longest $longest s${worst:+ at $worst})"
-    if [ "$n_long" = 0 ]; then pass soak "no unscheduled gap in traffic of 5 s or more"
+    info soak "$total traffic checks, $blocked failed; $n_short gap(s) under 10 s, $n_sched during scheduled VPS changes, $n_long other gap(s) of 10 s or more (longest $longest s${worst:+ at $worst})"
+    if [ "$n_long" = 0 ]; then pass soak "no unscheduled gap in traffic of 10 s or more"
     elif [ "$longest" -le 30 ]; then pass soak "$n_long unscheduled gap(s), none over 30 s; details in soak-outages.txt"
     elif [ "$longest" -le 120 ]; then warn soak "$n_long unscheduled gap(s), the longest $longest s at $worst; details in soak-outages.txt"
     else fail soak "a gap of $longest s at $worst; details in soak-outages.txt"; fi
@@ -794,6 +802,15 @@ soak_report() {
         if [ $((r1 - r0)) -gt 150 ] || [ $((f1 - f0)) -gt 300 ]; then warn soak "memory or open files kept growing (memory +$((r1 - r0)) MB, files +$((f1 - f0)))"
         else pass soak "no steady growth in memory or open files"; fi
         [ "$wmax" -le 8 ] || warn soak "up to $wmax SSH worker processes at once; old workers may not be retired"
+    fi
+
+    local speeds
+    speeds="$(awk -F, 'NR > 1 && $5 != "" && $6 != "" { v[++n] = $5; d[n] = $6 }
+        function med(a, n,   i, j, t) { for (i = 2; i <= n; i++) { t = a[i]; for (j = i - 1; j >= 1 && a[j] > t; j--) a[j + 1] = a[j]; a[j + 1] = t } return a[int((n + 1) / 2)] }
+        END { if (n) printf "%.2f %.2f %d", med(v, n), med(d, n), n }' "$OUT/web.csv")"
+    if [ -n "$speeds" ]; then
+        set -- $speeds
+        info soak "a small HTTPS request took $1 s through the VPN and $2 s straight out of the Wi-Fi (medians of $3)"
     fi
 
     local ok all
