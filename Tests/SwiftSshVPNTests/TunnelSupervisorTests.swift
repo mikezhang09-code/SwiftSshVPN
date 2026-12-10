@@ -643,6 +643,24 @@ final class TunnelSupervisorTests: XCTestCase {
         )
     }
 
+    func testExistingWorkersAreTestedAsSoonAsFreshWorkersTimeOut() {
+        // Round 21b: after a switch to a network that could not reach the VPS, fresh workers
+        // timed out three times and the dead existing workers were kept for 38 s.
+        XCTAssertTrue(VPNManager.shouldProbeExistingWorkers(
+            afterFreshFailure: "OpenSSH exited with status 255: ssh: connect to host 168.138.193.187 port 22: Operation timed out"))
+        XCTAssertTrue(VPNManager.shouldProbeExistingWorkers(afterFreshFailure: "Connection timeout during banner exchange"))
+        // Instant local faults while the network settles say nothing yet about the VPS.
+        XCTAssertFalse(VPNManager.shouldProbeExistingWorkers(
+            afterFreshFailure: "ssh: connect to host 168.138.193.187 port 22: Can't assign requested address"))
+        XCTAssertFalse(VPNManager.shouldProbeExistingWorkers(
+            afterFreshFailure: "ssh: connect to host 168.138.193.187 port 22: Network is unreachable"))
+        // Neither do other server answers.
+        XCTAssertFalse(VPNManager.shouldProbeExistingWorkers(afterFreshFailure: "Permission denied (publickey)"))
+        XCTAssertFalse(VPNManager.shouldProbeExistingWorkers(afterFreshFailure: "Connection refused"))
+        // One probe fits before the first retry is due, so testing first delays little.
+        XCTAssertLessThanOrEqual(VPNManager.poolProbeTimeoutSeconds, VPNManager.freshWorkerRetryDelays.reduce(0, +))
+    }
+
     func testReconnectRetriesQuicklyWhileTheLocalNetworkSettles() {
         // Round 7: a switch that dropped the interface killed every worker; the reconnect loop
         // backed off 1, 2, 4, 8 s through instant EADDRNOTAVAIL failures and the tunnel came
