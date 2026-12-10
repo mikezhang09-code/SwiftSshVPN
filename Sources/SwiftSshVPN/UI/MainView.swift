@@ -300,7 +300,20 @@ struct MainView: View {
                 Label("SSH Terminal", systemImage: "terminal")
             }
 
-            if vpn.state.isConnected {
+            if vpn.state.isConnected, let activeName = vpn.activeProfileName, vpn.activeProfileID != profile.id {
+                // Another VPS is connected. A Full VPN keeps its tunnel up while it moves here,
+                // so traffic stays blocked instead of leaving outside the VPN (Sprint 18).
+                Text("Connected to \(activeName)")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Button("Switch to \(profile.name)") {
+                    vpn.connectOrSwitch(to: profile)
+                }
+                .buttonStyle(.borderedProminent)
+                Button("Disconnect") {
+                    vpn.disconnect()
+                }
+            } else if vpn.state.isConnected {
                 Button {
                     vpn.runTunnelSelfTest()
                 } label: {
