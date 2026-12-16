@@ -144,7 +144,7 @@ struct SwiftSshVPNApp: App {
         control = CommandLineControlService(store: profileStore, vpn: manager, files: fileModel)
         appDelegate.vpnManager = manager
         appDelegate.commandLineControl = control
-        if profileStore.autoConnectOnLaunch, let selected = profileStore.selectedProfile {
+        if profileStore.autoConnectOnLaunch, let selected = profileStore.selectedProfile, selected.vpnAllowed {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 if !manager.state.isConnected && !manager.state.isBusy {
@@ -159,7 +159,7 @@ struct SwiftSshVPNApp: App {
             // While the window is closed the gate drops MainView, which otherwise keeps
             // re-rendering on every VPNManager update.
             WindowVisibilityGate {
-                MainView(store: store, vpn: vpn)
+                MainView(store: store, vpn: vpn, files: files)
                     .onAppear {
                         appDelegate.vpnManager = vpn
                     }

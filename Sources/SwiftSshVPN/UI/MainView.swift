@@ -24,6 +24,8 @@ struct MainView: View {
     @Environment(\.openWindow) private var openWindow
     @ObservedObject var store: ProfileStore
     @ObservedObject var vpn: VPNManager
+    /// Not observed: only used to point the Files window at the profile shown.
+    let files: FileTransferModel
 
     @State private var editingProfile: VPNProfile?
     @State private var showingSshImport = false
@@ -54,6 +56,12 @@ struct MainView: View {
                                         .foregroundColor(.secondary)
                                 }
                                 Spacer()
+                                if !profile.vpnAllowed {
+                                    Image(systemName: "terminal")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .help(VPNProfile.sshOnlyLabel)
+                                }
                                 if vpn.state.isConnected && store.selectedProfileId == profile.id {
                                     Circle()
                                         .fill(Color.green)
@@ -63,6 +71,8 @@ struct MainView: View {
                             .tag(profile.id)
                             .contextMenu {
                                 Button("Edit") { editingProfile = profile }
+                                    // The VPS in use is edited after disconnecting, like the pencil button.
+                                    .disabled((vpn.state.isConnected || vpn.state.isBusy) && vpn.activeProfileID == profile.id)
                                 Button("Delete", role: .destructive) { store.delete(profile) }
                             }
                         }
@@ -277,6 +287,11 @@ struct MainView: View {
             }
             Spacer()
 
+            if !profile.vpnAllowed {
+                Text(VPNProfile.sshOnlyLabel)
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            } else {
             Picker("", selection: Binding(
                 get: { profile.proxyMode },
                 set: { newMode in
@@ -292,6 +307,7 @@ struct MainView: View {
             .labelsHidden()
             .frame(width: 175)
             .disabled(vpn.state.isConnected || vpn.state.isBusy)
+            }
 
             Button {
                 openWindow(id: "ssh-terminal")
@@ -300,7 +316,23 @@ struct MainView: View {
                 Label("SSH Terminal", systemImage: "terminal")
             }
 
-            if vpn.state.isConnected, let activeName = vpn.activeProfileName, vpn.activeProfileID != profile.id {
+            Button {
+                files.choose(profile)
+                openWindow(id: "ssh-files")
+                NSApp.activate(ignoringOtherApps: true)
+            } label: {
+                Label("Files", systemImage: "folder")
+            }
+            .help("Copy files between this Mac and the VPS")
+
+            if !profile.vpnAllowed, vpn.activeProfileID != profile.id {
+                // SSH and files only: never connected as a VPN. A VPN on another VPS stays as it is.
+                if vpn.state.isConnected, let activeName = vpn.activeProfileName {
+                    Text("VPN on \(activeName)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            } else if vpn.state.isConnected, let activeName = vpn.activeProfileName, vpn.activeProfileID != profile.id {
                 // Another VPS is connected. A Full VPN keeps its tunnel up while it moves here,
                 // so traffic stays blocked instead of leaving outside the VPN (Sprint 18).
                 Text("Connected to \(activeName)")
@@ -849,6 +881,16 @@ struct ProfileEditorSheet: View {
                     }
                 }
 
+                Section("Use") {
+                    Toggle("Use as VPN", isOn: $profile.vpnAllowed)
+                    Text(profile.vpnAllowed
+                         ? "This VPS can carry your Mac's traffic as a VPN or proxy, and failover may move to it."
+                         : "SSH terminal and file transfer only. This VPS is never connected as a VPN or proxy, and failover skips it.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Group {
                 Section("Recommended Presets") {
                     HStack(spacing: 6) {
                         ForEach(VPNProfilePreset.allCases) { preset in
@@ -866,7 +908,7 @@ struct ProfileEditorSheet: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
 
-                    let warnings = profile.configurationWarnings()
+                    let warnings = profile.vpnAllowed ? profile.configurationWarnings() : []
                     if !warnings.isEmpty {
                         VStack(alignment: .leading, spacing: 4) {
                             ForEach(warnings, id: \.self) { warning in
@@ -910,6 +952,8 @@ struct ProfileEditorSheet: View {
                     TextField("Bypass CIDRs (comma/space separated)", text: $customBypassText)
                     TextField("Force-Proxy CIDRs via utun (optional)", text: $customProxyText)
                 }
+                }
+                .disabled(!profile.vpnAllowed)
 
                 Section("Recovery & Advanced Tuning") {
                     Stepper("Max Reconnect Delay: \(profile.reconnectMaxDelaySeconds)s", value: $profile.reconnectMaxDelaySeconds, in: 4...60, step: 2)

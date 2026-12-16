@@ -65,7 +65,7 @@ final class CommandLineControlService {
                 ControlProfile(
                     name: profile.name,
                     host: FileTransferModel.serverName(profile),
-                    mode: profile.proxyMode.rawValue,
+                    mode: profile.vpnAllowed ? profile.proxyMode.rawValue : VPNProfile.sshOnlyLabel,
                     selected: profile.id == selected,
                     active: profile.id == active
                 )
@@ -113,6 +113,10 @@ final class CommandLineControlService {
             return .failure(error.localizedDescription)
         }
         vpn.appendLog("[CLI] connect \(profile.name)")
+        if let refusal = profile.vpnRefusal {
+            vpn.appendLog("[CLI] refused: \(refusal)")
+            return ControlResponse(ok: false, message: refusal, status: status())
+        }
         let inUse = vpn.state.isConnected || vpn.state.isBusy
         if inUse, vpn.activeProfileID == profile.id {
             let word = vpn.state.isConnected ? "Already connected to" : "Already connecting to"

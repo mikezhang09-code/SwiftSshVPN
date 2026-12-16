@@ -36,6 +36,11 @@ struct MenuBarView: View {
                         HStack {
                             Image(systemName: store.selectedProfileId == profile.id ? "checkmark.circle.fill" : "circle")
                             Text(profile.name)
+                            if !profile.vpnAllowed {
+                                Image(systemName: "terminal")
+                                    .foregroundColor(.secondary)
+                                    .help(VPNProfile.sshOnlyLabel)
+                            }
                             Spacer()
                             Text(profile.hostname)
                                 .foregroundColor(.secondary)
@@ -55,6 +60,10 @@ struct MenuBarView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)
+                } else if let selected = store.selectedProfile, !selected.vpnAllowed {
+                    Text(VPNProfile.sshOnlyLabel)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 } else if let selected = store.selectedProfile {
                     let prefix: String = {
                         switch selected.proxyMode {
