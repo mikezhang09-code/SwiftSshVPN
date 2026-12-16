@@ -95,6 +95,9 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
     var socksPort: Int = 1088
     var httpProxyPort: Int = 1089
     var proxyMode: ProxyMode = .fullVPN
+    /// Off: the VPS is used only for the SSH terminal and file transfer. It is never connected
+    /// as a VPN or proxy, by hand, at launch, from swiftsshvpnctl or by failover.
+    var vpnAllowed: Bool = true
     var sshPoolSize: Int = 2
     var autoReconnect: Bool = true
     var killSwitch: Bool = false
@@ -130,7 +133,7 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, hostname, port, username, authMode, privateKeyPath
-        case socksPort, httpProxyPort, proxyMode, enableFullVPN
+        case socksPort, httpProxyPort, proxyMode, enableFullVPN, vpnAllowed
         case sshPoolSize, autoReconnect, killSwitch
         case systemKillSwitch, allowPacDirectFallback, blockIPv6Dns
         case reconnectMaxDelaySeconds, autoFailoverAfterAttempts, hevConfig
@@ -163,6 +166,7 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
             let legacyFull = try c.decodeIfPresent(Bool.self, forKey: .enableFullVPN) ?? true
             proxyMode = legacyFull ? .fullVPN : .localOnly
         }
+        vpnAllowed = try c.decodeIfPresent(Bool.self, forKey: .vpnAllowed) ?? true
         let decodedPool = try c.decodeIfPresent(Int.self, forKey: .sshPoolSize) ?? 2
         sshPoolSize = max(1, min(4, decodedPool))
         autoReconnect = try c.decodeIfPresent(Bool.self, forKey: .autoReconnect) ?? true
@@ -210,6 +214,7 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         try c.encode(httpProxyPort, forKey: .httpProxyPort)
         try c.encode(proxyMode, forKey: .proxyMode)
         try c.encode(proxyMode == .fullVPN, forKey: .enableFullVPN)
+        try c.encode(vpnAllowed, forKey: .vpnAllowed)
         try c.encode(sshPoolSize, forKey: .sshPoolSize)
         try c.encode(autoReconnect, forKey: .autoReconnect)
         try c.encode(killSwitch, forKey: .killSwitch)
@@ -231,6 +236,14 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         try c.encode(proxyJump, forKey: .proxyJump)
         try c.encode(identityAgent, forKey: .identityAgent)
         try c.encode(portForwards, forKey: .portForwards)
+    }
+
+    /// What a profile that is not used as a VPN shows in place of its connection mode.
+    static let sshOnlyLabel = "SSH and files only"
+
+    /// The reason a connect is refused when the profile is not used as a VPN.
+    var vpnRefusal: String? {
+        vpnAllowed ? nil : "\(name) is set to SSH and files only. Turn on Use as VPN in its settings to connect."
     }
 
     /// The profile's keepalive values, clamped to the supported ranges.

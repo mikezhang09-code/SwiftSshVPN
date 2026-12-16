@@ -464,6 +464,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
     private func connect(profile: VPNProfile, holdingTunnel: Bool) {
         guard !state.isBusy, !state.isConnected else { return }
+        if let refusal = profile.vpnRefusal {
+            appendLog("[VPN] Not connecting: \(refusal)")
+            if holdingTunnel {
+                disconnectSync(nextState: .error(refusal))
+            } else {
+                state = .error(refusal)
+            }
+            return
+        }
         guard !profile.hostname.trimmingCharacters(in: .whitespaces).isEmpty else {
             if holdingTunnel {
                 disconnectSync(nextState: .error("Hostname is empty"))
@@ -2588,6 +2597,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// Mac's own route for a few seconds (round 22: 4 s at two hourly changes).
     func connectOrSwitch(to profile: VPNProfile) {
         if state.isConnected, activeProfile?.id == profile.id { return }
+        if let refusal = profile.vpnRefusal {
+            // Refuse before disconnecting, so the VPN in use is left alone.
+            appendLog("[VPN] Not switching: \(refusal)")
+            return
+        }
         guard state.isConnected, Self.canSwitchKeepingTunnel(from: activeProfile, to: profile, tunnelUp: tunnelRun != nil) else {
             if state.isConnected || state.isBusy { disconnect() }
             store.selectedProfileId = profile.id
@@ -2897,13 +2911,20 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     }
 
     private func nextFailoverProfile(after failedId: UUID?) -> VPNProfile? {
-        guard store.profiles.count > 1 else { return nil }
-        guard let failedId,
-              let idx = store.profiles.firstIndex(where: { $0.id == failedId }) else {
-            return store.profiles.first
+        Self.nextFailoverProfile(in: store.profiles, after: failedId)
+    }
+
+    /// The profile after `failedId` in list order, skipping profiles not used as a VPN.
+    /// Nil when there is no other VPN profile to move to.
+    nonisolated static func nextFailoverProfile(in profiles: [VPNProfile], after failedId: UUID?) -> VPNProfile? {
+        guard let failedId, let idx = profiles.firstIndex(where: { $0.id == failedId }) else {
+            return profiles.first(where: \.vpnAllowed)
         }
-        let nextIdx = (idx + 1) % store.profiles.count
-        return store.profiles[nextIdx]
+        for step in 1..<max(profiles.count, 1) {
+            let candidate = profiles[(idx + step) % profiles.count]
+            if candidate.vpnAllowed { return candidate }
+        }
+        return nil
     }
 
     private func startProxyAndTunnel(session: SocketSession, profile: VPNProfile, remoteIP: String, attemptId: UUID) async {

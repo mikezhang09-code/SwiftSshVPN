@@ -1068,6 +1068,12 @@ Round 22: each change of VPS by hand disconnected first, and traffic took the Ma
 
 **Status (2026-12-10): done.** Round 24: four changes through the tool took 2 to 5 s each, kept utun25 up, and let no traffic outside the VPN; the window's Switch button worked both ways.
 
+### Sprint 19: SSH-and-files-only profiles (done)
+
+A profile setting, **Use as VPN** (on by default). Off: the VPS is used only for the SSH terminal and
+file transfer. It is refused by every connect path (window, menu bar, auto-connect, `swiftsshvpnctl`)
+and skipped by failover. Steps: `docs/sprint19-mac-validation.md`.
+
 ## Review evidence and limitations
 
 Reviewed history through `c8f67a6`, including:
