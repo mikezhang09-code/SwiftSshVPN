@@ -36,3 +36,8 @@ Port forwards run over the VPN connection, so they do not run for an SSH-only pr
 
 Failover skipping SSH-only profiles is covered by unit tests (`SshOnlyProfileTests`); the profile
 list cannot be reordered in the app, so it is not part of this round.
+
+## Round 25 results (2026-12-16, build `e825966`)
+
+The user ran steps 2 to 6 on the Mac and reported that everything worked as expected. No files
+were uploaded for this round.
