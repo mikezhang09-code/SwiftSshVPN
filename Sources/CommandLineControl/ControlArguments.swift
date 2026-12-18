@@ -81,8 +81,10 @@ public enum ControlArguments {
 
       status                          the VPN's state, and the file transfer's if there is one
       profiles                        the profiles, * marks the one in use
-      connect <profile> [--wait S]    connect, after disconnecting from another VPS if needed;
-                                      with --wait, until connected to it or S seconds have passed
+      connect <profile> [--wait S]    connect. Between two Full VPN profiles it switches VPS without
+                                      traffic leaving the VPN; otherwise it disconnects first.
+                                      Refused for profiles set to SSH and files only.
+                                      With --wait, wait until connected or S seconds have passed
       disconnect [--wait S]           disconnect
       bundle <file>                   write a support bundle
       log [N]                         the last N lines of the app's log (default 50)
