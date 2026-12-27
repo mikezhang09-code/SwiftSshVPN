@@ -28,7 +28,7 @@ E2_HOST=138.2.31.190
 SOCKS=127.0.0.1:1088                       # the profiles' SOCKS port; the tunnel's way in
 SPEED_URL=http://127.0.0.1:8099/100MB.bin  # served on a1's own loopback (sshvpn-ci-speed.service)
 SPEED_BYTES=104857600
-PF_ANCHOR=com.apple/swiftsshvpn-ci
+PF_ANCHOR=swiftsshvpn-ci                   # a top-level anchor of our own; see faults_on
 LOSSY_SECONDS="${LOSSY_SECONDS:-180}"
 mkdir -p "$OUT"
 : > "$OUT/results.txt"
@@ -76,12 +76,24 @@ faults_off() {
     if [ -n "$PF_TOKEN" ]; then sudo pfctl -X "$PF_TOKEN" > /dev/null 2>&1 || true; PF_TOKEN=""; fi
 }
 # Loads $1 as the test anchor's rules and makes sure pf is on and evaluates that anchor.
+# Round 1 on the runner: rules under com.apple/ were filtered but never sent to dummynet,
+# because the runner's main ruleset has no dummynet-anchor. So load macOS's default main
+# ruleset plus our own anchor, in both the dummynet and the filter section (runner only).
+PF_MAIN_LOADED=0
 faults_on() {
-    if ! sudo pfctl -sr 2>/dev/null | grep -q 'anchor "com.apple/\*"'; then
-        sudo pfctl -q -f /etc/pf.conf 2>/dev/null || true
+    if [ "$PF_MAIN_LOADED" = 0 ]; then
+        printf '%s\n' \
+            'scrub-anchor "com.apple/*"' 'nat-anchor "com.apple/*"' 'rdr-anchor "com.apple/*"' \
+            'dummynet-anchor "com.apple/*"' "dummynet-anchor \"$PF_ANCHOR\"" \
+            'anchor "com.apple/*"' "anchor \"$PF_ANCHOR\"" \
+            'load anchor "com.apple" from "/etc/pf.anchors/com.apple"' | sudo pfctl -q -f - \
+            || fail setup "could not load the pf main ruleset"
+        PF_MAIN_LOADED=1
     fi
-    echo "$1" | sudo pfctl -q -a "$PF_ANCHOR" -f -
+    echo "$1" | sudo pfctl -q -a "$PF_ANCHOR" -f - || fail setup "pf refused: $1"
     [ -n "$PF_TOKEN" ] || PF_TOKEN="$(sudo pfctl -E 2>&1 | sed -n 's/^Token : //p')"
+    { echo "== $(date +%T) $1"; sudo pfctl -sr 2>&1; sudo pfctl -s dummynet 2>&1
+      sudo pfctl -a "$PF_ANCHOR" -sr 2>&1; sudo pfctl -a "$PF_ANCHOR" -s dummynet 2>&1; sudo dnctl list 2>&1; } >> "$OUT/pf.txt"
 }
 
 collect() {
@@ -208,12 +220,19 @@ test_lossy() {
     connect_to ci-a1 "$A1_HOST" || { fail lossy "could not connect to ci-a1"; return; }
     curl -s -o /dev/null --socks5-hostname "$SOCKS" --limit-rate 1M -m $((LOSSY_SECONDS + 60)) \
         -w '%{http_code} %{size_download}\n' "$SPEED_URL" > "$OUT/lossy-download.txt" 2>&1 &
-    local download=$! mark t_on t_off ok=0 n=0 away=0 code
+    local download=$! mark t_on t_off ok=0 n=0 away=0 code base slow
     sleep 10
+    base="$(rtt_ms)"
     mark="$(date +%T)"
     sudo dnctl pipe 1 config plr 0.1 delay 100
     faults_on "dummynet out proto tcp from any to $A1_HOST port 22 pipe 1"
     t_on=$(now); event "lossy line on"
+    slow="$(rtt_ms)"
+    if [ "${slow:-0}" -ge $(( ${base:-0} + 80 )) ]; then
+        pass lossy "the lossy line is on (round trip $base ms -> $slow ms)"
+    else
+        fail lossy "the lossy line did not take effect (round trip $base ms -> ${slow:-?} ms); see pf.txt"
+    fi
     while [ "$(now)" -lt $((t_on + LOSSY_SECONDS)) ]; do
         code="$(curl -s -o /dev/null -m 20 -w '%{http_code}' https://github.com/ 2>/dev/null)"
         n=$((n + 1)); case "$code" in 2*|3*) ok=$((ok + 1)) ;; esac
@@ -291,11 +310,14 @@ import socket, sys, time
 best = None
 for _ in range(5):
     t = time.time()
-    s = socket.create_connection((sys.argv[1], 22), timeout=5)
+    try:
+        s = socket.create_connection((sys.argv[1], 22), timeout=5)
+    except OSError:
+        continue
     d = (time.time() - t) * 1000
     s.close()
     best = d if best is None else min(best, d)
-print(f"{best:.0f}")
+print(f"{best:.0f}" if best is not None else "")
 EOF
 }
 speed_round() { # label
@@ -320,9 +342,16 @@ test_speed() {
     probe="$(curl -s -o /dev/null --socks5-hostname "$SOCKS" -m 30 -r 0-1023 -w '%{http_code}' "$SPEED_URL")"
     [ "$probe" = "206" ] || [ "$probe" = "200" ] || { fail speed "the test file on a1 did not answer (HTTP ${probe:-nothing})"; return; }
     speed_round plain
+    local base slow
+    base="$(rtt_ms)"
     sudo dnctl pipe 2 config delay 150
     faults_on "dummynet out proto tcp from any to $A1_HOST port 22 pipe 2"
-    speed_round "plus 150 ms"
+    slow="$(rtt_ms)"
+    if [ "${slow:-0}" -ge $(( ${base:-0} + 120 )) ]; then
+        speed_round "plus 150 ms"
+    else
+        fail speed "the added delay did not take effect (round trip $base ms -> ${slow:-?} ms); see pf.txt"
+    fi
     faults_off
     local work="$OUT/files" t0 t1
     mkdir -p "$work"
