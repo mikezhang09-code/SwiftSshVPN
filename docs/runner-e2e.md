@@ -53,3 +53,28 @@ it in both files and run `gh secret set CI_SSH_KEY`.
 
 Changing Wi-Fi network (`switch`, `netfail`), sleep and wake, and anything about the Mac's own
 network (speed, China Mobile paths) can only be tested there with `Scripts/autotest.sh`.
+
+## First results (2026-12-27, PR #29)
+
+All checks passed on a macos-15 runner (Azure US, about 106 to 126 ms to a1-ubuntu):
+
+- connect in 4 to 5 s; a change of VPS by hand in 3 s with the tunnel kept and nothing outside the VPN;
+  the SSH-only profile refused; 20 MB over SFTP up and back, identical.
+- lossy (round trip 126 -> 225 ms, 10% loss, 3 min): stayed on a1, no full reconnect, the download
+  finished, github.com loaded 24 of 24 times.
+- failover: on ci-e2 61 to 63 s after the block (Mac, round 23: 61 s), nothing outside the VPN.
+- speed, through the tunnel to a1:
+
+| Round trip | One download | Four at once | SFTP download |
+|---|---|---|---|
+| 125 ms | 12.4–14.1 MB/s | 55 MB/s | 10.0 MB/s |
+| 276 ms (150 ms added) | 3.4–6.5 MB/s | 13.3–20.7 MB/s | — |
+
+  One download stops near OpenSSH's 2 MB window divided by the round trip (16 MB/s at 125 ms,
+  7 MB/s at 276 ms) while four at once go 3 to 4 times faster, so on a fast link the window is
+  the limit. Whether the Mac's own network is that fast is what `Scripts/autotest.sh speed` on
+  the Mac answers.
+
+The first full run passed lossy and speed without the loss or delay ever applying: the runner's
+pf main ruleset has no `dummynet-anchor`. `e2e.sh` now loads one and checks every fault takes
+effect (round trip before and after) before it counts the test.

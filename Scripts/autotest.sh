@@ -15,6 +15,10 @@
 #             on soon after, and arrive intact
 #   small     500 small files up to VPS 1 and back
 #   cli-off   you turn command-line control off: the tool must be refused
+#   speed     how fast one download through the tunnel is, against four at once, plus one SFTP
+#             download (from a test file on a1-ubuntu; about 700 MB of data). If four at once
+#             are much faster, OpenSSH's 2 MB window is what limits one download, and a native
+#             SSH engine would help. Not part of "all"; ask for it by name.
 #   soak      3 hours on one network (SOAK_MINUTES), switching VPS every hour (SOAK_SWITCH_MINUTES,
 #             0 for never): every outage is explained, no traffic leaves the VPN, memory and
 #             open files do not keep growing. Not part of "all"; ask for it by name.
@@ -52,8 +56,8 @@ TESTS="$*"
 [ -n "$TESTS" ] || TESTS="lossy failover vpsswitch switch small cli-off"
 for t in $TESTS; do
     case "$t" in
-        lossy|failover|netfail|vpsswitch|switch|small|cli-off|soak) ;;
-        *) echo "Unknown test: $t (tests: lossy failover netfail vpsswitch switch small cli-off soak)"; exit 2 ;;
+        lossy|failover|netfail|vpsswitch|switch|small|cli-off|soak|speed) ;;
+        *) echo "Unknown test: $t (tests: lossy failover netfail vpsswitch switch small cli-off soak speed)"; exit 2 ;;
     esac
 done
 
@@ -954,6 +958,67 @@ soak_report() {
     else fail soak "the VPN is $state at the end"; fi
 }
 
+# --- Test: speed -------------------------------------------------------------------------------
+
+# The test file is served on a1-ubuntu's own loopback (sshvpn-ci-speed.service, the GitHub runner
+# tests use it too), so only the tunnel reaches it: a download goes through the app's SOCKS port.
+SPEED_URL="${SPEED_URL:-http://127.0.0.1:8099/100MB.bin}"
+SPEED_BYTES=104857600
+
+# VPS 1's local SOCKS port, from the app's saved profiles.
+vps1_socks_port() {
+    local f="$HOME/Library/Application Support/SwiftSshVPN/profiles.json" i=0 name
+    while name="$(jget "$f" "$i.name")"; do
+        if [ "$name" = "$VPS1" ]; then jget "$f" "$i.socksPort"; return; fi
+        i=$((i + 1))
+    done
+    echo 1088
+}
+speed_time() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
+
+test_speed() {
+    step "Test speed: downloads through the tunnel from $VPS1"
+    connect_to "$VPS1" || { fail speed "could not connect to $VPS1"; return; }
+    local socks probe i s t0 t1 one_best=0 four_best=0
+    socks="127.0.0.1:$(vps1_socks_port)"
+    echo "kind,round,bytes_per_s" > "$OUT/speed.csv"
+    probe="$(curl -s -o /dev/null --socks5-hostname "$socks" -m 30 -r 0-1023 -w '%{http_code}' "$SPEED_URL")"
+    case "$probe" in
+        200|206) ;;
+        *) fail speed "the test file did not answer through $socks (HTTP ${probe:-nothing}); it is only on a1-ubuntu"; return ;;
+    esac
+    for i in 1 2; do
+        s="$(curl -s -o /dev/null --socks5-hostname "$socks" -m 150 -w '%{speed_download}' "$SPEED_URL" 2>/dev/null)"
+        s="${s%.*}"; s="${s:-0}"
+        echo "one,$i,$s" >> "$OUT/speed.csv"
+        [ "$s" -gt "$one_best" ] && one_best=$s
+        info speed "one download: $(awk -v b="$s" 'BEGIN { printf "%.1f", b / 1048576 }') MB/s"
+    done
+    t0="$(speed_time)"
+    for i in 1 2 3 4; do
+        curl -s -o /dev/null --socks5-hostname "$socks" -m 240 -w '%{size_download}\n' "$SPEED_URL" >> "$TMPD/speed-four.txt" 2>/dev/null &
+    done
+    wait
+    t1="$(speed_time)"
+    four_best="$(awk -v a="$t0" -v z="$t1" '{ b += $1 } END { printf "%.0f", b / (z - a) }' "$TMPD/speed-four.txt")"
+    echo "four,1,$four_best" >> "$OUT/speed.csv"
+    info speed "four at once: $(awk -v b="$four_best" 'BEGIN { printf "%.1f", b / 1048576 }') MB/s in total"
+    t0="$(date +%s)"
+    if "$CTL" download /srv/sshvpn-ci-speed/100MB.bin --to "$WORK" --profile "$VPS1" --existing replace --wait 600 > /dev/null; then
+        t1="$(date +%s)"
+        info speed "SFTP download of 100 MB: $(awk -v b="$SPEED_BYTES" -v s=$((t1 - t0)) 'BEGIN { printf "%.1f", b / (s > 0 ? s : 1) / 1048576 }') MB/s"
+    else
+        warn speed "the SFTP download did not finish"
+    fi
+    rm -f "$WORK/100MB.bin"
+    if [ "$one_best" -gt 0 ] && [ "$four_best" -ge $((one_best * 2)) ]; then
+        info speed "four at once are $(awk -v a="$four_best" -v b="$one_best" 'BEGIN { printf "%.1f", a / b }')x one download: the 2 MB window limits single downloads on this network"
+    else
+        info speed "four at once are not much faster than one: this network, not the window, is the limit"
+    fi
+    pass speed "measured (see speed.csv)"
+}
+
 # --- Run ---------------------------------------------------------------------------------------
 
 for t in $TESTS; do
@@ -965,6 +1030,7 @@ for t in $TESTS; do
         soak) test_soak ;;
         netfail) test_netfail ;;
         vpsswitch) test_vpsswitch ;;
+        speed) test_speed ;;
     esac
 done
 
