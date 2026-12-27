@@ -95,3 +95,19 @@ carries about 60% more. A larger window (a native SSH engine, as in GoSshVPN 0.1
 one download from about 7 to about 11 MB/s on this Wi-Fi, and SFTP downloads from about 5 MB/s
 towards the same. Browsing, uploads and many parallel downloads would not change. On the earlier
 network (the same evening) one download was 3.6–4.2 MB/s, below the window's limit.
+
+## Sprint 20 on the runner (2026-12-27): 100 MB through the Files code
+
+End-to-end time of `swiftsshvpnctl download`/`upload`, logins included; one stream through the
+tunnel for comparison. Two full runs (52126071358, then 52129612432 with the extra connections
+logging in earlier):
+
+| Round trip | One stream | SFTP download | SFTP upload |
+|---|---|---|---|
+| 157 ms | 10.8–12.2 MB/s | 11.8 → 12.6 MB/s | 8.8 → 10.2 MB/s |
+| 308 ms | 3.1–3.5 MB/s | 6.7 → 6.5 MB/s | 4.8 → 5.4 MB/s |
+
+At 308 ms the copy itself, once four connections were in, took about 6 s for a download (about
+17 MB/s); the rest is logins, about ten round trips each. A download learns its sizes only after
+the first login, so its extra connections still start about one login late (8 s at 308 ms); an
+upload's now join after 4 s instead of 10 s. Larger files gain more, as the logins are paid once.
