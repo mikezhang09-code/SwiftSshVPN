@@ -1,0 +1,50 @@
+name: VPN end-to-end
+
+# Runs the real app on a GitHub macOS runner against two VPSes (a1-ubuntu, e2-ubuntu), as the
+# restricted sshvpn-ci user (port forwarding and SFTP only). Network changes, sleep and the
+# Mac's own network are still tested on the Mac (docs/runner-e2e.md).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+# One run at a time: the runs share the two VPSes.
+concurrency:
+  group: vpn-e2e
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    # Runs from forks get no secrets, so they skip this job.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      OUT: ${{ runner.temp }}/swiftsshvpn-e2e
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the app
+        run: ./build-app.sh
+      - name: Set up keys, profiles and the helper
+        env:
+          CI_SSH_KEY: ${{ secrets.CI_SSH_KEY }}
+        run: Scripts/ci/setup.sh
+      - name: End-to-end checks
+        run: Scripts/ci/e2e-basic.sh
+      - name: Disconnect
+        if: always()
+        run: build/SwiftSshVPN.app/Contents/Resources/swiftsshvpnctl disconnect --wait 30 || true
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vpn-e2e-${{ github.run_id }}
+          path: ${{ runner.temp }}/swiftsshvpn-e2e
+          retention-days: 7
+          if-no-files-found: ignore
