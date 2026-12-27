@@ -78,3 +78,17 @@ All checks passed on a macos-15 runner (Azure US, about 106 to 126 ms to a1-ubun
 The first full run passed lossy and speed without the loss or delay ever applying: the runner's
 pf main ruleset has no `dummynet-anchor`. `e2e.sh` now loads one and checks every fault takes
 effect (round trip before and after) before it counts the test.
+
+## The Mac's own network (round 26, 2026-12-27, local Wi-Fi)
+
+`Scripts/autotest.sh speed` on the Mac, round trip to a1 about 230 ms:
+
+| One download | Four at once | SFTP download |
+|---|---|---|
+| 6.5–7.2 MB/s | 11.6 MB/s | 4.8 MB/s |
+
+One download sits at the 2 MB window's limit (about 7–8.7 MB/s at this round trip), and the line
+carries about 60% more. A larger window (a native SSH engine, as in GoSshVPN 0.17–0.19) could take
+one download from about 7 to about 11 MB/s on this Wi-Fi, and SFTP downloads from about 5 MB/s
+towards the same. Browsing, uploads and many parallel downloads would not change. On the earlier
+network (the same evening) one download was 3.6–4.2 MB/s, below the window's limit.

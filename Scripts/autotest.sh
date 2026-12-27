@@ -1015,10 +1015,14 @@ test_speed() {
         warn speed "the SFTP download did not finish"
     fi
     rm -f "$WORK/100MB.bin"
-    if [ "$one_best" -gt 0 ] && [ "$four_best" -ge $((one_best * 2)) ]; then
-        info speed "four at once are $(awk -v a="$four_best" -v b="$one_best" 'BEGIN { printf "%.1f", a / b }')x one download: the 2 MB window limits single downloads on this network"
+    # Round 26: 7.2 vs 11.6 MB/s was reported as "not much faster", yet one download was 40%
+    # below what the line carried. Report the ratio and what a larger window could gain.
+    local ratio
+    ratio="$(awk -v a="$four_best" -v b="$one_best" 'BEGIN { if (b > 0) printf "%.1f", a / b; else print 0 }')"
+    if [ "$one_best" -gt 0 ] && [ $((four_best * 10)) -ge $((one_best * 13)) ]; then
+        info speed "four at once are ${ratio}x one download: the 2 MB window holds single downloads back on this network; a larger window could bring one download up to about $(awk -v b="$four_best" 'BEGIN { printf "%.1f", b / 1048576 }') MB/s"
     else
-        info speed "four at once are not much faster than one: this network, not the window, is the limit"
+        info speed "four at once are only ${ratio}x one download: this network, not the window, is the limit"
     fi
     pass speed "measured (see speed.csv)"
 }
