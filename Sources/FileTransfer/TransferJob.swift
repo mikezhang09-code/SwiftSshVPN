@@ -154,6 +154,9 @@ public final class TransferJob: @unchecked Sendable {
             extra.forEach { $0.close() }
         }
         if lock.withLock({ plan }) == nil {
+            // An upload knows its sizes before it connects, so the extra connections can log in
+            // at the same time as the first.
+            if direction == .upload, await hasLargeLocalFile() { openExtraConnections() }
             report(force: true) { $0.phase = .scanning }
             var found = try await withConnection { source, destination in
                 try await TransferPlan.scan(
@@ -168,6 +171,11 @@ public final class TransferJob: @unchecked Sendable {
                 found.resolve(choices)
             }
             adopt(found)
+        }
+        // Each login takes about ten round trips; they need not wait for the folders and the
+        // first file to be opened.
+        if lock.withLock({ outcomes.indices.contains { outcomes[$0] == .waiting && isSplit(plan?.files[$0].info.size ?? 0) } }) {
+            openExtraConnections()
         }
         try await withConnection { source, destination in
             self.report(force: true) { $0.phase = .copying }
@@ -275,6 +283,31 @@ public final class TransferJob: @unchecked Sendable {
     // MARK: - Extra connections
 
     private enum ExtraState { case open(SftpConnection), opening, unavailable, start }
+
+    private func isSplit(_ size: UInt64) -> Bool {
+        settings.connectionsPerFile > 1 && size >= settings.splitFileBytes
+    }
+
+    private func hasLargeLocalFile() async -> Bool {
+        for source in sources {
+            if let info = try? await LocalFiles().info(source, followLinks: true), info.kind == .file, isSplit(info.size) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Starts logging in the extra connections that are not open or opening.
+    private func openExtraConnections() {
+        guard settings.connectionsPerFile > 1 else { return }
+        for slot in 1..<settings.connectionsPerFile {
+            let start = lock.withLock {
+                (extraConnections[slot]?.isOpen != true) && openingExtra[slot] == nil
+                    && isRunning && Date() >= extraUnavailableUntil
+            }
+            if start { startOpening(slot) }
+        }
+    }
 
     /// The connection in `slot`, once it is open; nil when `done` turns true first, or when
     /// extra connections cannot be opened at the moment.
@@ -541,7 +574,7 @@ public final class TransferJob: @unchecked Sendable {
             lock.withLock { _ = partialFiles.insert(partial) }
             let output = try await destination.openForWriting(partial, resuming: start > 0)
             setFileBytes(index, start)
-            if info.size >= settings.splitFileBytes, settings.connectionsPerFile > 1 {
+            if isSplit(info.size) {
                 try await copySplit(index, source: file.source, partial: partial,
                                     from: input, to: output, start: start, size: info.size)
             } else {
