@@ -995,10 +995,14 @@ test_speed() {
         info speed "one download: $(awk -v b="$s" 'BEGIN { printf "%.1f", b / 1048576 }') MB/s"
     done
     t0="$(speed_time)"
+    local pids=""
     for i in 1 2 3 4; do
         curl -s -o /dev/null --socks5-hostname "$socks" -m 240 -w '%{size_download}\n' "$SPEED_URL" >> "$TMPD/speed-four.txt" 2>/dev/null &
+        pids="$pids $!"
     done
-    wait
+    # Only these four: a bare `wait` also waits for the recorders, which never end (round 26).
+    # shellcheck disable=SC2086
+    wait $pids
     t1="$(speed_time)"
     four_best="$(awk -v a="$t0" -v z="$t1" '{ b += $1 } END { printf "%.0f", b / (z - a) }' "$TMPD/speed-four.txt")"
     echo "four,1,$four_best" >> "$OUT/speed.csv"
