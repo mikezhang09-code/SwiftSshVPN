@@ -32,7 +32,7 @@ collect() {
     step "Collecting logs"
     ctl log 1000 > "$OUT/app.log" 2>&1 || true
     ctl status > "$OUT/status-at-end.txt" 2>&1 || true
-    ctl bundle "$OUT/support-bundle-$(date +%H%M%S).json" > /dev/null 2>&1 || true
+    ctl bundle "$OUT/support-bundle-$(date +%H%M%S).json" > "$OUT/bundle-result.txt" 2>&1 || true
     sudo cp /var/log/swiftsshvpn-helper.log "$OUT/helper.log" 2>/dev/null && sudo chown "$(id -u)" "$OUT/helper.log" || true
     netstat -rn -f inet > "$OUT/routes-at-end.txt" 2>&1 || true
 }

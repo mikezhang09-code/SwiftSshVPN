@@ -28,7 +28,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build the app
-        run: ./build-app.sh
+        run: |
+          ./build-app.sh
+          # build-app.sh marks the build "-modified" when a tracked file changed; show which.
+          git status --porcelain --untracked-files=no
       - name: Set up keys, profiles and the helper
         env:
           CI_SSH_KEY: ${{ secrets.CI_SSH_KEY }}
