@@ -1,0 +1,363 @@
+#!/bin/bash
+# End-to-end tests on a GitHub macOS runner, driven through swiftsshvpnctl. Run after
+# Scripts/ci/setup.sh. Writes everything to $OUT and exits non-zero if any check fails.
+#
+#   Scripts/ci/e2e.sh [test...]        default: connect switch sshonly files off
+#
+#   connect   Full VPN to ci-a1; traffic leaves from a1's address over a utun interface
+#   switch    change to ci-e2 by hand; the tunnel is kept and nothing leaves outside the VPN
+#   sshonly   connecting the SSH-only profile is refused and the VPN stays where it was
+#   files     20 MB to ci-a1 and back over SFTP, byte for byte
+#   lossy     10% loss and 100 ms delay on the line to a1 for 3 minutes: the VPN must stay on a1
+#   failover  the runner drops everything to a1:22; the app must move to ci-e2 within 75 s
+#             without traffic leaving outside the VPN, then go back to ci-a1 once unblocked
+#   speed     one download vs four at once through the tunnel, plain and with 150 ms added,
+#             and one SFTP download (information only: shows OpenSSH's 2 MB window limit)
+#   off       disconnect; traffic leaves from the runner's own address, no utun default route
+#
+# Faults are made on the runner (pf and dummynet), never on the VPSes.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+APP="${APP:-$ROOT/build/SwiftSshVPN.app}"
+CTL="$APP/Contents/Resources/swiftsshvpnctl"
+OUT="${OUT:-${RUNNER_TEMP:-/tmp}/swiftsshvpn-e2e}"
+TESTS="${*:-connect switch sshonly files off}"
+A1_HOST=168.138.193.187
+E2_HOST=138.2.31.190
+SOCKS=127.0.0.1:1088                       # the profiles' SOCKS port; the tunnel's way in
+SPEED_URL=http://127.0.0.1:8099/100MB.bin  # served on a1's own loopback (sshvpn-ci-speed.service)
+SPEED_BYTES=104857600
+PF_ANCHOR=com.apple/swiftsshvpn-ci
+LOSSY_SECONDS="${LOSSY_SECONDS:-180}"
+mkdir -p "$OUT"
+: > "$OUT/results.txt"
+: > "$OUT/events.txt"
+
+FAILS=0
+pass() { echo "PASS  [$1] $2" | tee -a "$OUT/results.txt"; }
+fail() { echo "FAIL  [$1] $2" | tee -a "$OUT/results.txt"; FAILS=$((FAILS + 1)); }
+warn() { echo "WARN  [$1] $2" | tee -a "$OUT/results.txt"; }
+info() { echo "INFO  [$1] $2" | tee -a "$OUT/results.txt"; }
+step() { echo; echo "== $(date +%T) $*"; }
+event() { echo "$(date +%T) $*" | tee -a "$OUT/events.txt"; }
+
+egress_ip() { curl -s -m 4 https://1.1.1.1/cdn-cgi/trace | sed -n 's/^ip=//p'; }
+default_if() { route -n get 1.1.1.1 2>/dev/null | awk '/interface:/{print $2; exit}'; }
+ctl() { "$CTL" "$@"; }
+now() { date +%s; }
+mbps() { awk -v b="$1" -v s="$2" 'BEGIN { if (s > 0) printf "%.1f", b / s / 1048576; else print "?" }'; }
+
+# --- Recorders ---------------------------------------------------------------------------------
+
+# Where traffic leaves, about once a second: epoch,clock,ip (or "blocked"),interface.
+egress_loop() {
+    echo "time,clock,ip,interface" > "$OUT/egress.csv"
+    while :; do
+        local ip
+        ip="$(egress_ip)"
+        echo "$(now),$(date +%T),${ip:-blocked},$(default_if)" >> "$OUT/egress.csv"
+        sleep 1
+    done
+}
+# The app keeps its last 300 log lines; poll it so nothing is lost on long tests.
+log_loop() {
+    while :; do ctl log 300 2>/dev/null; sleep 3; done | awk '!seen[$0]++ { print; fflush() }' >> "$OUT/app.log"
+}
+# Rows of egress.csv between two epochs that left from the runner's own address.
+leaks_between() { awk -F, -v a="$1" -v b="$2" -v ip="$RUNNER_IP" 'NR > 1 && $1 >= a && $1 <= b && $3 == ip' "$OUT/egress.csv"; }
+# App log lines from clock $1 (HH:MM:SS) on.
+log_from() { awk -v t="[$1]" 'substr($0, 1, 10) >= t' "$OUT/app.log"; }
+
+PF_TOKEN=""
+faults_off() {
+    sudo pfctl -a "$PF_ANCHOR" -F all > /dev/null 2>&1 || true
+    sudo dnctl -q flush > /dev/null 2>&1 || true
+    if [ -n "$PF_TOKEN" ]; then sudo pfctl -X "$PF_TOKEN" > /dev/null 2>&1 || true; PF_TOKEN=""; fi
+}
+# Loads $1 as the test anchor's rules and makes sure pf is on and evaluates that anchor.
+faults_on() {
+    if ! sudo pfctl -sr 2>/dev/null | grep -q 'anchor "com.apple/\*"'; then
+        sudo pfctl -q -f /etc/pf.conf 2>/dev/null || true
+    fi
+    echo "$1" | sudo pfctl -q -a "$PF_ANCHOR" -f -
+    [ -n "$PF_TOKEN" ] || PF_TOKEN="$(sudo pfctl -E 2>&1 | sed -n 's/^Token : //p')"
+}
+
+collect() {
+    step "Collecting logs"
+    faults_off
+    [ -n "${LOGGER:-}" ] && { sleep 4; kill "$LOGGER" 2>/dev/null; }
+    [ -n "${EGRESS:-}" ] && kill "$EGRESS" 2>/dev/null
+    ctl status > "$OUT/status-at-end.txt" 2>&1 || true
+    ctl bundle "$OUT/support-bundle-$(date +%H%M%S).json" > "$OUT/bundle-result.txt" 2>&1 || true
+    sudo cp /var/log/swiftsshvpn-helper.log "$OUT/helper.log" 2>/dev/null && sudo chown "$(id -u)" "$OUT/helper.log" || true
+    netstat -rn -f inet > "$OUT/routes-at-end.txt" 2>&1 || true
+    echo
+    echo "== Results"
+    cat "$OUT/results.txt"
+}
+trap collect EXIT
+trap 'exit 130' INT TERM
+
+on_profile() { # name -> 0 if connected to it
+    ctl --json status 2>/dev/null | python3 -c 'import json,sys
+s=json.load(sys.stdin); st=s.get("status", s)
+sys.exit(0 if st.get("state")=="connected" and st.get("profile")==sys.argv[1] else 1)' "$1"
+}
+connect_to() { # name -> connects (or stays) and checks the egress address
+    local name="$1" host="$2"
+    ctl connect "$name" --wait 120 > /dev/null || return 1
+    local ip
+    for _ in 1 2 3 4 5; do ip="$(egress_ip)"; [ "$ip" = "$host" ] && return 0; sleep 1; done
+    return 1
+}
+
+# --- Setup -------------------------------------------------------------------------------------
+
+step "Baseline"
+RUNNER_IP="$(egress_ip)"
+RUNNER_IF="$(default_if)"
+info setup "runner leaves from ${RUNNER_IP:-?} on ${RUNNER_IF:-?}; tests: $TESTS"
+[ -n "$RUNNER_IP" ] || { fail setup "no internet before the VPN"; exit 1; }
+
+step "Starting the app"
+open "$APP"
+for _ in $(seq 1 60); do ctl status > /dev/null 2>&1 && break; sleep 1; done
+if ctl status > "$OUT/status-at-start.txt" 2>&1; then
+    pass setup "app running, command-line control answering ($(awk '/^build:/{print "build " $2}' "$OUT/status-at-start.txt"))"
+else
+    fail setup "swiftsshvpnctl could not reach the app"
+    exit 1
+fi
+: > "$OUT/app.log"
+log_loop & LOGGER=$!
+egress_loop & EGRESS=$!
+
+# --- Tests -------------------------------------------------------------------------------------
+
+test_connect() {
+    step "connect: ci-a1"
+    local start took ip ifc code
+    start=$(now)
+    if ctl connect ci-a1 --wait 120; then
+        took=$(( $(now) - start ))
+        ip="$(egress_ip)"; ifc="$(default_if)"
+        if [ "$ip" = "$A1_HOST" ] && [[ "$ifc" == utun* ]]; then
+            pass connect "connected in ${took} s; traffic leaves from $ip on $ifc"
+        else
+            fail connect "connected, but traffic leaves from ${ip:-nothing} on ${ifc:-?}"
+        fi
+        code="$(curl -s -o /dev/null -m 15 -w '%{http_code}' https://github.com)"
+        [ "$code" = "200" ] && pass connect "github.com loads through the VPN" || fail connect "github.com answered ${code:-nothing}"
+    else
+        fail connect "did not connect within 120 s"
+    fi
+}
+
+test_switch() {
+    step "switch: ci-a1 -> ci-e2"
+    connect_to ci-a1 "$A1_HOST" || { fail switch "could not start from ci-a1"; return; }
+    local t0 t1 mark leaks
+    mark="$(date +%T)"; t0=$(now)
+    event "switch to ci-e2"
+    if ctl connect ci-e2 --wait 120 > /dev/null; then
+        t1=$(now)
+        sleep 3
+        [ "$(egress_ip)" = "$E2_HOST" ] && pass switch "on ci-e2 after $((t1 - t0)) s" || fail switch "after the switch traffic does not leave from ci-e2"
+        leaks="$(leaks_between "$t0" $((t1 + 3)))"
+        [ -z "$leaks" ] && pass switch "nothing left outside the VPN" || fail switch "traffic left outside the VPN: $(echo "$leaks" | head -3 | tr '\n' ';')"
+        sleep 4
+        log_from "$mark" | grep -q "Switching to ci-e2; keeping" && pass switch "the tunnel was kept up" \
+            || fail switch "the log does not show the tunnel being kept"
+    else
+        fail switch "did not reach ci-e2 within 120 s"
+    fi
+}
+
+test_sshonly() {
+    step "sshonly: ci-sshonly is refused"
+    local before
+    before="$(egress_ip)"
+    if ctl connect ci-sshonly > "$OUT/sshonly.txt" 2>&1; then
+        fail sshonly "connect was accepted"
+    else
+        grep -q "SSH and files only" "$OUT/sshonly.txt" && pass sshonly "refused: $(head -1 "$OUT/sshonly.txt")" \
+            || fail sshonly "refused, but not for being SSH-only: $(head -1 "$OUT/sshonly.txt")"
+    fi
+    [ "$(egress_ip)" = "$before" ] && pass sshonly "the VPN stayed where it was ($before)" || fail sshonly "traffic moved"
+}
+
+test_files() {
+    step "files: 20 MB to ci-a1 and back"
+    local work="$OUT/files" name
+    mkdir -p "$work/back"
+    name="e2e-$(now)-$RANDOM.bin"
+    head -c 20971520 /dev/urandom > "$work/$name"
+    if ctl upload "$work/$name" --to '~' --profile ci-a1 --existing replace --wait 300 > /dev/null \
+       && ctl download "~/$name" --to "$work/back" --profile ci-a1 --existing replace --wait 300 > /dev/null; then
+        cmp -s "$work/$name" "$work/back/$name" && pass files "20 MB up and back, identical" || fail files "the file came back different"
+    else
+        fail files "the transfer did not finish"
+    fi
+    rm -f "$work/$name" "$work/back/$name"
+}
+
+test_lossy() {
+    step "lossy: 10% loss, 100 ms delay to $A1_HOST:22 for $LOSSY_SECONDS s"
+    connect_to ci-a1 "$A1_HOST" || { fail lossy "could not connect to ci-a1"; return; }
+    curl -s -o /dev/null --socks5-hostname "$SOCKS" --limit-rate 1M -m $((LOSSY_SECONDS + 60)) \
+        -w '%{http_code} %{size_download}\n' "$SPEED_URL" > "$OUT/lossy-download.txt" 2>&1 &
+    local download=$! mark t_on t_off ok=0 n=0 away=0 code
+    sleep 10
+    mark="$(date +%T)"
+    sudo dnctl pipe 1 config plr 0.1 delay 100
+    faults_on "dummynet out proto tcp from any to $A1_HOST port 22 pipe 1"
+    t_on=$(now); event "lossy line on"
+    while [ "$(now)" -lt $((t_on + LOSSY_SECONDS)) ]; do
+        code="$(curl -s -o /dev/null -m 20 -w '%{http_code}' https://github.com/ 2>/dev/null)"
+        n=$((n + 1)); case "$code" in 2*|3*) ok=$((ok + 1)) ;; esac
+        on_profile ci-a1 || away=$((away + 1))
+        sleep 5
+    done
+    faults_off; t_off=$(now); event "lossy line off"
+    sleep 20
+    wait "$download"; local dl_exit=$?
+    sleep 4
+    [ "$away" -eq 0 ] && pass lossy "stayed connected to ci-a1 throughout" || fail lossy "not connected to ci-a1 at $away of $n checks"
+    if log_from "$mark" | grep -q "full reconnect"; then
+        fail lossy "the app gave up the SSH pool: $(log_from "$mark" | grep -m1 "full reconnect" | cut -c1-160)"
+    else
+        pass lossy "no full reconnect"
+    fi
+    info lossy "\"keeping the SSH pool on a slow network\" $(log_from "$mark" | grep -c "slow network") time(s)"
+    case "$dl_exit" in
+        0|28) pass lossy "the download kept going (HTTP code, bytes: $(cat "$OUT/lossy-download.txt"))" ;;
+        *) fail lossy "the download broke (curl exit $dl_exit; $(cat "$OUT/lossy-download.txt"))" ;;
+    esac
+    [ $((ok * 10)) -ge $((n * 8)) ] && pass lossy "github.com loaded $ok of $n times" || warn lossy "github.com loaded only $ok of $n times"
+}
+
+test_failover() {
+    step "failover: drop everything to $A1_HOST:22"
+    connect_to ci-a1 "$A1_HOST" || { fail failover "could not connect to ci-a1"; return; }
+    local mark t_block t_conn=0 took leaks at
+    mark="$(date +%T)"
+    faults_on "block drop out quick proto tcp from any to $A1_HOST port 22"
+    sudo pfctl -q -k 0.0.0.0/0 -k "$A1_HOST" 2>/dev/null || true
+    t_block=$(now); event "a1 blocked"
+    while [ "$(now)" -lt $((t_block + 180)) ]; do
+        if on_profile ci-e2; then t_conn=$(now); break; fi
+        sleep 1
+    done
+    if [ "$t_conn" -gt 0 ]; then
+        took=$((t_conn - t_block))
+        if [ "$took" -le 75 ]; then pass failover "on ci-e2 $took s after the block"
+        elif [ "$took" -le 110 ]; then warn failover "on ci-e2 $took s after the block (target 75 s)"
+        else fail failover "on ci-e2 only $took s after the block"; fi
+        sleep 4
+        at="$(log_from "$mark" | grep -m1 "Auto-failing over" | cut -c2-9)"
+        [ -n "$at" ] && info failover "\"Auto-failing over\" at $at (blocked at $mark)"
+    else
+        fail failover "not on ci-e2 within 180 s of the block"
+        t_conn=$(now)
+    fi
+    leaks="$(leaks_between "$t_block" $((t_conn + 10)))"
+    [ -z "$leaks" ] && pass failover "nothing left outside the VPN" \
+        || fail failover "traffic left outside the VPN ($(echo "$leaks" | wc -l | tr -d ' ') samples): $(echo "$leaks" | head -3 | tr '\n' ';')"
+    faults_off; event "a1 unblocked"
+    sleep 5
+    connect_to ci-a1 "$A1_HOST" && pass failover "back on ci-a1 after the block" || fail failover "could not go back to ci-a1"
+}
+
+# One download through the tunnel: prints bytes/second, or 0.
+one_download() {
+    curl -s -o /dev/null --socks5-hostname "$SOCKS" -m 180 -w '%{speed_download}' "$SPEED_URL" 2>/dev/null || echo 0
+}
+# Four at once: prints the total bytes/second.
+four_downloads() {
+    local t0 t1 i
+    t0="$(python3 -c 'import time; print(time.time())')"
+    for i in 1 2 3 4; do
+        curl -s -o /dev/null --socks5-hostname "$SOCKS" -m 240 "$SPEED_URL" &
+    done
+    wait
+    t1="$(python3 -c 'import time; print(time.time())')"
+    awk -v b=$((SPEED_BYTES * 4)) -v a="$t0" -v z="$t1" 'BEGIN { printf "%.0f", b / (z - a) }'
+}
+rtt_ms() { # TCP connect time to a1:22, outside the tunnel (the VPS route bypasses it)
+    python3 - "$A1_HOST" <<'EOF'
+import socket, sys, time
+best = None
+for _ in range(5):
+    t = time.time()
+    s = socket.create_connection((sys.argv[1], 22), timeout=5)
+    d = (time.time() - t) * 1000
+    s.close()
+    best = d if best is None else min(best, d)
+print(f"{best:.0f}")
+EOF
+}
+speed_round() { # label
+    local label="$1" r i s
+    r="$(rtt_ms 2>/dev/null || echo "?")"
+    for i in 1 2 3; do
+        s="$(one_download)"
+        echo "$label,one,$i,$s,$r" >> "$OUT/speed.csv"
+        info speed "$label: one download $(mbps "$s" 1) MB/s (round trip ${r} ms)"
+    done
+    for i in 1 2; do
+        s="$(four_downloads)"
+        echo "$label,four,$i,$s,$r" >> "$OUT/speed.csv"
+        info speed "$label: four at once $(mbps "$s" 1) MB/s in total"
+    done
+}
+test_speed() {
+    step "speed: through the tunnel to ci-a1"
+    connect_to ci-a1 "$A1_HOST" || { fail speed "could not connect to ci-a1"; return; }
+    echo "setting,kind,round,bytes_per_s,rtt_ms" > "$OUT/speed.csv"
+    local probe
+    probe="$(curl -s -o /dev/null --socks5-hostname "$SOCKS" -m 30 -r 0-1023 -w '%{http_code}' "$SPEED_URL")"
+    [ "$probe" = "206" ] || [ "$probe" = "200" ] || { fail speed "the test file on a1 did not answer (HTTP ${probe:-nothing})"; return; }
+    speed_round plain
+    sudo dnctl pipe 2 config delay 150
+    faults_on "dummynet out proto tcp from any to $A1_HOST port 22 pipe 2"
+    speed_round "plus 150 ms"
+    faults_off
+    local work="$OUT/files" t0 t1
+    mkdir -p "$work"
+    t0=$(now)
+    if ctl download /srv/sshvpn-ci-speed/100MB.bin --to "$work" --profile ci-a1 --existing replace --wait 300 > /dev/null; then
+        t1=$(now)
+        info speed "SFTP download of 100 MB: $(mbps "$SPEED_BYTES" $((t1 - t0))) MB/s"
+        echo "plain,sftp,1,$((SPEED_BYTES / (t1 - t0 > 0 ? t1 - t0 : 1))),?" >> "$OUT/speed.csv"
+    else
+        warn speed "the SFTP download did not finish"
+    fi
+    rm -f "$work/100MB.bin"
+    pass speed "measured (see speed.csv)"
+}
+
+test_off() {
+    step "off: disconnect"
+    if ctl disconnect --wait 60 > /dev/null; then
+        sleep 2
+        local ip ifc
+        ip="$(egress_ip)"; ifc="$(default_if)"
+        [ "$ip" = "$RUNNER_IP" ] && [[ "$ifc" != utun* ]] && pass off "traffic leaves from the runner again ($ip on $ifc)" \
+            || fail off "after disconnecting traffic leaves from ${ip:-nothing} on ${ifc:-?}"
+        netstat -rn -f inet | awk '$1=="default"' | grep -q utun && fail off "a default route through utun is left" \
+            || pass off "no default route through utun is left"
+    else
+        fail off "did not disconnect within 60 s"
+    fi
+}
+
+for t in $TESTS; do
+    case "$t" in
+        connect|switch|sshonly|files|lossy|failover|speed|off) "test_$t" ;;
+        *) fail setup "unknown test: $t" ;;
+    esac
+done
+
+[ "$FAILS" -eq 0 ]

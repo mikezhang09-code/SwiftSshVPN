@@ -1,15 +1,26 @@
 name: VPN end-to-end
 
 # Runs the real app on a GitHub macOS runner against two VPSes (a1-ubuntu, e2-ubuntu), as the
-# restricted sshvpn-ci user (port forwarding and SFTP only). Network changes, sleep and the
-# Mac's own network are still tested on the Mac (docs/runner-e2e.md).
+# restricted sshvpn-ci user (port forwarding and SFTP only). Faults are made on the runner.
+# Network changes, sleep and the Mac's own network are still tested on the Mac.
+# See docs/runner-e2e.md.
+#
+#   pull requests, main:  the quick set (about 5 minutes)
+#   nightly, label e2e-full on a pull request, or Run workflow:  everything (about 20 minutes)
 
 on:
   workflow_dispatch:
+    inputs:
+      tests:
+        description: Tests to run
+        default: connect switch sshonly files lossy failover speed off
+  schedule:
+    - cron: "0 19 * * *"   # 03:00 in UTC+8
   push:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+    types: [ opened, synchronize, reopened, labeled ]
 
 # One run at a time: the runs share the two VPSes.
 concurrency:
@@ -19,12 +30,19 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  QUICK: connect switch sshonly files off
+  FULL: connect switch sshonly files lossy failover speed off
+
 jobs:
   e2e:
-    # Runs from forks get no secrets, so they skip this job.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    # Runs from forks get no secrets, so they skip this job. A label other than e2e-full
+    # does not start a run.
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && (github.event.action != 'labeled' || github.event.label.name == 'e2e-full')
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Build the app
@@ -36,8 +54,13 @@ jobs:
         env:
           CI_SSH_KEY: ${{ secrets.CI_SSH_KEY }}
         run: Scripts/ci/setup.sh
-      - name: End-to-end checks
-        run: Scripts/ci/e2e-basic.sh
+      - name: End-to-end tests
+        env:
+          TESTS: >-
+            ${{ github.event_name == 'workflow_dispatch' && inputs.tests
+            || (github.event_name == 'schedule' || contains(github.event.pull_request.labels.*.name, 'e2e-full')) && env.FULL
+            || env.QUICK }}
+        run: Scripts/ci/e2e.sh $TESTS
       - name: Disconnect
         if: always()
         run: build/SwiftSshVPN.app/Contents/Resources/swiftsshvpnctl disconnect --wait 30 || true
@@ -45,7 +68,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vpn-e2e-${{ github.run_id }}
+          name: vpn-e2e-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/swiftsshvpn-e2e
           retention-days: 7
           if-no-files-found: ignore
