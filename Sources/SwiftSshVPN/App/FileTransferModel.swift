@@ -227,6 +227,8 @@ final class FileTransferModel: ObservableObject {
     private var job: TransferJob?
     private var running: Task<Void, Never>?
     private var activity: NSObjectProtocol?
+    /// The most connections the running transfer has used, for the log.
+    private var connectionsLogged = 0
     private let pathMonitor = NWPathMonitor()
     private var lastPath: String?
     private var isCheckingConnections = false
@@ -286,6 +288,16 @@ final class FileTransferModel: ObservableObject {
             }
             _ = await browsingAnswered
         }
+    }
+
+    /// Large files go over several connections at once, each its own login. With a security key
+    /// every login needs a touch, so those profiles use one.
+    nonisolated static func connectionsPerFile(for profile: VPNProfile) -> Int {
+        let usual = TransferSettings().connectionsPerFile
+        guard profile.authMode == .sshKey else { return usual }
+        let key = profile.privateKeyPath.isEmpty ? SshKeyDiscovery.discoverPrivateKeys().first : profile.privateKeyPath
+        if let key, SshKeyDiscovery.isSecurityKeyFile(path: key) { return 1 }
+        return usual
     }
 
     static func serverName(_ profile: VPNProfile) -> String {
@@ -372,11 +384,14 @@ final class FileTransferModel: ObservableObject {
         guard !sources.isEmpty else { return "Nothing to copy." }
         let token = UUID()
         currentToken = token
+        var settings = TransferSettings()
+        settings.connectionsPerFile = Self.connectionsPerFile(for: profile)
         let newJob = TransferJob(
             direction: direction,
             sources: sources,
             destination: destination,
             serverName: Self.serverName(profile),
+            settings: settings,
             connect: connector(for: profile),
             resolveConflicts: resolveConflicts,
             onProgress: { [weak self] progress in
@@ -419,6 +434,10 @@ final class FileTransferModel: ObservableObject {
         if shown.phase != progress.phase, progress.phase == .reconnecting {
             log("[Files] connection lost after \(progress.filesDone) of \(progress.filesTotal) files; reconnecting")
         }
+        if progress.connections > max(connectionsLogged, 1) {
+            connectionsLogged = progress.connections
+            log("[Files] copying over \(progress.connections) connections")
+        }
         status.bytesPerSecond = status.meter.add(progress.bytesMoved, at: ProcessInfo.processInfo.systemUptime)
         status.state = .running(progress)
     }
@@ -429,6 +448,7 @@ final class FileTransferModel: ObservableObject {
         initial.phase = .connecting
         status.meter = SpeedMeter()
         status.bytesPerSecond = nil
+        connectionsLogged = 0
         status.state = .running(initial)
         // Keeps an idle Mac awake until the transfer is done.
         activity = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Copying files")

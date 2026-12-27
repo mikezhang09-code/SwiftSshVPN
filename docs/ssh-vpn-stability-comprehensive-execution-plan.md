@@ -1074,6 +1074,16 @@ A profile setting, **Use as VPN** (on by default). Off: the VPS is used only for
 file transfer. It is refused by every connect path (window, menu bar, auto-connect, `swiftsshvpnctl`)
 and skipped by failover. Steps: `docs/sprint19-mac-validation.md`.
 
+### Sprint 20: large files over several SFTP connections
+
+OpenSSH lets one connection have 2 MB in flight, so one SFTP stream is capped at about
+2 MB ÷ round trip: round 26 measured 4.8 MB/s for an SFTP download on a Wi-Fi that carried
+11.6 MB/s over four connections. The Files window now copies a file of 16 MB or more over up to
+four SFTP connections at once, each its own login. Pieces are handed out in order and none more
+than 16 MB past the first unwritten byte, so an interrupted copy still continues near where it
+stopped. Uploads use it too. Profiles with a security key keep one connection (each login would
+need a touch). Steps: `docs/sprint20-mac-validation.md`.
+
 ## Review evidence and limitations
 
 Reviewed history through `c8f67a6`, including:

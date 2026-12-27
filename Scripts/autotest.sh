@@ -16,9 +16,10 @@
 #   small     500 small files up to VPS 1 and back
 #   cli-off   you turn command-line control off: the tool must be refused
 #   speed     how fast one download through the tunnel is, against four at once, plus one SFTP
-#             download (from a test file on a1-ubuntu; about 700 MB of data). If four at once
-#             are much faster, OpenSSH's 2 MB window is what limits one download, and a native
-#             SSH engine would help. Not part of "all"; ask for it by name.
+#             download in the Files window, which copies a large file over several connections
+#             (from a test file on a1-ubuntu; about 700 MB of data). If four at once are much
+#             faster, OpenSSH's 2 MB window is what limits one download. Not part of "all"; ask
+#             for it by name.
 #   soak      3 hours on one network (SOAK_MINUTES), switching VPS every hour (SOAK_SWITCH_MINUTES,
 #             0 for never): every outage is explained, no traffic leaves the VPN, memory and
 #             open files do not keep growing. Not part of "all"; ask for it by name.
@@ -1007,10 +1008,14 @@ test_speed() {
     four_best="$(awk -v a="$t0" -v z="$t1" '{ b += $1 } END { printf "%.0f", b / (z - a) }' "$TMPD/speed-four.txt")"
     echo "four,1,$four_best" >> "$OUT/speed.csv"
     info speed "four at once: $(awk -v b="$four_best" 'BEGIN { printf "%.1f", b / 1048576 }') MB/s in total"
-    t0="$(date +%s)"
+    t0="$(speed_time)"
     if "$CTL" download /srv/sshvpn-ci-speed/100MB.bin --to "$WORK" --profile "$VPS1" --existing replace --wait 600 > /dev/null; then
-        t1="$(date +%s)"
-        info speed "SFTP download of 100 MB: $(awk -v b="$SPEED_BYTES" -v s=$((t1 - t0)) 'BEGIN { printf "%.1f", b / (s > 0 ? s : 1) / 1048576 }') MB/s"
+        t1="$(speed_time)"
+        local sftp used
+        sftp="$(awk -v b="$SPEED_BYTES" -v a="$t0" -v z="$t1" 'BEGIN { printf "%.0f", b / (z - a) }')"
+        echo "sftp,1,$sftp" >> "$OUT/speed.csv"
+        used="$("$CTL" log 400 | sed -n 's/.*\[Files\] copying over \([0-9]*\) connections.*/\1/p' | tail -1)"
+        info speed "SFTP download of 100 MB in the Files window: $(awk -v b="$sftp" 'BEGIN { printf "%.1f", b / 1048576 }') MB/s over ${used:-1} connections"
     else
         warn speed "the SFTP download did not finish"
     fi

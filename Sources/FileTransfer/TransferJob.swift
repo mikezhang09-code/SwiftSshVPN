@@ -23,6 +23,8 @@ public struct TransferProgress: Sendable, Equatable {
     /// What this job sent or received itself; the basis for the speed.
     public var bytesMoved: UInt64 = 0
     public var currentName = ""
+    /// SFTP connections open for this job, the extra ones for large files included.
+    public var connections = 0
 
     public init() {}
 }
@@ -51,6 +53,20 @@ public struct TransferSettings: Sendable {
     var smallFilesAtOnce = 32
     /// Up to this size a file counts as small.
     var smallFileBytes: UInt64 = 256 * 1024
+    /// Connections a large file is copied over at once. Each is its own ssh connection with its
+    /// own 2 MB window, so on a long round trip one connection cannot fill a fast line: round 26
+    /// measured 7 MB/s for one stream and 11.6 MB/s for four. 1 copies every file over one.
+    public var connectionsPerFile = 4
+    /// Files from this size use several connections. A partial copy of a smaller file has gaps
+    /// only in its last `windowBytes`, so do not lower this without care: an earlier version's
+    /// partial copies must still be continued correctly.
+    var splitFileBytes: UInt64 = 16 * 1024 * 1024
+    /// How far the connections copying one file may get ahead of its first unwritten byte. A
+    /// partial copy of a file of `splitFileBytes` or more has gaps only in its last stretch of
+    /// this size.
+    var splitWindowBytes: UInt64 = 16 * 1024 * 1024
+    /// After an extra connection could not be opened, how long to make do with fewer.
+    var extraConnectionRetry: TimeInterval = 30
 
     public init() {}
 }
@@ -91,6 +107,11 @@ public final class TransferJob: @unchecked Sendable {
     /// Files whose rename was requested. If the answer was lost, the file may be in place.
     private var renameRequested: Set<Int> = []
     private var partialFiles: Set<TransferPath> = []
+    /// Connections besides `connection`, for large files, by slot from 1.
+    private var extraConnections: [Int: SftpConnection] = [:]
+    private var openingExtra: [Int: Task<Void, Never>] = [:]
+    private var extraUnavailableUntil = Date.distantPast
+    private var isRunning = false
 
     /// `serverName` tells servers apart, so that a partial file is only continued from the
     /// server it came from.
@@ -116,8 +137,21 @@ public final class TransferJob: @unchecked Sendable {
 
     /// Runs the transfer. After it has thrown, calling it again continues where it stopped.
     public func run() async throws -> TransferSummary {
+        lock.withLock {
+            isRunning = true
+            extraUnavailableUntil = .distantPast
+        }
         defer {
-            lock.withLock { connection }?.close()
+            let (main, extra, opening) = lock.withLock {
+                isRunning = false
+                let found = (connection, Array(extraConnections.values), Array(openingExtra.values))
+                extraConnections = [:]
+                openingExtra = [:]
+                return found
+            }
+            opening.forEach { $0.cancel() }
+            main?.close()
+            extra.forEach { $0.close() }
         }
         if lock.withLock({ plan }) == nil {
             report(force: true) { $0.phase = .scanning }
@@ -175,8 +209,14 @@ public final class TransferJob: @unchecked Sendable {
     /// network changed. Returns nil when there is no open connection, true when it answered.
     @discardableResult
     public func checkConnection(within seconds: TimeInterval) async -> Bool? {
-        guard let current = lock.withLock({ connection }), current.isOpen else { return nil }
-        return await current.checkAlive(within: seconds)
+        let open = lock.withLock { ([connection].compactMap { $0 } + extraConnections.values).filter(\.isOpen) }
+        guard !open.isEmpty else { return nil }
+        return await withTaskGroup(of: Bool.self) { group in
+            for each in open { group.addTask { await each.checkAlive(within: seconds) } }
+            var all = true
+            for await answered in group where !answered { all = false }
+            return all
+        }
     }
 
     // MARK: - Connection
@@ -219,6 +259,7 @@ public final class TransferJob: @unchecked Sendable {
                     connection = opened
                     hasConnected = true
                 }
+                reportConnections()
                 return opened
             } catch let error as SftpError where error.isConnectionLost && wasConnected {
                 let delays = settings.reconnectDelays
@@ -228,6 +269,63 @@ public final class TransferJob: @unchecked Sendable {
                 report(force: true) { $0.phase = .reconnecting }
                 try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
+        }
+    }
+
+    // MARK: - Extra connections
+
+    private enum ExtraState { case open(SftpConnection), opening, unavailable, start }
+
+    /// The connection in `slot`, once it is open; nil when `done` turns true first, or when
+    /// extra connections cannot be opened at the moment.
+    private func extraConnection(_ slot: Int, until done: @Sendable () -> Bool) async -> SftpConnection? {
+        while !done(), !Task.isCancelled {
+            let state: ExtraState = lock.withLock {
+                if let found = extraConnections[slot], found.isOpen { return .open(found) }
+                if openingExtra[slot] != nil { return .opening }
+                if !isRunning || Date() < extraUnavailableUntil { return .unavailable }
+                return .start
+            }
+            switch state {
+            case .open(let found): return found
+            case .unavailable: return nil
+            case .opening: try? await Task.sleep(nanoseconds: 50_000_000)
+            case .start: startOpening(slot)
+            }
+        }
+        return nil
+    }
+
+    /// Opens in the background, so that a file that finishes first need not wait for it. The
+    /// connection is kept for the next large file.
+    private func startOpening(_ slot: Int) {
+        lock.withLock {
+            extraConnections[slot]?.close()
+            extraConnections[slot] = nil
+            openingExtra[slot] = Task {
+                do {
+                    let opened = try await self.connect()
+                    let keep = self.lock.withLock {
+                        self.openingExtra[slot] = nil
+                        if self.isRunning, !Task.isCancelled { self.extraConnections[slot] = opened }
+                        return self.isRunning && !Task.isCancelled
+                    }
+                    if keep { self.reportConnections() } else { opened.close() }
+                } catch {
+                    // The main connection carries on alone for a while; if the network is gone,
+                    // it notices that itself.
+                    self.lock.withLock {
+                        self.openingExtra[slot] = nil
+                        self.extraUnavailableUntil = Date().addingTimeInterval(self.settings.extraConnectionRetry)
+                    }
+                }
+            }
+        }
+    }
+
+    private func reportConnections() {
+        report(force: true) {
+            $0.connections = ([connection].compactMap { $0 } + extraConnections.values).filter(\.isOpen).count
         }
     }
 
@@ -425,9 +523,13 @@ public final class TransferJob: @unchecked Sendable {
 
         var start: UInt64 = 0
         if let leftover {
-            // The last stretch may have gaps, because writes can finish out of order.
-            if leftover.kind == .file, leftover.size <= info.size, leftover.size > settings.windowBytes {
-                start = leftover.size - settings.windowBytes
+            // The last stretch may have gaps, because writes can finish out of order, and for a
+            // large file on several connections.
+            let gaps = info.size >= settings.splitFileBytes
+                ? max(settings.windowBytes, settings.splitWindowBytes)
+                : settings.windowBytes
+            if leftover.kind == .file, leftover.size <= info.size, leftover.size > gaps {
+                start = leftover.size - gaps
             } else {
                 try await destination.remove(partial)
             }
@@ -439,7 +541,12 @@ public final class TransferJob: @unchecked Sendable {
             lock.withLock { _ = partialFiles.insert(partial) }
             let output = try await destination.openForWriting(partial, resuming: start > 0)
             setFileBytes(index, start)
-            try await copyBytes(index, from: input, to: output, start: start, size: info.size)
+            if info.size >= settings.splitFileBytes, settings.connectionsPerFile > 1 {
+                try await copySplit(index, source: file.source, partial: partial,
+                                    from: input, to: output, start: start, size: info.size)
+            } else {
+                try await copyBytes(index, from: input, to: output, start: start, size: info.size)
+            }
             // Not waited for before the rest: nothing else depends on it.
             async let inputClosed: Void? = try? input.close()
             // Some file systems have no permissions or times; the contents are complete anyway.
@@ -496,6 +603,102 @@ public final class TransferJob: @unchecked Sendable {
                 written += UInt64(write.count)
                 setFileBytes(index, written, moved: UInt64(write.count))
                 if requested < size { break }
+            }
+        }
+    }
+
+    /// Copies `start..<size` over the job's connection and up to `connectionsPerFile - 1` more.
+    /// The others join as soon as they are open; the copy does not wait for them.
+    private func copySplit(
+        _ index: Int, source: TransferPath, partial: TransferPath,
+        from input: any OpenFile, to output: any OpenFile, start: UInt64, size: UInt64
+    ) async throws {
+        let split = SplitCopy(start: start, size: size, piece: settings.chunkBytes, window: settings.splitWindowBytes)
+        let direction = direction
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { try await self.copyPieces(index, split, from: input, to: output) }
+            for slot in 1..<max(settings.connectionsPerFile, 1) {
+                group.addTask {
+                    do {
+                        guard let extra = await self.extraConnection(slot, until: { split.isComplete }) else { return }
+                        let server = RemoteFiles(extra)
+                        let mac = LocalFiles()
+                        let from: any WritableFileSide = direction == .upload ? mac : server
+                        let to: any WritableFileSide = direction == .upload ? server : mac
+                        let extraInput = try await from.openForReading(source)
+                        let extraOutput: any OpenFile
+                        do {
+                            // The partial copy exists already: the job's own connection made it.
+                            extraOutput = try await to.openForWriting(partial, resuming: true)
+                        } catch {
+                            try? await extraInput.close()
+                            throw error
+                        }
+                        do {
+                            try await self.copyPieces(index, split, from: extraInput, to: extraOutput)
+                        } catch {
+                            try? await extraInput.close()
+                            try? await extraOutput.close()
+                            throw error
+                        }
+                        try? await extraInput.close()
+                        try await extraOutput.close()
+                    } catch where split.isComplete {
+                        // Stopped because the others finished the file; nothing is missing.
+                    }
+                }
+            }
+            // Connections still opening are not waited for once the file is complete.
+            for try await _ in group where split.isComplete {
+                group.cancelAll()
+            }
+        }
+        guard split.isComplete else { throw Failure("Not all of the file was copied.") }
+    }
+
+    /// One connection's share of a split copy: pieces from `split`, up to a window in flight.
+    private func copyPieces(_ index: Int, _ split: SplitCopy, from input: any OpenFile, to output: any OpenFile) async throws {
+        var reads: [PendingRead] = []
+        var writes: [(write: PendingWrite, offset: UInt64)] = []
+        var inFlight: UInt64 = 0
+        var handedOut = false
+        while true {
+            try Task.checkCancellation()
+            var full = false
+            while !handedOut, inFlight < settings.windowBytes {
+                switch split.take() {
+                case .piece(let offset, let count):
+                    reads.append(input.read(at: offset, count: count))
+                    inFlight += UInt64(count)
+                case .wait:
+                    full = true
+                case .finished:
+                    handedOut = true
+                }
+                if full { break }
+            }
+            if reads.isEmpty, writes.isEmpty {
+                if handedOut { return }
+                // Others hold the first unwritten piece.
+                try await Task.sleep(nanoseconds: 5_000_000)
+                continue
+            }
+            if !reads.isEmpty {
+                let read = reads.removeFirst()
+                let bytes = try await read.wait()
+                guard !bytes.isEmpty else { throw Failure("The file became shorter while it was being copied.") }
+                if bytes.count < read.count {
+                    reads.insert(input.read(at: read.offset + UInt64(bytes.count), count: read.count - bytes.count), at: 0)
+                }
+                writes.append((output.write(bytes, at: read.offset), read.offset))
+            }
+            while let first = writes.first, reads.isEmpty || first.write.isReady() {
+                try await first.write.wait()
+                writes.removeFirst()
+                inFlight -= UInt64(first.write.count)
+                let done = split.wrote(at: first.offset, count: first.write.count)
+                setFileBytes(index, done, moved: UInt64(first.write.count))
+                if !reads.isEmpty { break }
             }
         }
     }

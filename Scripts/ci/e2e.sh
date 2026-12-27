@@ -7,12 +7,13 @@
 #   connect   Full VPN to ci-a1; traffic leaves from a1's address over a utun interface
 #   switch    change to ci-e2 by hand; the tunnel is kept and nothing leaves outside the VPN
 #   sshonly   connecting the SSH-only profile is refused and the VPN stays where it was
-#   files     20 MB to ci-a1 and back over SFTP, byte for byte
+#   files     20 MB to ci-a1 and back over SFTP, byte for byte; large enough to be copied over
+#             several connections at once
 #   lossy     10% loss and 100 ms delay on the line to a1 for 3 minutes: the VPN must stay on a1
 #   failover  the runner drops everything to a1:22; the app must move to ci-e2 within 75 s
 #             without traffic leaving outside the VPN, then go back to ci-a1 once unblocked
-#   speed     one download vs four at once through the tunnel, plain and with 150 ms added,
-#             and one SFTP download (information only: shows OpenSSH's 2 MB window limit)
+#   speed     one download vs four at once through the tunnel, and a 100 MB SFTP download and
+#             upload through the Files code, plain and with 150 ms added (information only)
 #   off       disconnect; traffic leaves from the runner's own address, no utun default route
 #
 # Faults are made on the runner (pf and dummynet), never on the VPSes.
@@ -46,6 +47,7 @@ egress_ip() { curl -s -m 4 https://1.1.1.1/cdn-cgi/trace | sed -n 's/^ip=//p'; }
 default_if() { route -n get 1.1.1.1 2>/dev/null | awk '/interface:/{print $2; exit}'; }
 ctl() { "$CTL" "$@"; }
 now() { date +%s; }
+clock() { python3 -c 'import time; print(time.time())'; }
 mbps() { awk -v b="$1" -v s="$2" 'BEGIN { if (s > 0) printf "%.1f", b / s / 1048576; else print "?" }'; }
 
 # --- Recorders ---------------------------------------------------------------------------------
@@ -204,7 +206,8 @@ test_files() {
     step "files: 20 MB to ci-a1 and back"
     local work="$OUT/files" name
     mkdir -p "$work/back"
-    name="e2e-$(now)-$RANDOM.bin"
+    # One name, replaced each run, so runs do not pile files up in the CI user's home on a1.
+    name="e2e-files.bin"
     head -c 20971520 /dev/urandom > "$work/$name"
     if ctl upload "$work/$name" --to '~' --profile ci-a1 --existing replace --wait 300 > /dev/null \
        && ctl download "~/$name" --to "$work/back" --profile ci-a1 --existing replace --wait 300 > /dev/null; then
@@ -334,6 +337,37 @@ speed_round() { # label
         info speed "$label: four at once $(mbps "$s" 1) MB/s in total"
     done
 }
+# A 100 MB SFTP download and upload through the app's Files code: bytes/second in speed.csv.
+sftp_round() { # label
+    local label="$1" work="$OUT/files" r t0 t1 s used
+    mkdir -p "$work"
+    rm -f "$work/100MB.bin"
+    r="$(rtt_ms 2>/dev/null || echo "?")"
+    t0="$(clock)"
+    if ctl download /srv/sshvpn-ci-speed/100MB.bin --to "$work" --profile ci-a1 --existing replace --wait 300 > /dev/null; then
+        t1="$(clock)"
+        s="$(awk -v b="$SPEED_BYTES" -v a="$t0" -v z="$t1" 'BEGIN { printf "%d", b / (z - a) }')"
+        echo "$label,sftp-down,1,$s,$r" >> "$OUT/speed.csv"
+        info speed "$label: SFTP download of 100 MB $(mbps "$s" 1) MB/s"
+    else
+        warn speed "$label: the SFTP download did not finish"
+        return
+    fi
+    # Replaces the same file in the CI user's home each run.
+    t0="$(clock)"
+    if ctl upload "$work/100MB.bin" --to '~' --profile ci-a1 --existing replace --wait 300 > /dev/null; then
+        t1="$(clock)"
+        s="$(awk -v b="$SPEED_BYTES" -v a="$t0" -v z="$t1" 'BEGIN { printf "%d", b / (z - a) }')"
+        echo "$label,sftp-up,1,$s,$r" >> "$OUT/speed.csv"
+        info speed "$label: SFTP upload of 100 MB $(mbps "$s" 1) MB/s"
+    else
+        warn speed "$label: the SFTP upload did not finish"
+    fi
+    used="$(ctl log 400 | sed -n 's/.*\[Files\] copying over \([0-9]*\) connections.*/\1/p' | tail -1)"
+    info speed "$label: the Files code used up to ${used:-1} connections"
+    rm -f "$work/100MB.bin"
+}
+
 test_speed() {
     step "speed: through the tunnel to ci-a1"
     connect_to ci-a1 "$A1_HOST" || { fail speed "could not connect to ci-a1"; return; }
@@ -342,6 +376,7 @@ test_speed() {
     probe="$(curl -s -o /dev/null --socks5-hostname "$SOCKS" -m 30 -r 0-1023 -w '%{http_code}' "$SPEED_URL")"
     [ "$probe" = "206" ] || [ "$probe" = "200" ] || { fail speed "the test file on a1 did not answer (HTTP ${probe:-nothing})"; return; }
     speed_round plain
+    sftp_round plain
     local base slow
     base="$(rtt_ms)"
     sudo dnctl pipe 2 config delay 150
@@ -349,21 +384,11 @@ test_speed() {
     slow="$(rtt_ms)"
     if [ "${slow:-0}" -ge $(( ${base:-0} + 120 )) ]; then
         speed_round "plus 150 ms"
+        sftp_round "plus 150 ms"
     else
         fail speed "the added delay did not take effect (round trip $base ms -> ${slow:-?} ms); see pf.txt"
     fi
     faults_off
-    local work="$OUT/files" t0 t1
-    mkdir -p "$work"
-    t0=$(now)
-    if ctl download /srv/sshvpn-ci-speed/100MB.bin --to "$work" --profile ci-a1 --existing replace --wait 300 > /dev/null; then
-        t1=$(now)
-        info speed "SFTP download of 100 MB: $(mbps "$SPEED_BYTES" $((t1 - t0))) MB/s"
-        echo "plain,sftp,1,$((SPEED_BYTES / (t1 - t0 > 0 ? t1 - t0 : 1))),?" >> "$OUT/speed.csv"
-    else
-        warn speed "the SFTP download did not finish"
-    fi
-    rm -f "$work/100MB.bin"
     pass speed "measured (see speed.csv)"
 }
 
