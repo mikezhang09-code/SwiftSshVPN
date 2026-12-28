@@ -29,3 +29,15 @@ goes faster. Uploads and downloads both use it, in the Files window and through 
 4. **App:** in the Files window, download a large file (100 MB or more) from VPS 1 and upload it
    back. Both should finish, and the log should show `[Files] copying over 4 connections`.
 5. **Upload** the run folder to `test_results/round27/` and say whether step 4 worked.
+
+## What the runner covers instead (2026-12-28)
+
+`swiftsshvpnctl upload` and `download` start the same `startTransfer` as the Files window, so the
+runner's full set tests the Files code without the window: the `bigfile` test copies 512 MB to
+a1 and back, kills one of the copy's SFTP connections at 30% each way, and checks that several
+connections were used, that the copy resumed rather than started over, and that the file came
+back identical. The tool's status now reports `bytesMoved` (bytes sent, counting any sent again)
+so the test can tell resuming from starting over.
+
+What stays for the Mac: the speed on the user's own network (step 3), and a look at the Files
+window itself (step 4).

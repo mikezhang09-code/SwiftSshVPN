@@ -20,6 +20,7 @@ VPSes, on every pull request, on `main` and by hand (Actions > VPN end-to-end > 
 | sshonly | the SSH-only profile is refused and the VPN stays put | always |
 | files | 20 MB to ci-a1 and back over SFTP, identical; large enough to go over several connections (Sprint 20) | always |
 | off | disconnect: runner's own address again, no utun default route left | always |
+| bigfile | 512 MB to ci-a1 and back, with one SFTP connection killed at 30% each way: several connections used, the copy reconnects and resumes (at most 64 MB sent again), identical (Sprint 20) | full |
 | lossy | 10% loss + 100 ms on the line to a1 for 3 min: stays on a1, no full reconnect | full |
 | failover | the runner drops all traffic to a1:22: on ci-e2 within 75 s, nothing outside the VPN, then back to ci-a1 | full |
 | speed | one download vs four at once through the tunnel, and a 100 MB SFTP download and upload, plain and with 150 ms added (information only) | full |
@@ -45,8 +46,8 @@ Both VPSes have a user `sshvpn-ci` (created 2026-12-27) with a locked password a
     restrict,port-forwarding,command="/usr/lib/openssh/sftp-server" ssh-ed25519 ... sshvpn-ci
 
 It can forward ports (the VPN) and use SFTP; it cannot run commands, get a terminal or use sudo.
-Runs keep two files in its home on a1, replaced each time: `e2e-files.bin` (20 MB) and
-`100MB.bin` (the speed test's upload). Until 2026-12-27 the files test used a new name each run;
+Runs keep three files in its home on a1, replaced each time: `e2e-files.bin` (20 MB),
+`e2e-big.bin` (512 MB, the bigfile test) and `100MB.bin` (the speed test's upload). Until 2026-12-27 the files test used a new name each run;
 the nine files that left were deleted.
 Anyone with the key could use the VPSes as a proxy and reach services that listen only on their
 loopback (on a1 that includes the speed-test file server). To revoke it at once, empty that file on both VPSes; to replace it, make a new key, put

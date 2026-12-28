@@ -57,6 +57,9 @@ public struct ControlTransfer: Codable, Equatable, Sendable {
     public var filesTotal: Int
     public var bytesDone: UInt64
     public var bytesTotal: UInt64
+    /// Bytes sent over the network, counting any sent again after a reconnect. Missing from
+    /// apps built before it was added.
+    public var bytesMoved: UInt64?
     /// Files a finished transfer could not copy.
     public var filesFailed: Int
     /// The result, or why it stopped.
@@ -69,6 +72,7 @@ public struct ControlTransfer: Codable, Equatable, Sendable {
         filesTotal: Int = 0,
         bytesDone: UInt64 = 0,
         bytesTotal: UInt64 = 0,
+        bytesMoved: UInt64? = nil,
         filesFailed: Int = 0,
         detail: String? = nil
     ) {
@@ -78,6 +82,7 @@ public struct ControlTransfer: Codable, Equatable, Sendable {
         self.filesTotal = filesTotal
         self.bytesDone = bytesDone
         self.bytesTotal = bytesTotal
+        self.bytesMoved = bytesMoved
         self.filesFailed = filesFailed
         self.detail = detail
     }

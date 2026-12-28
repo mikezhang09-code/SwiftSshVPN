@@ -33,6 +33,10 @@ public struct TransferSummary: Sendable, Equatable {
     public var copied = 0
     public var skipped = 0
     public var problems: [TransferProblem] = []
+    /// Bytes sent over the network, counting any sent again after a reconnect.
+    public var bytesMoved: UInt64 = 0
+    /// The size of the files copied, as planned.
+    public var bytesTotal: UInt64 = 0
 
     public init() {}
 }
@@ -192,6 +196,8 @@ public final class TransferJob: @unchecked Sendable {
             summary.copied = outcomes.filter { $0 == .copied }.count
             summary.skipped = plan?.skippedCount ?? 0
             summary.problems = problems
+            summary.bytesMoved = progress.bytesMoved
+            summary.bytesTotal = progress.bytesTotal
             return summary
         }
     }

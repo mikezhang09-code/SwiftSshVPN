@@ -13,7 +13,7 @@ on:
     inputs:
       tests:
         description: Tests to run
-        default: connect switch sshonly files lossy failover speed off
+        default: connect switch sshonly files bigfile lossy failover speed off
   schedule:
     - cron: "0 19 * * *"   # 03:00 in UTC+8
   push:
@@ -32,7 +32,7 @@ permissions:
 
 env:
   QUICK: connect switch sshonly files off
-  FULL: connect switch sshonly files lossy failover speed off
+  FULL: connect switch sshonly files bigfile lossy failover speed off
 
 jobs:
   e2e:
