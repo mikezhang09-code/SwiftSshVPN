@@ -29,9 +29,12 @@
 # Settings, as environment variables: VPS1_PROFILE (a1-ubuntu), VPS2_PROFILE (e2-ubuntu),
 # VPS1_SSH (user@host of VPS 1's profile), BIG_MB (500), SMALL_FILES (500), LOSSY_SECONDS (180),
 # SWITCH_SSID (join this Wi-Fi network by itself in the switch test, instead of asking you),
-# VPNCTL (the tool), OUT (the results folder).
+# VPNCTL (the tool), OUT (the results folder), UPLOAD_TO and UPLOAD_DIR (below).
 #
 # Everything goes into one folder, printed at the start and the end; upload it as a whole.
+# With UPLOAD_TO=<profile>, the script uploads it itself at the end, through the app's file
+# transfer, into UPLOAD_DIR on that VPS (default: the repository's test_results folder on
+# a1-ubuntu), for example:  UPLOAD_TO=a1-ubuntu Scripts/autotest.sh speed
 # Written for macOS's bash 3.2.
 
 set -u
@@ -43,6 +46,8 @@ VPS2="${VPS2_PROFILE:-e2-ubuntu}"
 BIG_MB="${BIG_MB:-500}"
 SMALL_FILES="${SMALL_FILES:-500}"
 LOSSY_SECONDS="${LOSSY_SECONDS:-180}"
+UPLOAD_TO="${UPLOAD_TO:-}"
+UPLOAD_DIR="${UPLOAD_DIR:-/home/ubuntu/Documents/SwiftSshVPN/test_results}"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 BASE="$HOME/swiftsshvpn-autotest"
 OUT="${OUT:-$BASE/run-$RUN_ID}"
@@ -1076,5 +1081,29 @@ case " $TESTS " in
 esac
 
 echo
-echo "Result: $PASS passed, $FAIL failed, $WARN warnings"
+echo "Result: $PASS passed, $FAIL failed, $WARN warnings" | tee -a "$OUT/summary.txt"
+
+if [ -n "$UPLOAD_TO" ]; then
+    step "Uploading the results to $UPLOAD_TO:$UPLOAD_DIR"
+    case " $TESTS " in
+        *" cli-off "*)
+            printf '\a'
+            echo ">>> Turn Allow command-line control back ON, then press Enter to upload (or type s and Enter to skip)."
+            read -r answer
+            [ "$answer" = s ] && UPLOAD_TO=""
+            ;;
+    esac
+fi
+if [ -n "$UPLOAD_TO" ]; then
+    # The recorders stop first, so the folder does not change while it is copied.
+    # shellcheck disable=SC2086
+    [ -n "$BG_PIDS" ] && kill $BG_PIDS 2>/dev/null
+    BG_PIDS=""
+    sleep 1
+    if "$CTL" upload "$OUT" --to "$UPLOAD_DIR" --profile "$UPLOAD_TO" --existing replace --wait 900 > "$TMPD/results-upload.txt" 2>&1; then
+        echo "Uploaded: $UPLOAD_TO:$UPLOAD_DIR/$(basename "$OUT")"
+        exit 0
+    fi
+    echo "The upload did not finish: $(head -1 "$TMPD/results-upload.txt")"
+fi
 echo "Upload this folder: $OUT"

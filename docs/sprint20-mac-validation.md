@@ -23,12 +23,13 @@ goes faster. Uploads and downloads both use it, in the Files window and through 
        git fetch && git switch sprint20/parallel-sftp && git pull
        ./build-app.sh && open build/SwiftSshVPN.app
 
-3. **Mac:** `caffeinate -dis Scripts/autotest.sh speed`. The SFTP line should now name the number
+3. **Mac:** `UPLOAD_TO=a1-ubuntu caffeinate -dis Scripts/autotest.sh speed`. The SFTP line should now name the number
    of connections and show a speed near the "four at once" figure (round 26: 4.8 MB/s on one
    connection against 11.6 MB/s for four).
 4. **App:** in the Files window, download a large file (100 MB or more) from VPS 1 and upload it
    back. Both should finish, and the log should show `[Files] copying over 4 connections`.
-5. **Upload** the run folder to `test_results/round27/` and say whether step 4 worked.
+5. The script uploads its run folder itself, through the app's file transfer, to
+   `test_results/run-<date>-<time>` on a1-ubuntu. Say whether step 4 worked.
 
 ## What the runner covers instead (2026-12-28)
 
