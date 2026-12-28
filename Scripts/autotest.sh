@@ -1,7 +1,7 @@
 #!/bin/bash
 # SwiftSshVPN: a Mac test round run by itself, through swiftsshvpnctl (round 21 onwards).
 #
-#   Scripts/autotest.sh                 all tests: lossy failover vpsswitch switch small cli-off
+#   Scripts/autotest.sh                 all tests: lossy failover vpsswitch sleep switch small cli-off
 #   Scripts/autotest.sh lossy small     only those, in that order
 #
 #   lossy     10% loss and 100 ms delay on the line to VPS 1 for 3 minutes, while downloading
@@ -11,6 +11,9 @@
 #   netfail   ssh blocked on VPS 1, then you switch network (round 21b): the app must move to
 #             VPS 2 within 65 s of the switch. Not part of "all"; ask for it by name.
 #   vpsswitch four changes of VPS through swiftsshvpnctl: no traffic may leave outside the VPN
+#   sleep     the Mac goes to sleep and wakes by itself SLEEP_SECONDS (60) later: the VPN must be
+#             back on VPS 1 within 60 s of the wake, with no traffic outside it. The lid must
+#             be open, and the run not under caffeinate -s (caffeinate -di is fine)
 #   switch    a 500 MB upload while you switch the Mac to the other iPhone's hotspot: it must go
 #             on soon after, and arrive intact
 #   small     500 small files up to VPS 1 and back
@@ -28,8 +31,11 @@
 # on; ssh to VPS 1 by key, with sudo there without a password; sudo on this Mac (asked once).
 # Settings, as environment variables: VPS1_PROFILE (a1-ubuntu), VPS2_PROFILE (e2-ubuntu),
 # VPS1_SSH (user@host of VPS 1's profile), BIG_MB (500), SMALL_FILES (500), LOSSY_SECONDS (180),
-# SWITCH_SSID (join this Wi-Fi network by itself in the switch test, instead of asking you),
-# VPNCTL (the tool), OUT (the results folder), UPLOAD_TO and UPLOAD_DIR (below).
+# SWITCH_SSID (join this Wi-Fi network by itself in the switch and netfail tests, instead of
+# asking you), START_SSID (join it before those tests and go back to it after them),
+# SLEEP_SECONDS (60), VPNCTL (the tool), OUT (the results folder), UPLOAD_TO and UPLOAD_DIR
+# (below). They can also be kept in ~/.config/swiftsshvpn/autotest.conf (see
+# Scripts/autotest.conf.example); one set on the command line wins.
 #
 # Everything goes into one folder, printed at the start and the end; upload it as a whole.
 # With UPLOAD_TO=<profile>, the script uploads it itself at the end, through the app's file
@@ -40,12 +46,15 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=autotest-config.sh
+. "$ROOT/Scripts/autotest-config.sh"
 CTL="${VPNCTL:-$ROOT/build/SwiftSshVPN.app/Contents/Resources/swiftsshvpnctl}"
 VPS1="${VPS1_PROFILE:-a1-ubuntu}"
 VPS2="${VPS2_PROFILE:-e2-ubuntu}"
 BIG_MB="${BIG_MB:-500}"
 SMALL_FILES="${SMALL_FILES:-500}"
 LOSSY_SECONDS="${LOSSY_SECONDS:-180}"
+SLEEP_SECONDS="${SLEEP_SECONDS:-60}"
 UPLOAD_TO="${UPLOAD_TO:-}"
 UPLOAD_DIR="${UPLOAD_DIR:-/home/ubuntu/Documents/SwiftSshVPN/test_results}"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
@@ -59,11 +68,11 @@ TRACE_URL="https://1.1.1.1/cdn-cgi/trace"
 DOWNLOAD_URL="${DOWNLOAD_URL:-https://sin-speed.hetzner.com/1GB.bin}"
 
 TESTS="$*"
-[ -n "$TESTS" ] || TESTS="lossy failover vpsswitch switch small cli-off"
+[ -n "$TESTS" ] || TESTS="lossy failover vpsswitch sleep switch small cli-off"
 for t in $TESTS; do
     case "$t" in
-        lossy|failover|netfail|vpsswitch|switch|small|cli-off|soak|speed) ;;
-        *) echo "Unknown test: $t (tests: lossy failover netfail vpsswitch switch small cli-off soak speed)"; exit 2 ;;
+        lossy|failover|netfail|vpsswitch|sleep|switch|small|cli-off|soak|speed) ;;
+        *) echo "Unknown test: $t (tests: lossy failover netfail vpsswitch sleep switch small cli-off soak speed)"; exit 2 ;;
     esac
 done
 
@@ -294,13 +303,17 @@ case " $TESTS " in
             || die "need ssh to $VPS1_SSH by key, and sudo there without a password. Test with: ssh $VPS1_SSH sudo -n true"
         ;;
 esac
+NEED_SUDO=""
+case " $TESTS " in *" lossy "*|*" sleep "*) NEED_SUDO=1 ;; esac
+# Reading and joining Wi-Fi networks by name needs root on newer macOS.
 case " $TESTS " in
-    *" lossy "*)
-        step "sudo on this Mac (for the lossy line); enter your password if asked"
-        sudo -v || die "sudo is needed."
-        ( while :; do sudo -n true 2>/dev/null; sleep 50; done ) & BG_PIDS="$BG_PIDS $!"
-        ;;
+    *" switch "*|*" netfail "*) [ -n "${START_SSID:-}${SWITCH_SSID:-}" ] && NEED_SUDO=1 ;;
 esac
+if [ -n "$NEED_SUDO" ]; then
+    step "sudo on this Mac (for the lossy line, the wake and Wi-Fi changes); enter your password if asked"
+    sudo -v || die "sudo is needed."
+    ( while :; do sudo -n true 2>/dev/null; sleep 50; done ) & BG_PIDS="$BG_PIDS $!"
+fi
 
 step "The Mac's own public address, with the VPN off for a moment"
 "$CTL" disconnect --wait 30 > /dev/null 2>&1
@@ -497,6 +510,61 @@ test_vpsswitch() {
     else warn vpsswitch "a change took $worst s"; fi
 }
 
+# --- Test: sleep and wake ----------------------------------------------------------------------
+
+test_sleep() {
+    step "Test sleep: the Mac sleeps, and wakes by itself about $SLEEP_SECONDS s later"
+    connect_to "$VPS1" || { fail sleep "could not connect to $VPS1"; return; }
+    if ! sudo -n pmset relative wake "$SLEEP_SECONDS" > "$TMPD/pmset.txt" 2>&1; then
+        fail sleep "could not set the wake: $(head -1 "$TMPD/pmset.txt")"; return
+    fi
+    local mark t0 t prev t_wake=0 asleep=0 t_back=0 ip leaks
+    mark="$(log_mark)"
+    t0="$(date +%s)"
+    event "going to sleep"
+    pmset sleepnow > /dev/null 2>&1
+    # The script stops while the Mac sleeps; a jump in the clock shows the wake.
+    prev="$t0"
+    while [ $(( $(date +%s) - t0 )) -lt $((SLEEP_SECONDS + 120)) ]; do
+        sleep 1
+        t="$(date +%s)"
+        if [ $((t - prev)) -ge 15 ]; then asleep=$((t - prev)); t_wake="$t"; break; fi
+        prev="$t"
+    done
+    if [ "$t_wake" = 0 ]; then
+        fail sleep "the Mac did not go to sleep (lid closed, or held awake by caffeinate -s or another app?)"
+        return
+    fi
+    # Turns the display on, as a wake by hand would.
+    caffeinate -u -t 3 > /dev/null 2>&1 &
+    event "woke after $asleep s asleep"
+    while [ $(( $(date +%s) - t_wake )) -lt 180 ]; do
+        if "$CTL" status 2>/dev/null | grep -q "^state: connected" \
+           && "$CTL" status 2>/dev/null | grep -qx "profile: $VPS1"; then
+            ip="$(egress_now)"
+            case " $ALLOWED_IPS " in *" $ip "*) [ -n "$ip" ] && { t_back="$(date +%s)"; break; } ;; esac
+        fi
+        sleep 1
+    done
+    if [ "$t_back" = 0 ]; then
+        fail sleep "the VPN was not back on $VPS1 within 180 s of the wake"
+    else
+        event "back on $VPS1"
+        local took=$((t_back - t_wake))
+        if [ "$took" -le 60 ]; then pass sleep "back on $VPS1 $took s after the wake"
+        else warn sleep "back on $VPS1 only $took s after the wake"; fi
+    fi
+    sleep 3
+    leaks="$(leaks_between "$t_wake" "$(( ${t_back:-0} > 0 ? t_back + 10 : t_wake + 180 ))")"
+    if [ -z "$leaks" ]; then pass sleep "no traffic left outside the VPN after the wake"
+    else fail sleep "traffic left outside the VPN after the wake: $(echo "$leaks" | head -3 | tr '\n' ';')"; fi
+    if tail -n +"$mark" "$OUT/app.log" | grep -q "full reconnect"; then
+        info sleep "the app made a full reconnect after the wake"
+    else
+        info sleep "the app kept its SSH connections through the sleep"
+    fi
+}
+
 # --- Test: VPS 1 unreachable after a network switch (round 21b) --------------------------------
 
 test_netfail() {
@@ -609,18 +677,107 @@ wait_for_transfer() {
 # The time the switch was asked for is in SWITCH_ASKED, when it was done in SWITCH_DONE.
 SWITCH_ASKED=0
 SWITCH_DONE=0
+wifi_device() { networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/ { getline; print $2; exit }'; }
+# The Wi-Fi network joined now; empty if macOS will not say. Newer macOS hides the name
+# from networksetup and ipconfig; wdutil still gives it to root (sudo is kept alive).
+current_ssid() {
+    local dev name
+    dev="$(wifi_device)"
+    name="$(networksetup -getairportnetwork "$dev" 2>/dev/null | sed -n 's/^Current Wi-Fi Network: //p')"
+    [ -n "$name" ] || name="$(ipconfig getsummary "$dev" 2>/dev/null | awk -F ' SSID : ' '/ SSID : / { print $2; exit }')"
+    case "$name" in *redacted*) name="" ;; esac
+    [ -n "$name" ] || name="$(sudo -n wdutil info 2>/dev/null | awk -F ': ' '/^ *SSID *:/ { print $2; exit }')"
+    case "$name" in *redacted*) name="" ;; esac
+    echo "$name"
+}
+# Joins a Wi-Fi network; prints why not and fails if it could not. $2 is its password, if
+# the settings give one. Without one, newer macOS often refuses even a saved network, so it
+# tries again as root, which can read the saved password.
+join_wifi() {
+    local dev answer
+    dev="$(wifi_device)"
+    if [ -n "${2:-}" ]; then
+        answer="$(networksetup -setairportnetwork "$dev" "$1" "$2" 2>&1)"
+    else
+        answer="$(networksetup -setairportnetwork "$dev" "$1" 2>&1)"
+        [ -z "$answer" ] || answer="$(sudo -n networksetup -setairportnetwork "$dev" "$1" 2>&1)"
+    fi
+    if [ -z "$answer" ]; then
+        # networksetup can say nothing and still not join; check where it can be seen.
+        local now i
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            now="$(current_ssid)"
+            [ -z "$now" ] || [ "$now" = "$1" ] && return 0
+            sleep 1
+        done
+        echo "still on $now"
+        return 1
+    fi
+    echo "$answer"
+    return 1
+}
+# After a Wi-Fi change, or a failed try (which drops Wi-Fi for a moment too): wait until VPS 1's
+# ssh port answers directly twice in a row, so the new address has settled. Rounds 28 and 28b:
+# an upload started 2 to 7 s after a failed join stopped at once with "Can't assign requested
+# address".
+settle_network() {
+    local i ok=0
+    for i in $(seq 1 30); do
+        if nc -z -G 3 "$VPS1_ADDR" "$VPS1_PORT" > /dev/null 2>&1; then
+            ok=$((ok + 1)); [ "$ok" -ge 2 ] && return 0
+        else
+            ok=0
+        fi
+        sleep 2
+    done
+    return 1
+}
+no_join_hint() {
+    echo "   macOS needs the network's password to join it from a script: set START_WIFI_PASSWORD and"
+    echo "   SWITCH_WIFI_PASSWORD in ~/.config/swiftsshvpn/autotest.conf (then chmod 600 it)."
+}
+
+# Before a switch test: be on START_SSID, if it is set.
+to_start_network() {
+    [ -n "${START_SSID:-}" ] || return 0
+    local now
+    now="$(current_ssid)"
+    [ "$now" = "$START_SSID" ] && return 0
+    step "Joining $START_SSID, the network the switch tests start on (now on ${now:-a network macOS will not name})"
+    if join_wifi "$START_SSID" "${START_WIFI_PASSWORD:-}" > "$TMPD/join.txt"; then
+        event "joined $START_SSID"
+        "$CTL" wait connected --timeout 120 > /dev/null 2>&1
+    else
+        warn setup "could not join $START_SSID: $(head -1 "$TMPD/join.txt")"
+        [ -n "${START_WIFI_PASSWORD:-}" ] || no_join_hint
+    fi
+    settle_network
+}
+# After a switch test: back to START_SSID, if it is set, and wait for the VPN.
+back_to_start_network() {
+    [ -n "${START_SSID:-}" ] && [ -n "${SWITCH_SSID:-}" ] || return 0
+    step "Back to $START_SSID"
+    if join_wifi "$START_SSID" "${START_WIFI_PASSWORD:-}" > "$TMPD/join.txt"; then
+        event "joined $START_SSID again"
+        "$CTL" wait connected --timeout 120 > /dev/null 2>&1 || echo "   The VPN was not connected within 120 s; the next test connects again"
+    else
+        warn setup "could not go back to $START_SSID: $(head -1 "$TMPD/join.txt")"
+        [ -n "${START_WIFI_PASSWORD:-}" ] || no_join_hint
+    fi
+    settle_network
+    "$CTL" wait connected --timeout 60 > /dev/null 2>&1
+}
+
 switch_network() {
     SWITCH_ASKED="$(date +%s)"
     if [ -n "${SWITCH_SSID:-}" ]; then
-        local device answer
-        device="$(networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/ { getline; print $2; exit }')"
-        answer="$(networksetup -setairportnetwork "$device" "$SWITCH_SSID" 2>&1)"
-        if [ -z "$answer" ]; then
+        if join_wifi "$SWITCH_SSID" "${SWITCH_WIFI_PASSWORD:-}" > "$TMPD/join.txt"; then
             SWITCH_DONE="$(date +%s)"
             event "joined $SWITCH_SSID"
             return
         fi
-        echo "   Could not join $SWITCH_SSID by itself: $answer"
+        echo "   Could not join $SWITCH_SSID by itself: $(head -1 "$TMPD/join.txt")"
+        [ -n "${SWITCH_WIFI_PASSWORD:-}" ] || no_join_hint
     fi
     printf '\a'
     (say "Switch now" 2>/dev/null &)
@@ -1043,11 +1200,12 @@ for t in $TESTS; do
     case "$t" in
         lossy) test_lossy ;;
         failover) test_failover ;;
-        switch) test_switch ;;
+        switch) to_start_network; test_switch; back_to_start_network ;;
         small) test_small ;;
         soak) test_soak ;;
-        netfail) test_netfail ;;
+        netfail) to_start_network; test_netfail; back_to_start_network ;;
         vpsswitch) test_vpsswitch ;;
+        sleep) test_sleep ;;
         speed) test_speed ;;
     esac
 done
@@ -1100,10 +1258,19 @@ if [ -n "$UPLOAD_TO" ]; then
     [ -n "$BG_PIDS" ] && kill $BG_PIDS 2>/dev/null
     BG_PIDS=""
     sleep 1
-    if "$CTL" upload "$OUT" --to "$UPLOAD_DIR" --profile "$UPLOAD_TO" --existing replace --wait 900 > "$TMPD/results-upload.txt" 2>&1; then
-        echo "Uploaded: $UPLOAD_TO:$UPLOAD_DIR/$(basename "$OUT")"
-        exit 0
-    fi
-    echo "The upload did not finish: $(head -1 "$TMPD/results-upload.txt")"
+    # Three tries: a network change just before can stop the first one at once.
+    for try in 1 2 3; do
+        if "$CTL" upload "$OUT" --to "$UPLOAD_DIR" --profile "$UPLOAD_TO" --existing replace --wait 900 > "$TMPD/results-upload.txt" 2>&1; then
+            echo "Uploaded: $UPLOAD_TO:$UPLOAD_DIR/$(basename "$OUT")"
+            exit 0
+        fi
+        [ "$try" = 3 ] && break
+        echo "   try $try did not finish: $(grep '^Gave up\|^Still not' "$TMPD/results-upload.txt" | tail -1); trying again in 10 s"
+        sleep 10
+        settle_network
+    done
+    echo "The upload did not finish:"
+    grep -v '^Started; follow it' "$TMPD/results-upload.txt" | tail -8 | sed 's/^/   /'
+    cp "$TMPD/results-upload.txt" "$OUT/results-upload.txt" 2>/dev/null
 fi
 echo "Upload this folder: $OUT"

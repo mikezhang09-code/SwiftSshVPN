@@ -1,0 +1,32 @@
+# Settings for Scripts/autotest.sh and Scripts/mac-round.sh. Copy to
+#   ~/.config/swiftsshvpn/autotest.conf
+# and fill in what applies; leave out or comment out the rest. NAME=value, one per line.
+# A variable set on the command line wins over this file for that run.
+
+# The Wi-Fi network the tests start on and return to after a network switch, and the one
+# they switch to (switch and netfail tests). Both must be saved on this Mac, so it can join
+# them without asking for a password; an iPhone hotspot must be switched on. Leave
+# SWITCH_SSID out to be asked to switch by hand instead.
+#START_SSID=My home Wi-Fi
+#SWITCH_SSID=My iPhone
+# If macOS will not join a saved network by name ("Failed to join network"), give its
+# password here. This file then holds passwords: keep it to yourself with
+#   chmod 600 ~/.config/swiftsshvpn/autotest.conf
+#START_WIFI_PASSWORD=
+#SWITCH_WIFI_PASSWORD=
+
+# Upload each run's results through the app's file transfer to this profile's VPS.
+#UPLOAD_TO=a1-ubuntu
+#UPLOAD_DIR=/home/ubuntu/Documents/SwiftSshVPN/test_results
+
+# Profiles used as VPS 1 and VPS 2, and ssh to VPS 1 (user@host) for the tests that need it.
+#VPS1_PROFILE=a1-ubuntu
+#VPS2_PROFILE=e2-ubuntu
+#VPS1_SSH=ubuntu@168.138.193.187
+
+# How long the sleep test keeps the Mac asleep, in seconds.
+#SLEEP_SECONDS=60
+
+# mac-round.sh: the branch to test, and the tests to run when none are named.
+#ROUND_BRANCH=main
+#ROUND_TESTS=lossy failover vpsswitch sleep switch small
