@@ -716,6 +716,27 @@ join_wifi() {
     echo "$answer"
     return 1
 }
+# After a Wi-Fi change, or a failed try (which drops Wi-Fi for a moment too): wait until VPS 1's
+# ssh port answers directly twice in a row, so the new address has settled. Rounds 28 and 28b:
+# an upload started 2 to 7 s after a failed join stopped at once with "Can't assign requested
+# address".
+settle_network() {
+    local i ok=0
+    for i in $(seq 1 30); do
+        if nc -z -G 3 "$VPS1_ADDR" "$VPS1_PORT" > /dev/null 2>&1; then
+            ok=$((ok + 1)); [ "$ok" -ge 2 ] && return 0
+        else
+            ok=0
+        fi
+        sleep 2
+    done
+    return 1
+}
+no_join_hint() {
+    echo "   macOS needs the network's password to join it from a script: set START_WIFI_PASSWORD and"
+    echo "   SWITCH_WIFI_PASSWORD in ~/.config/swiftsshvpn/autotest.conf (then chmod 600 it)."
+}
+
 # Before a switch test: be on START_SSID, if it is set.
 to_start_network() {
     [ -n "${START_SSID:-}" ] || return 0
@@ -728,7 +749,9 @@ to_start_network() {
         "$CTL" wait connected --timeout 120 > /dev/null 2>&1
     else
         warn setup "could not join $START_SSID: $(head -1 "$TMPD/join.txt")"
+        [ -n "${START_WIFI_PASSWORD:-}" ] || no_join_hint
     fi
+    settle_network
 }
 # After a switch test: back to START_SSID, if it is set, and wait for the VPN.
 back_to_start_network() {
@@ -739,7 +762,10 @@ back_to_start_network() {
         "$CTL" wait connected --timeout 120 > /dev/null 2>&1 || echo "   The VPN was not connected within 120 s; the next test connects again"
     else
         warn setup "could not go back to $START_SSID: $(head -1 "$TMPD/join.txt")"
+        [ -n "${START_WIFI_PASSWORD:-}" ] || no_join_hint
     fi
+    settle_network
+    "$CTL" wait connected --timeout 60 > /dev/null 2>&1
 }
 
 switch_network() {
@@ -751,6 +777,7 @@ switch_network() {
             return
         fi
         echo "   Could not join $SWITCH_SSID by itself: $(head -1 "$TMPD/join.txt")"
+        [ -n "${SWITCH_WIFI_PASSWORD:-}" ] || no_join_hint
     fi
     printf '\a'
     (say "Switch now" 2>/dev/null &)
@@ -1231,10 +1258,17 @@ if [ -n "$UPLOAD_TO" ]; then
     [ -n "$BG_PIDS" ] && kill $BG_PIDS 2>/dev/null
     BG_PIDS=""
     sleep 1
-    if "$CTL" upload "$OUT" --to "$UPLOAD_DIR" --profile "$UPLOAD_TO" --existing replace --wait 900 > "$TMPD/results-upload.txt" 2>&1; then
-        echo "Uploaded: $UPLOAD_TO:$UPLOAD_DIR/$(basename "$OUT")"
-        exit 0
-    fi
+    # Three tries: a network change just before can stop the first one at once.
+    for try in 1 2 3; do
+        if "$CTL" upload "$OUT" --to "$UPLOAD_DIR" --profile "$UPLOAD_TO" --existing replace --wait 900 > "$TMPD/results-upload.txt" 2>&1; then
+            echo "Uploaded: $UPLOAD_TO:$UPLOAD_DIR/$(basename "$OUT")"
+            exit 0
+        fi
+        [ "$try" = 3 ] && break
+        echo "   try $try did not finish: $(grep '^Gave up\|^Still not' "$TMPD/results-upload.txt" | tail -1); trying again in 10 s"
+        sleep 10
+        settle_network
+    done
     echo "The upload did not finish:"
     grep -v '^Started; follow it' "$TMPD/results-upload.txt" | tail -8 | sed 's/^/   /'
     cp "$TMPD/results-upload.txt" "$OUT/results-upload.txt" 2>/dev/null
