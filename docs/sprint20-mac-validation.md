@@ -57,3 +57,13 @@ window itself (step 4).
 The download took 14 s: all four connections were in after 4 s, then 10 s of copying at about
 10 MB/s, the network's own speed that evening. The user reported that a large download and
 upload in the Files window both finished.
+
+## A race fixed after round 27 (2026-12-28, `dd50d42`)
+
+CI failed once on `f6da081` with `CancellationError` from a large-file test. Cause: when an
+extra connection wrote a file's last piece while the job's own connection was waiting for its
+turn, the waiting connection was cancelled and its error stopped the job, though the file was
+complete. The job's own connection now ends quietly once the file is complete, as the extra
+connections already did. `testASplitCopyFinishedByTheOtherConnectionsSucceeds` reproduced it
+(failed on `bd237e4`, before the fix) and passes with it. Round 27 ran on `1ee6fc4`, which
+still had the race; it is rare and did not show there.
