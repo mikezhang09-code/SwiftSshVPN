@@ -655,7 +655,14 @@ public final class TransferJob: @unchecked Sendable {
         let split = SplitCopy(start: start, size: size, piece: settings.chunkBytes, window: settings.splitWindowBytes)
         let direction = direction
         try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { try await self.copyPieces(index, split, from: input, to: output) }
+            group.addTask {
+                do {
+                    try await self.copyPieces(index, split, from: input, to: output)
+                } catch where split.isComplete {
+                    // Cancelled while waiting for its turn, after the others wrote the last piece.
+                    // Once the file is complete this connection holds nothing unwritten.
+                }
+            }
             for slot in 1..<max(settings.connectionsPerFile, 1) {
                 group.addTask {
                     do {
