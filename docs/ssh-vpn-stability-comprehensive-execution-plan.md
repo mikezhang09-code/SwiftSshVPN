@@ -1084,6 +1084,13 @@ than 16 MB past the first unwritten byte, so an interrupted copy still continues
 stopped. Uploads use it too. Profiles with a security key keep one connection (each login would
 need a touch). Steps: `docs/sprint20-mac-validation.md`.
 
+### Sprint 21: Mac test rounds in one command (in progress, PR pending)
+
+Scripts only: a settings file for the Mac tests (Wi-Fi names, upload target, profiles), the
+switch tests going back to the start network by themselves, a `sleep` test (sleep and wake by
+`pmset`, VPN back within 60 s, no leak), and `Scripts/mac-round.sh` (update, rebuild only when
+needed, run, upload). Steps: `docs/sprint21-mac-validation.md`.
+
 ## Review evidence and limitations
 
 Reviewed history through `c8f67a6`, including:
