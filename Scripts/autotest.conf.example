@@ -9,6 +9,11 @@
 # SWITCH_SSID out to be asked to switch by hand instead.
 #START_SSID=My home Wi-Fi
 #SWITCH_SSID=My iPhone
+# If macOS will not join a saved network by name ("Failed to join network"), give its
+# password here. This file then holds passwords: keep it to yourself with
+#   chmod 600 ~/.config/swiftsshvpn/autotest.conf
+#START_WIFI_PASSWORD=
+#SWITCH_WIFI_PASSWORD=
 
 # Upload each run's results through the app's file transfer to this profile's VPS.
 #UPLOAD_TO=a1-ubuntu

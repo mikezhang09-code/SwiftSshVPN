@@ -303,13 +303,17 @@ case " $TESTS " in
             || die "need ssh to $VPS1_SSH by key, and sudo there without a password. Test with: ssh $VPS1_SSH sudo -n true"
         ;;
 esac
+NEED_SUDO=""
+case " $TESTS " in *" lossy "*|*" sleep "*) NEED_SUDO=1 ;; esac
+# Reading and joining Wi-Fi networks by name needs root on newer macOS.
 case " $TESTS " in
-    *" lossy "*|*" sleep "*)
-        step "sudo on this Mac (for the lossy line and the wake); enter your password if asked"
-        sudo -v || die "sudo is needed."
-        ( while :; do sudo -n true 2>/dev/null; sleep 50; done ) & BG_PIDS="$BG_PIDS $!"
-        ;;
+    *" switch "*|*" netfail "*) [ -n "${START_SSID:-}${SWITCH_SSID:-}" ] && NEED_SUDO=1 ;;
 esac
+if [ -n "$NEED_SUDO" ]; then
+    step "sudo on this Mac (for the lossy line, the wake and Wi-Fi changes); enter your password if asked"
+    sudo -v || die "sudo is needed."
+    ( while :; do sudo -n true 2>/dev/null; sleep 50; done ) & BG_PIDS="$BG_PIDS $!"
+fi
 
 step "The Mac's own public address, with the VPN off for a moment"
 "$CTL" disconnect --wait 30 > /dev/null 2>&1
@@ -674,22 +678,52 @@ wait_for_transfer() {
 SWITCH_ASKED=0
 SWITCH_DONE=0
 wifi_device() { networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/ { getline; print $2; exit }'; }
-# The Wi-Fi network joined now; empty where macOS hides it.
-current_ssid() { networksetup -getairportnetwork "$(wifi_device)" 2>/dev/null | sed -n 's/^Current Wi-Fi Network: //p'; }
-# Joins a saved Wi-Fi network; prints why not and fails if it could not.
+# The Wi-Fi network joined now; empty if macOS will not say. Newer macOS hides the name
+# from networksetup and ipconfig; wdutil still gives it to root (sudo is kept alive).
+current_ssid() {
+    local dev name
+    dev="$(wifi_device)"
+    name="$(networksetup -getairportnetwork "$dev" 2>/dev/null | sed -n 's/^Current Wi-Fi Network: //p')"
+    [ -n "$name" ] || name="$(ipconfig getsummary "$dev" 2>/dev/null | awk -F ' SSID : ' '/ SSID : / { print $2; exit }')"
+    case "$name" in *redacted*) name="" ;; esac
+    [ -n "$name" ] || name="$(sudo -n wdutil info 2>/dev/null | awk -F ': ' '/^ *SSID *:/ { print $2; exit }')"
+    case "$name" in *redacted*) name="" ;; esac
+    echo "$name"
+}
+# Joins a Wi-Fi network; prints why not and fails if it could not. $2 is its password, if
+# the settings give one. Without one, newer macOS often refuses even a saved network, so it
+# tries again as root, which can read the saved password.
 join_wifi() {
-    local answer
-    answer="$(networksetup -setairportnetwork "$(wifi_device)" "$1" 2>&1)"
-    [ -z "$answer" ] && return 0
+    local dev answer
+    dev="$(wifi_device)"
+    if [ -n "${2:-}" ]; then
+        answer="$(networksetup -setairportnetwork "$dev" "$1" "$2" 2>&1)"
+    else
+        answer="$(networksetup -setairportnetwork "$dev" "$1" 2>&1)"
+        [ -z "$answer" ] || answer="$(sudo -n networksetup -setairportnetwork "$dev" "$1" 2>&1)"
+    fi
+    if [ -z "$answer" ]; then
+        # networksetup can say nothing and still not join; check where it can be seen.
+        local now i
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            now="$(current_ssid)"
+            [ -z "$now" ] || [ "$now" = "$1" ] && return 0
+            sleep 1
+        done
+        echo "still on $now"
+        return 1
+    fi
     echo "$answer"
     return 1
 }
 # Before a switch test: be on START_SSID, if it is set.
 to_start_network() {
     [ -n "${START_SSID:-}" ] || return 0
-    [ "$(current_ssid)" = "$START_SSID" ] && return 0
-    step "Joining $START_SSID, the network the switch tests start on"
-    if join_wifi "$START_SSID" > "$TMPD/join.txt"; then
+    local now
+    now="$(current_ssid)"
+    [ "$now" = "$START_SSID" ] && return 0
+    step "Joining $START_SSID, the network the switch tests start on (now on ${now:-a network macOS will not name})"
+    if join_wifi "$START_SSID" "${START_WIFI_PASSWORD:-}" > "$TMPD/join.txt"; then
         event "joined $START_SSID"
         "$CTL" wait connected --timeout 120 > /dev/null 2>&1
     else
@@ -700,7 +734,7 @@ to_start_network() {
 back_to_start_network() {
     [ -n "${START_SSID:-}" ] && [ -n "${SWITCH_SSID:-}" ] || return 0
     step "Back to $START_SSID"
-    if join_wifi "$START_SSID" > "$TMPD/join.txt"; then
+    if join_wifi "$START_SSID" "${START_WIFI_PASSWORD:-}" > "$TMPD/join.txt"; then
         event "joined $START_SSID again"
         "$CTL" wait connected --timeout 120 > /dev/null 2>&1 || echo "   The VPN was not connected within 120 s; the next test connects again"
     else
@@ -711,7 +745,7 @@ back_to_start_network() {
 switch_network() {
     SWITCH_ASKED="$(date +%s)"
     if [ -n "${SWITCH_SSID:-}" ]; then
-        if join_wifi "$SWITCH_SSID" > "$TMPD/join.txt"; then
+        if join_wifi "$SWITCH_SSID" "${SWITCH_WIFI_PASSWORD:-}" > "$TMPD/join.txt"; then
             SWITCH_DONE="$(date +%s)"
             event "joined $SWITCH_SSID"
             return
@@ -1201,6 +1235,8 @@ if [ -n "$UPLOAD_TO" ]; then
         echo "Uploaded: $UPLOAD_TO:$UPLOAD_DIR/$(basename "$OUT")"
         exit 0
     fi
-    echo "The upload did not finish: $(head -1 "$TMPD/results-upload.txt")"
+    echo "The upload did not finish:"
+    grep -v '^Started; follow it' "$TMPD/results-upload.txt" | tail -8 | sed 's/^/   /'
+    cp "$TMPD/results-upload.txt" "$OUT/results-upload.txt" 2>/dev/null
 fi
 echo "Upload this folder: $OUT"
