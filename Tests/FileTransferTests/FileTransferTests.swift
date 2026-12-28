@@ -539,15 +539,18 @@ final class FileTransferTests: XCTestCase {
         // cancelled. That must not fail the copy.
         var settings = Self.splitSettings()
         settings.splitWindowBytes = 32 * 1024
-        let data = Self.pattern(1_200_000)
+        let data = Self.pattern(3_000_000)
         for direction in [TransferDirection.upload, .download] {
             let (from, to) = direction == .upload ? (mac!, server!) : (server!, mac!)
             for round in 1...8 {
                 try write(data, from, "big")
+                let most = Box(0)
+                // Slowed so the extra connections join before the file is done.
                 let summary = try await job(direction, ["big"], settings: settings, connect: {
-                    try await FaultyProxy.connect(Self.sftpServer!, .nothing)
-                }).run()
+                    try await FaultyProxy.connect(Self.sftpServer!, .nothing, packetDelay: 1_000)
+                }, onProgress: { progress in most.update { $0 = max($0, progress.connections) } }).run()
                 XCTAssertEqual(summary.copied, 1, "\(direction) round \(round)")
+                XCTAssertGreaterThanOrEqual(most.value, 3, "the extra connections must take part")
                 XCTAssertEqual(summary.problems, [])
                 XCTAssertGreaterThanOrEqual(summary.bytesMoved, UInt64(data.count))
                 XCTAssertEqual(summary.bytesTotal, UInt64(data.count))
