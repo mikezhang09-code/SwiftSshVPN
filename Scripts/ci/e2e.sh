@@ -7,12 +7,16 @@
 #   connect   Full VPN to ci-a1; traffic leaves from a1's address over a utun interface
 #   switch    change to ci-e2 by hand; the tunnel is kept and nothing leaves outside the VPN
 #   sshonly   connecting the SSH-only profile is refused and the VPN stays where it was
-#   files     20 MB to ci-a1 and back over SFTP, byte for byte
+#   files     20 MB to ci-a1 and back over SFTP, byte for byte; large enough to be copied over
+#             several connections at once
+#   bigfile   a 512 MB file to ci-a1 and back, with one of its SFTP connections killed part way
+#             each way: it must use several connections, arrive byte for byte, and resume
+#             rather than start over
 #   lossy     10% loss and 100 ms delay on the line to a1 for 3 minutes: the VPN must stay on a1
 #   failover  the runner drops everything to a1:22; the app must move to ci-e2 within 75 s
 #             without traffic leaving outside the VPN, then go back to ci-a1 once unblocked
-#   speed     one download vs four at once through the tunnel, plain and with 150 ms added,
-#             and one SFTP download (information only: shows OpenSSH's 2 MB window limit)
+#   speed     one download vs four at once through the tunnel, and a 100 MB SFTP download and
+#             upload through the Files code, plain and with 150 ms added (information only)
 #   off       disconnect; traffic leaves from the runner's own address, no utun default route
 #
 # Faults are made on the runner (pf and dummynet), never on the VPSes.
@@ -30,6 +34,7 @@ SPEED_URL=http://127.0.0.1:8099/100MB.bin  # served on a1's own loopback (sshvpn
 SPEED_BYTES=104857600
 PF_ANCHOR=swiftsshvpn-ci                   # a top-level anchor of our own; see faults_on
 LOSSY_SECONDS="${LOSSY_SECONDS:-180}"
+BIG_MB="${BIG_MB:-512}"
 mkdir -p "$OUT"
 : > "$OUT/results.txt"
 : > "$OUT/events.txt"
@@ -46,6 +51,7 @@ egress_ip() { curl -s -m 4 https://1.1.1.1/cdn-cgi/trace | sed -n 's/^ip=//p'; }
 default_if() { route -n get 1.1.1.1 2>/dev/null | awk '/interface:/{print $2; exit}'; }
 ctl() { "$CTL" "$@"; }
 now() { date +%s; }
+clock() { python3 -c 'import time; print(time.time())'; }
 mbps() { awk -v b="$1" -v s="$2" 'BEGIN { if (s > 0) printf "%.1f", b / s / 1048576; else print "?" }'; }
 
 # --- Recorders ---------------------------------------------------------------------------------
@@ -204,13 +210,103 @@ test_files() {
     step "files: 20 MB to ci-a1 and back"
     local work="$OUT/files" name
     mkdir -p "$work/back"
-    name="e2e-$(now)-$RANDOM.bin"
+    # One name, replaced each run, so runs do not pile files up in the CI user's home on a1.
+    name="e2e-files.bin"
     head -c 20971520 /dev/urandom > "$work/$name"
     if ctl upload "$work/$name" --to '~' --profile ci-a1 --existing replace --wait 300 > /dev/null \
        && ctl download "~/$name" --to "$work/back" --profile ci-a1 --existing replace --wait 300 > /dev/null; then
         cmp -s "$work/$name" "$work/back/$name" && pass files "20 MB up and back, identical" || fail files "the file came back different"
     else
         fail files "the transfer did not finish"
+    fi
+    rm -f "$work/$name" "$work/back/$name"
+}
+
+# One field of the transfer in the app's status, or nothing when there is no transfer.
+transfer_field() {
+    ctl --json status 2>/dev/null | python3 -c '
+import json, sys
+def find(o):
+    if isinstance(o, dict):
+        if isinstance(o.get("transfer"), dict): return o["transfer"]
+        for v in o.values():
+            t = find(v)
+            if t is not None: return t
+    return None
+try: t = find(json.load(sys.stdin)) or {}
+except Exception: t = {}
+v = t.get(sys.argv[1], "")
+print("" if v is None else v)' "$1"
+}
+# The app's ssh processes that carry SFTP to a1, newest last.
+sftp_pids() {
+    ps -axo pid=,command= | awk -v h="$A1_HOST" '$NF == "sftp" && / -s / && index($0, h) { print $1 }'
+}
+# Starts a copy, kills its newest SFTP connection once 30% has arrived, and checks the result.
+big_copy() { # label file-on-arrival ctl-arguments...
+    local label="$1" arrived="$2"; shift 2
+    local bytes=$((BIG_MB * 1048576)) mark state got pids moved again used deadline cut=""
+    mark="$(date +%T)"
+    if ! ctl "$@" --existing replace > "$OUT/bigfile-$label.txt" 2>&1; then
+        fail bigfile "$label did not start: $(head -1 "$OUT/bigfile-$label.txt")"; return
+    fi
+    deadline=$(( $(now) + 300 ))
+    while [ "$(now)" -lt "$deadline" ]; do
+        state="$(transfer_field state)"; got="$(transfer_field bytesDone)"
+        if [ "$state" = running ] && [ "${got:-0}" -ge $((bytes * 3 / 10)) ]; then
+            pids="$(sftp_pids)"
+            if [ "$(echo "$pids" | grep -c .)" -ge 2 ]; then
+                cut="$(echo "$pids" | tail -1)"
+                kill "$cut" 2> /dev/null && event "bigfile $label: killed SFTP connection $cut at $((got / 1048576)) MB"
+                break
+            fi
+        fi
+        [ "$state" = finished ] || [ "$state" = interrupted ] || [ "$state" = stopped ] && break
+        sleep 0.5
+    done
+    [ -n "$cut" ] || warn bigfile "$label: no connection was cut (state ${state:-none}, $(( ${got:-0} / 1048576 )) MB, SFTP connections: $(sftp_pids | grep -c .))"
+    if ! ctl wait transfer --timeout 900 > "$OUT/bigfile-$label-wait.txt" 2>&1; then
+        fail bigfile "$label did not finish: $(head -1 "$OUT/bigfile-$label-wait.txt")"; return
+    fi
+    moved="$(transfer_field bytesMoved)"
+    sleep 4   # lets the log recorder catch up
+    used="$(log_from "$mark" | sed -n 's/.*\[Files\] copying over \([0-9]*\) connections.*/\1/p' | sort -n | tail -1)"
+    [ "${used:-1}" -ge 2 ] && pass bigfile "$label used ${used} connections" || fail bigfile "$label used only one connection"
+    if [ -n "$cut" ]; then
+        log_from "$mark" | grep -q "\[Files\] connection lost" && pass bigfile "$label: the cut was noticed and the copy reconnected" \
+            || warn bigfile "$label: the log shows no reconnect after the cut"
+        if [ -n "$moved" ]; then
+            again=$(( moved > bytes ? (moved - bytes) / 1048576 : 0 ))
+            # Resuming sends again at most the last 16 MB window per file plus what was in flight;
+            # starting over would send the 30% already done again.
+            [ "$again" -le 64 ] && pass bigfile "$label resumed: $again MB sent again after the cut" \
+                || fail bigfile "$label sent $again MB again after the cut: it started over"
+        else
+            warn bigfile "$label: the app did not report the bytes it sent"
+        fi
+    fi
+    [ -f "$arrived" ] || fail bigfile "$label: nothing arrived at $arrived"
+}
+
+test_bigfile() {
+    step "bigfile: $BIG_MB MB to ci-a1 and back, with a connection cut each way"
+    connect_to ci-a1 "$A1_HOST" || { fail bigfile "could not connect to ci-a1"; return; }
+    local work="$OUT/bigfile" name="e2e-big.bin" t0 t1
+    mkdir -p "$work/back"
+    rm -f "$work/back/$name"
+    # One name, replaced each run, so runs do not pile files up in the CI user's home on a1.
+    head -c $((BIG_MB * 1048576)) /dev/urandom > "$work/$name"
+    t0="$(clock)"
+    big_copy upload "$work/$name" upload "$work/$name" --to '~' --profile ci-a1
+    t1="$(clock)"
+    info bigfile "upload took $(awk -v a="$t0" -v z="$t1" 'BEGIN { printf "%.0f", z - a }') s"
+    t0="$(clock)"
+    big_copy download "$work/back/$name" download "~/$name" --to "$work/back" --profile ci-a1
+    t1="$(clock)"
+    info bigfile "download took $(awk -v a="$t0" -v z="$t1" 'BEGIN { printf "%.0f", z - a }') s"
+    if [ -f "$work/back/$name" ]; then
+        cmp -s "$work/$name" "$work/back/$name" && pass bigfile "$BIG_MB MB up and back, identical" \
+            || fail bigfile "the file came back different"
     fi
     rm -f "$work/$name" "$work/back/$name"
 }
@@ -334,6 +430,37 @@ speed_round() { # label
         info speed "$label: four at once $(mbps "$s" 1) MB/s in total"
     done
 }
+# A 100 MB SFTP download and upload through the app's Files code: bytes/second in speed.csv.
+sftp_round() { # label
+    local label="$1" work="$OUT/files" r t0 t1 s used
+    mkdir -p "$work"
+    rm -f "$work/100MB.bin"
+    r="$(rtt_ms 2>/dev/null || echo "?")"
+    t0="$(clock)"
+    if ctl download /srv/sshvpn-ci-speed/100MB.bin --to "$work" --profile ci-a1 --existing replace --wait 300 > /dev/null; then
+        t1="$(clock)"
+        s="$(awk -v b="$SPEED_BYTES" -v a="$t0" -v z="$t1" 'BEGIN { printf "%d", b / (z - a) }')"
+        echo "$label,sftp-down,1,$s,$r" >> "$OUT/speed.csv"
+        info speed "$label: SFTP download of 100 MB $(mbps "$s" 1) MB/s"
+    else
+        warn speed "$label: the SFTP download did not finish"
+        return
+    fi
+    # Replaces the same file in the CI user's home each run.
+    t0="$(clock)"
+    if ctl upload "$work/100MB.bin" --to '~' --profile ci-a1 --existing replace --wait 300 > /dev/null; then
+        t1="$(clock)"
+        s="$(awk -v b="$SPEED_BYTES" -v a="$t0" -v z="$t1" 'BEGIN { printf "%d", b / (z - a) }')"
+        echo "$label,sftp-up,1,$s,$r" >> "$OUT/speed.csv"
+        info speed "$label: SFTP upload of 100 MB $(mbps "$s" 1) MB/s"
+    else
+        warn speed "$label: the SFTP upload did not finish"
+    fi
+    used="$(ctl log 400 | sed -n 's/.*\[Files\] copying over \([0-9]*\) connections.*/\1/p' | tail -1)"
+    info speed "$label: the Files code used up to ${used:-1} connections"
+    rm -f "$work/100MB.bin"
+}
+
 test_speed() {
     step "speed: through the tunnel to ci-a1"
     connect_to ci-a1 "$A1_HOST" || { fail speed "could not connect to ci-a1"; return; }
@@ -342,6 +469,7 @@ test_speed() {
     probe="$(curl -s -o /dev/null --socks5-hostname "$SOCKS" -m 30 -r 0-1023 -w '%{http_code}' "$SPEED_URL")"
     [ "$probe" = "206" ] || [ "$probe" = "200" ] || { fail speed "the test file on a1 did not answer (HTTP ${probe:-nothing})"; return; }
     speed_round plain
+    sftp_round plain
     local base slow
     base="$(rtt_ms)"
     sudo dnctl pipe 2 config delay 150
@@ -349,21 +477,11 @@ test_speed() {
     slow="$(rtt_ms)"
     if [ "${slow:-0}" -ge $(( ${base:-0} + 120 )) ]; then
         speed_round "plus 150 ms"
+        sftp_round "plus 150 ms"
     else
         fail speed "the added delay did not take effect (round trip $base ms -> ${slow:-?} ms); see pf.txt"
     fi
     faults_off
-    local work="$OUT/files" t0 t1
-    mkdir -p "$work"
-    t0=$(now)
-    if ctl download /srv/sshvpn-ci-speed/100MB.bin --to "$work" --profile ci-a1 --existing replace --wait 300 > /dev/null; then
-        t1=$(now)
-        info speed "SFTP download of 100 MB: $(mbps "$SPEED_BYTES" $((t1 - t0))) MB/s"
-        echo "plain,sftp,1,$((SPEED_BYTES / (t1 - t0 > 0 ? t1 - t0 : 1))),?" >> "$OUT/speed.csv"
-    else
-        warn speed "the SFTP download did not finish"
-    fi
-    rm -f "$work/100MB.bin"
     pass speed "measured (see speed.csv)"
 }
 
@@ -384,7 +502,7 @@ test_off() {
 
 for t in $TESTS; do
     case "$t" in
-        connect|switch|sshonly|files|lossy|failover|speed|off) "test_$t" ;;
+        connect|switch|sshonly|files|bigfile|lossy|failover|speed|off) "test_$t" ;;
         *) fail setup "unknown test: $t" ;;
     esac
 done

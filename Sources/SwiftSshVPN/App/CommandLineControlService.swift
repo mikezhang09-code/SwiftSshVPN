@@ -229,6 +229,7 @@ final class CommandLineControlService {
                 filesTotal: progress.filesTotal,
                 bytesDone: progress.bytesDone,
                 bytesTotal: progress.bytesTotal,
+                bytesMoved: progress.bytesMoved,
                 detail: detail
             )
         }
@@ -245,6 +246,9 @@ final class CommandLineControlService {
                 direction: direction,
                 filesDone: summary.copied,
                 filesTotal: summary.copied + summary.skipped + summary.problems.count,
+                bytesDone: summary.bytesTotal,
+                bytesTotal: summary.bytesTotal,
+                bytesMoved: summary.bytesMoved,
                 filesFailed: summary.problems.count,
                 detail: "\(summary.copied) copied, \(summary.skipped) skipped, \(summary.problems.count) not copied"
             )

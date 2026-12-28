@@ -18,11 +18,12 @@ VPSes, on every pull request, on `main` and by hand (Actions > VPN end-to-end > 
 | connect | Full VPN to ci-a1; traffic leaves from a1 on a utun interface; github.com loads | always |
 | switch | change to ci-e2 by hand: tunnel kept, nothing outside the VPN | always |
 | sshonly | the SSH-only profile is refused and the VPN stays put | always |
-| files | 20 MB to ci-a1 and back over SFTP, identical | always |
+| files | 20 MB to ci-a1 and back over SFTP, identical; large enough to go over several connections (Sprint 20) | always |
 | off | disconnect: runner's own address again, no utun default route left | always |
+| bigfile | 512 MB to ci-a1 and back, with one SFTP connection killed at 30% each way: several connections used, the copy reconnects and resumes (at most 64 MB sent again), identical (Sprint 20) | full |
 | lossy | 10% loss + 100 ms on the line to a1 for 3 min: stays on a1, no full reconnect | full |
 | failover | the runner drops all traffic to a1:22: on ci-e2 within 75 s, nothing outside the VPN, then back to ci-a1 | full |
-| speed | one download vs four at once through the tunnel, plain and with 150 ms added; one SFTP download (information only) | full |
+| speed | one download vs four at once through the tunnel, and a 100 MB SFTP download and upload, plain and with 150 ms added (information only) | full |
 
 Pull requests and `main` run the quick set (always). The full set runs nightly at 03:00 (UTC+8),
 when a pull request has the label `e2e-full`, or by hand (Actions > VPN end-to-end > Run workflow,
@@ -45,6 +46,9 @@ Both VPSes have a user `sshvpn-ci` (created 2026-12-27) with a locked password a
     restrict,port-forwarding,command="/usr/lib/openssh/sftp-server" ssh-ed25519 ... sshvpn-ci
 
 It can forward ports (the VPN) and use SFTP; it cannot run commands, get a terminal or use sudo.
+Runs keep three files in its home on a1, replaced each time: `e2e-files.bin` (20 MB),
+`e2e-big.bin` (512 MB, the bigfile test) and `100MB.bin` (the speed test's upload). Until 2026-12-27 the files test used a new name each run;
+the nine files that left were deleted.
 Anyone with the key could use the VPSes as a proxy and reach services that listen only on their
 loopback (on a1 that includes the speed-test file server). To revoke it at once, empty that file on both VPSes; to replace it, make a new key, put
 it in both files and run `gh secret set CI_SSH_KEY`.
@@ -92,3 +96,19 @@ carries about 60% more. A larger window (a native SSH engine, as in GoSshVPN 0.1
 one download from about 7 to about 11 MB/s on this Wi-Fi, and SFTP downloads from about 5 MB/s
 towards the same. Browsing, uploads and many parallel downloads would not change. On the earlier
 network (the same evening) one download was 3.6–4.2 MB/s, below the window's limit.
+
+## Sprint 20 on the runner (2026-12-27): 100 MB through the Files code
+
+End-to-end time of `swiftsshvpnctl download`/`upload`, logins included; one stream through the
+tunnel for comparison. Two full runs (52126071358, then 52129612432 with the extra connections
+logging in earlier):
+
+| Round trip | One stream | SFTP download | SFTP upload |
+|---|---|---|---|
+| 157 ms | 10.8–12.2 MB/s | 11.8 → 12.6 MB/s | 8.8 → 10.2 MB/s |
+| 308 ms | 3.1–3.5 MB/s | 6.7 → 6.5 MB/s | 4.8 → 5.4 MB/s |
+
+At 308 ms the copy itself, once four connections were in, took about 6 s for a download (about
+17 MB/s); the rest is logins, about ten round trips each. A download learns its sizes only after
+the first login, so its extra connections still start about one login late (8 s at 308 ms); an
+upload's now join after 4 s instead of 10 s. Larger files gain more, as the logins are paid once.

@@ -472,6 +472,168 @@ final class FileTransferTests: XCTestCase {
         XCTAssertLessThan(last.value.bytesMoved, 9_000_000, "it must continue the earlier partial copy, not start again")
     }
 
+    // MARK: - Large files over several connections
+
+    func testASplitCopyNeverGetsAWindowAheadOfItsFirstGap() {
+        let split = SplitCopy(start: 100, size: 138, piece: 4, window: 12)
+        XCTAssertEqual(split.take(), .piece(offset: 100, count: 4))
+        XCTAssertEqual(split.take(), .piece(offset: 104, count: 4))
+        XCTAssertEqual(split.take(), .piece(offset: 108, count: 4))
+        XCTAssertEqual(split.take(), .wait)
+        // A later piece first: the first gap is still at 100.
+        XCTAssertEqual(split.wrote(at: 104, count: 4), 104)
+        XCTAssertEqual(split.take(), .wait)
+        // A piece written in two parts, as after a short read.
+        split.wrote(at: 100, count: 1)
+        XCTAssertEqual(split.take(), .wait)
+        XCTAssertEqual(split.wrote(at: 101, count: 3), 108)
+        XCTAssertEqual(split.take(), .piece(offset: 112, count: 4))
+        XCTAssertEqual(split.take(), .piece(offset: 116, count: 4))
+        XCTAssertEqual(split.take(), .wait)
+        for offset in stride(from: UInt64(108), to: 120, by: 4) { split.wrote(at: offset, count: 4) }
+        var offsets: [UInt64] = []
+        while case .piece(let offset, let count) = split.take() {
+            offsets.append(offset)
+            split.wrote(at: offset, count: count)
+        }
+        XCTAssertEqual(offsets, [120, 124, 128, 132, 136], "the last piece is the short one")
+        XCTAssertEqual(split.take(), .finished)
+        XCTAssertTrue(split.isComplete)
+    }
+
+    private static func splitSettings() -> TransferSettings {
+        var settings = TransferSettings()
+        settings.chunkBytes = 16 * 1024
+        settings.windowBytes = 128 * 1024
+        settings.splitFileBytes = 1_000_000
+        settings.splitWindowBytes = 512 * 1024
+        settings.reconnectDelays = [0.02]
+        return settings
+    }
+
+    func testALargeFileIsCopiedOverSeveralConnections() async throws {
+        let data = Self.pattern(4_000_000)
+        for direction in [TransferDirection.upload, .download] {
+            let (from, to) = direction == .upload ? (mac!, server!) : (server!, mac!)
+            try write(data, from, "big")
+            let opened = Counter()
+            let most = Box(0)
+            let summary = try await job(direction, ["big"], settings: Self.splitSettings(), connect: {
+                opened.add()
+                return try await FaultyProxy.connect(Self.sftpServer!, .nothing, packetDelay: 1_000)
+            }, onProgress: { progress in most.update { $0 = max($0, progress.connections) } }).run()
+            XCTAssertEqual(summary.copied, 1)
+            XCTAssertEqual(summary.problems, [])
+            XCTAssertEqual(try Data(contentsOf: to.appendingPathComponent("big")), data)
+            XCTAssertEqual(try names(to), ["big"])
+            XCTAssertEqual(opened.value, 4)
+            XCTAssertEqual(most.value, 4)
+            try FileManager.default.removeItem(at: mac.appendingPathComponent("big"))
+            try FileManager.default.removeItem(at: server.appendingPathComponent("big"))
+        }
+    }
+
+    func testASplitCopyFinishedByTheOtherConnectionsSucceeds() async throws {
+        // A window of two pieces keeps most connections waiting for their turn, so the job's
+        // own connection is often waiting when another writes the last piece and the rest are
+        // cancelled. That must not fail the copy.
+        var settings = Self.splitSettings()
+        settings.splitWindowBytes = 32 * 1024
+        let data = Self.pattern(3_000_000)
+        for direction in [TransferDirection.upload, .download] {
+            let (from, to) = direction == .upload ? (mac!, server!) : (server!, mac!)
+            for round in 1...8 {
+                try write(data, from, "big")
+                let most = Box(0)
+                // Slowed so the extra connections join before the file is done.
+                let summary = try await job(direction, ["big"], settings: settings, connect: {
+                    try await FaultyProxy.connect(Self.sftpServer!, .nothing, packetDelay: 1_000)
+                }, onProgress: { progress in most.update { $0 = max($0, progress.connections) } }).run()
+                XCTAssertEqual(summary.copied, 1, "\(direction) round \(round)")
+                XCTAssertGreaterThanOrEqual(most.value, 3, "the extra connections must take part")
+                XCTAssertEqual(summary.problems, [])
+                XCTAssertGreaterThanOrEqual(summary.bytesMoved, UInt64(data.count))
+                XCTAssertEqual(summary.bytesTotal, UInt64(data.count))
+                XCTAssertEqual(try Data(contentsOf: to.appendingPathComponent("big")), data)
+                try FileManager.default.removeItem(at: mac.appendingPathComponent("big"))
+                try FileManager.default.removeItem(at: server.appendingPathComponent("big"))
+            }
+        }
+    }
+
+    func testASplitCopyContinuesAfterOneOfItsConnectionsIsLost() async throws {
+        let data = Self.pattern(4_000_000)
+        for (direction, fault) in [
+            (TransferDirection.upload, FaultyProxy.Fault.cutAfterSending(300_000)),
+            (.download, .cutAfterReceiving(300_000))
+        ] {
+            let (from, to) = direction == .upload ? (mac!, server!) : (server!, mac!)
+            try write(data, from, "big")
+            let opened = Counter()
+            let last = Box(TransferProgress())
+            let summary = try await job(direction, ["big"], settings: Self.splitSettings(), connect: {
+                // The second is the first extra connection.
+                let number = opened.add()
+                return try await FaultyProxy.connect(
+                    Self.sftpServer!, number == 2 ? fault : .nothing, packetDelay: 1_000
+                )
+            }, onProgress: { last.set($0) }).run()
+            XCTAssertEqual(summary.copied, 1)
+            XCTAssertEqual(summary.problems, [])
+            XCTAssertEqual(try Data(contentsOf: to.appendingPathComponent("big")), data)
+            XCTAssertEqual(try names(to), ["big"])
+            XCTAssertGreaterThan(opened.value, 4, "the lost connection is opened again")
+            // Copied again: at most the stretch that may have gaps.
+            XCTAssertLessThan(last.value.bytesMoved, 4_600_000, "it must not start from the beginning")
+            try FileManager.default.removeItem(at: mac.appendingPathComponent("big"))
+            try FileManager.default.removeItem(at: server.appendingPathComponent("big"))
+        }
+    }
+
+    func testALargeFileNeedsNoExtraConnections() async throws {
+        let data = Self.pattern(3_000_000)
+        try write(data, server, "big")
+        let opened = Counter()
+        let most = Box(0)
+        let summary = try await job(.download, ["big"], settings: Self.splitSettings(), connect: {
+            opened.add()
+            if opened.value > 1 { throw SftpError.rejected("no more logins") }
+            return try await Self.launch().connect()
+        }, onProgress: { progress in most.update { $0 = max($0, progress.connections) } }).run()
+        XCTAssertEqual(summary.copied, 1)
+        XCTAssertEqual(summary.problems, [])
+        XCTAssertEqual(try Data(contentsOf: mac.appendingPathComponent("big")), data)
+        XCTAssertEqual(most.value, 1)
+    }
+
+    func testANewJobContinuesASplitPartialFile() async throws {
+        let data = Self.pattern(4_000_000)
+        try write(data, server, "big")
+        var settings = Self.splitSettings()
+        settings.reconnectLimit = 0.2
+        let opened = Counter()
+        let first = job(.download, ["big"], settings: settings, connect: {
+            switch opened.add() {
+            case 1: return try await FaultyProxy.connect(Self.sftpServer!, .cutAfterReceiving(500_000), packetDelay: 1_000)
+            case 2...4: return try await FaultyProxy.connect(Self.sftpServer!, .nothing, packetDelay: 1_000)
+            default: throw SftpError.connectionLost("no network")
+            }
+        })
+        do {
+            _ = try await first.run()
+            XCTFail("expected the first job to give up")
+        } catch is SftpError {}
+        XCTAssertTrue(first.hasPartialFiles)
+        XCTAssertNil(text(mac, "big"), "the final name must not exist yet")
+
+        let last = Box(TransferProgress())
+        let summary = try await job(.download, ["big"], settings: Self.splitSettings(), onProgress: { last.set($0) }).run()
+        XCTAssertEqual(summary.copied, 1)
+        XCTAssertEqual(try Data(contentsOf: mac.appendingPathComponent("big")), data)
+        XCTAssertEqual(try names(mac), ["big"])
+        XCTAssertLessThan(last.value.bytesMoved, 4_000_000, "it must continue the earlier partial copy")
+    }
+
     func testASilentConnectionIsClosedSoTheJobReconnects() async throws {
         let data = Self.pattern(3_000_000)
         try write(data, mac, "big")
@@ -588,13 +750,23 @@ private final class Box<Value>: @unchecked Sendable {
 private final class Counter: @unchecked Sendable {
     private let box = Box(0)
     var value: Int { box.value }
-    func add() { box.update { $0 += 1 } }
+    /// Returns the new value, so connections opened at the same time each get their own.
+    @discardableResult
+    func add() -> Int {
+        var now = 0
+        box.update {
+            $0 += 1
+            now = $0
+        }
+        return now
+    }
     func set(_ value: Int) { box.set(value) }
 }
 
 /// Runs a real server and passes the traffic on until something goes wrong with the "network".
 private enum FaultyProxy {
     enum Fault {
+        case nothing
         /// Cut after this request reached the server, before its answer comes back.
         case cutAfterRequest(UInt8)
         /// Cut after this many bytes were sent to the server.
@@ -605,7 +777,9 @@ private enum FaultyProxy {
         case stallAfterSending(Int)
     }
 
-    static func connect(_ server: String, _ fault: Fault) async throws -> SftpConnection {
+    /// `packetDelay` holds back every request, like a slow line, so a test can see several
+    /// connections share the work.
+    static func connect(_ server: String, _ fault: Fault, packetDelay: useconds_t = 0) async throws -> SftpConnection {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: server)
         let toServer = Pipe(), fromServer = Pipe(), toClient = Pipe(), fromClient = Pipe()
@@ -624,6 +798,7 @@ private enum FaultyProxy {
             while let header = readExactly(input, 4) {
                 guard let packet = readExactly(input, header.reduce(0) { $0 << 8 | Int($1) }) else { break }
                 if case .cutAfterRequest(packet[0]) = fault { cut.add() }
+                if packetDelay > 0 { usleep(packetDelay) }
                 guard writeAll(output, header + packet) else { break }
                 sent += 4 + packet.count
                 if case .cutAfterSending(let limit) = fault, sent >= limit { cut.add() }
