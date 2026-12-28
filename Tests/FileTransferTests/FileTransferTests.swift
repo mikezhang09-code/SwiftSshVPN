@@ -533,6 +533,31 @@ final class FileTransferTests: XCTestCase {
         }
     }
 
+    func testASplitCopyFinishedByTheOtherConnectionsSucceeds() async throws {
+        // A window of two pieces keeps most connections waiting for their turn, so the job's
+        // own connection is often waiting when another writes the last piece and the rest are
+        // cancelled. That must not fail the copy.
+        var settings = Self.splitSettings()
+        settings.splitWindowBytes = 32 * 1024
+        let data = Self.pattern(1_200_000)
+        for direction in [TransferDirection.upload, .download] {
+            let (from, to) = direction == .upload ? (mac!, server!) : (server!, mac!)
+            for round in 1...8 {
+                try write(data, from, "big")
+                let summary = try await job(direction, ["big"], settings: settings, connect: {
+                    try await FaultyProxy.connect(Self.sftpServer!, .nothing)
+                }).run()
+                XCTAssertEqual(summary.copied, 1, "\(direction) round \(round)")
+                XCTAssertEqual(summary.problems, [])
+                XCTAssertGreaterThanOrEqual(summary.bytesMoved, UInt64(data.count))
+                XCTAssertEqual(summary.bytesTotal, UInt64(data.count))
+                XCTAssertEqual(try Data(contentsOf: to.appendingPathComponent("big")), data)
+                try FileManager.default.removeItem(at: mac.appendingPathComponent("big"))
+                try FileManager.default.removeItem(at: server.appendingPathComponent("big"))
+            }
+        }
+    }
+
     func testASplitCopyContinuesAfterOneOfItsConnectionsIsLost() async throws {
         let data = Self.pattern(4_000_000)
         for (direction, fault) in [
