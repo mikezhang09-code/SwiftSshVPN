@@ -42,3 +42,18 @@ so the test can tell resuming from starting over.
 
 What stays for the Mac: the speed on the user's own network (step 3), and a look at the Files
 window itself (step 4).
+
+## Round 27 results (2026-12-28, build `1ee6fc4`, local Wi-Fi)
+
+`UPLOAD_TO=a1-ubuntu Scripts/autotest.sh speed` passed, and uploaded its run folder by itself
+(now `test_results/round27/`), the first real use of the automatic upload.
+
+| | Round 26 (before) | Round 27 |
+|---|---|---|
+| SFTP download of 100 MB | 4.8 MB/s, 1 connection | 7.1 MB/s, 4 connections |
+| One download through the tunnel | 6.5–7.2 MB/s | 6.2–6.3 MB/s |
+| Four at once | 11.6 MB/s | 9.0 MB/s |
+
+The download took 14 s: all four connections were in after 4 s, then 10 s of copying at about
+10 MB/s, the network's own speed that evening. The user reported that a large download and
+upload in the Files window both finished.
