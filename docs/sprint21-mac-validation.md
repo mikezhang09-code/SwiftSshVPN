@@ -61,3 +61,11 @@ Only the test scripts; the app is unchanged.
     Wi-Fi change, and tries the upload three times. The real error is now printed.
 - App note: a transfer whose first connection fails right after a network change stops at
   once rather than retrying; mid-transfer losses are retried. Not changed in this sprint.
+
+## Round 28d (2026-12-28, same build, scripts at `9b1575e`, Wi-Fi passwords set)
+
+`switch` ran with no help: it joined the start network (5G band) by itself, switched to the
+other band 12 s into the upload, and came back at the end. The upload stalled at most 8 s,
+reconnected once, finished 65 s after the switch with matching checksums, and nothing left
+outside the VPN. The results then uploaded by themselves. Rounds 28c (no passwords yet, the
+switch made after the upload ended) and 28d are in `test_results/`.
