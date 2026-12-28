@@ -1084,12 +1084,21 @@ than 16 MB past the first unwritten byte, so an interrupted copy still continues
 stopped. Uploads use it too. Profiles with a security key keep one connection (each login would
 need a touch). Steps: `docs/sprint20-mac-validation.md`.
 
-### Sprint 21: Mac test rounds in one command (in progress, PR pending)
+### Sprint 21: Mac test rounds in one command (merged, PR #31)
 
-Scripts only: a settings file for the Mac tests (Wi-Fi names, upload target, profiles), the
-switch tests going back to the start network by themselves, a `sleep` test (sleep and wake by
-`pmset`, VPN back within 60 s, no leak), and `Scripts/mac-round.sh` (update, rebuild only when
-needed, run, upload). Steps: `docs/sprint21-mac-validation.md`.
+Scripts only: a settings file for the Mac tests (Wi-Fi names and passwords, upload target,
+profiles), the switch tests going back to the start network by themselves, a `sleep` test
+(sleep and wake by `pmset`, VPN back within 60 s, no leak), and `Scripts/mac-round.sh`
+(update, rebuild only when needed, run, upload). Rounds 28 to 28d: `docs/sprint21-mac-validation.md`.
+
+### Sprint 22: a transfer's first connection survives a network change (in progress)
+
+Rounds 28 and 28b: an upload started a few seconds after a Wi-Fi change stopped at once with
+"Can't assign requested address", because only a job that had already connected reconnected.
+Now the first connection is tried again for up to 30 s (`firstConnectLimit`) when ssh's error
+shows the Mac's own network was changing: no address, no route, network down, or a name that
+could not be resolved. A server that refuses, times out or rejects the login still stops the
+job at once. Unit tests only; no Mac round is needed.
 
 ## Review evidence and limitations
 

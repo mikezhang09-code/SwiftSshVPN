@@ -46,6 +46,10 @@ public struct TransferSettings: Sendable {
     public var reconnectDelays: [TimeInterval] = [1, 2, 4, 8, 15]
     /// How long to keep trying before the job stops and has to be resumed by hand.
     public var reconnectLimit: TimeInterval = 300
+    /// How long the first connection keeps trying while the Mac's network is changing. Other
+    /// failures of the first connection, such as a wrong host or a refused login, stop the job
+    /// at once.
+    public var firstConnectLimit: TimeInterval = 30
     /// Every server accepts this much in one request.
     var chunkBytes = 32 * 1024
     /// How much of one file may be in flight. OpenSSH's own channel window is the same size.
@@ -264,7 +268,7 @@ public final class TransferJob: @unchecked Sendable {
     private func openConnection() async throws -> SftpConnection {
         let (current, wasConnected) = lock.withLock { (connection, hasConnected) }
         if let current, current.isOpen { return current }
-        let deadline = Date().addingTimeInterval(settings.reconnectLimit)
+        let deadline = Date().addingTimeInterval(wasConnected ? settings.reconnectLimit : settings.firstConnectLimit)
         var attempt = 0
         while true {
             do {
@@ -275,7 +279,8 @@ public final class TransferJob: @unchecked Sendable {
                 }
                 reportConnections()
                 return opened
-            } catch let error as SftpError where error.isConnectionLost && wasConnected {
+            } catch let error as SftpError
+                where error.isConnectionLost && (wasConnected || error.isLocalNetworkChanging) {
                 let delays = settings.reconnectDelays
                 let delay = delays.isEmpty ? 0 : delays[min(attempt, delays.count - 1)]
                 attempt += 1
