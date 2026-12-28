@@ -72,6 +72,20 @@ public enum SftpError: Error, Equatable, LocalizedError {
         if case .connectionLost = self { return true }
         return false
     }
+
+    /// The Mac's own network was changing: it had no address or route yet. Worth trying again
+    /// even when the job has never connected, unlike a wrong host or a server that is down.
+    /// Rounds 28 and 28b: an upload started a few seconds after a Wi-Fi change stopped at once
+    /// with "Can't assign requested address".
+    var isLocalNetworkChanging: Bool {
+        guard case .connectionLost(let reason?) = self else { return false }
+        let signs = [
+            "Can't assign requested address", "Network is unreachable", "Network is down",
+            "No route to host", "Could not resolve hostname", "nodename nor servname",
+            "Temporary failure in name resolution",
+        ]
+        return signs.contains { reason.contains($0) }
+    }
 }
 
 struct SftpWriter {

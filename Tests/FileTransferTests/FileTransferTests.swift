@@ -709,6 +709,66 @@ final class FileTransferTests: XCTestCase {
         XCTAssertEqual(silent, .connectionLost("the server did not answer in time"))
     }
 
+    func testAFirstConnectionMadeDuringANetworkChangeIsTriedAgain() async throws {
+        try write(Data("x".utf8), mac, "a")
+        let opened = Counter()
+        var settings = TransferSettings()
+        settings.reconnectDelays = [0.02]
+        let summary = try await job(.upload, ["a"], settings: settings, connect: {
+            opened.add()
+            if opened.value < 3 {
+                throw SftpError.connectionLost("ssh: connect to host h port 22: Can't assign requested address")
+            }
+            return try await Self.launch().connect()
+        }).run()
+        XCTAssertEqual(opened.value, 3)
+        XCTAssertEqual(summary.copied, 1)
+        XCTAssertEqual(text(server, "a"), "x")
+    }
+
+    func testAFirstConnectionStillFailingAfterTheLimitStops() async throws {
+        try write(Data("x".utf8), mac, "a")
+        var settings = TransferSettings()
+        settings.reconnectDelays = [0.02]
+        settings.firstConnectLimit = 0.2
+        let lost = SftpError.connectionLost("ssh: connect to host h port 22: Network is unreachable")
+        do {
+            _ = try await job(.upload, ["a"], settings: settings, connect: { throw lost }).run()
+            XCTFail("expected the job to give up")
+        } catch let error as SftpError {
+            XCTAssertEqual(error, lost)
+        }
+    }
+
+    func testAFirstConnectionToAServerThatDoesNotAnswerIsNotRepeated() async throws {
+        // A wrong address or a server that is down: stopping at once tells the user sooner.
+        try write(Data("x".utf8), mac, "a")
+        let opened = Counter()
+        var settings = TransferSettings()
+        settings.reconnectDelays = [0.02]
+        for reason in ["ssh: connect to host h port 22: Operation timed out",
+                       "ssh: connect to host h port 22: Connection refused"] {
+            opened.set(0)
+            do {
+                _ = try await job(.upload, ["a"], settings: settings, connect: {
+                    opened.add()
+                    throw SftpError.connectionLost(reason)
+                }).run()
+                XCTFail("expected a failure")
+            } catch is SftpError {}
+            XCTAssertEqual(opened.value, 1, reason)
+        }
+    }
+
+    func testOnlyErrorsOfTheMacsOwnNetworkCountAsAChange() {
+        XCTAssertTrue(SftpError.connectionLost("ssh: connect to host h port 22: Can't assign requested address").isLocalNetworkChanging)
+        XCTAssertTrue(SftpError.connectionLost("ssh: connect to host h port 22: No route to host").isLocalNetworkChanging)
+        XCTAssertTrue(SftpError.connectionLost("ssh: Could not resolve hostname h: nodename nor servname provided, or not known").isLocalNetworkChanging)
+        XCTAssertFalse(SftpError.connectionLost("ssh: connect to host h port 22: Connection refused").isLocalNetworkChanging)
+        XCTAssertFalse(SftpError.connectionLost(nil).isLocalNetworkChanging)
+        XCTAssertFalse(SftpError.rejected("Network is unreachable").isLocalNetworkChanging)
+    }
+
     func testALoginThatIsRefusedIsNotRepeated() async throws {
         try write(Data("x".utf8), mac, "a")
         let opened = Counter()
