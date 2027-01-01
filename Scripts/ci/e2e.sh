@@ -547,6 +547,23 @@ test_jump() {
     else
         fail jump "SFTP through the jump host failed: $(tail -1 "$work/up.txt" "$work/down.txt" 2>/dev/null | tr '\n' ' ')"
     fi
+
+    # The test above switched into ci-jump with the tunnel kept up; now connect from scratch,
+    # so the helper starts with the jump host's address and the kill switch from the start.
+    ctl disconnect --wait 60 > /dev/null 2>&1
+    if ctl connect ci-jump --wait 120 > "$OUT/jump-fresh.txt" 2>&1; then
+        ip="$(egress_ip)"
+        route_if="$(route -n get "$A1_HOST" 2>/dev/null | awk '/interface:/{print $2; exit}')"
+        if [ "$ip" = "$A1_HOST" ] && [[ -n "$route_if" && "$route_if" != utun* ]]; then
+            pass jump "connected from scratch: traffic leaves from $ip, the jump host routed via $route_if"
+        else
+            fail jump "connected from scratch, but traffic leaves from ${ip:-nothing} and the jump host is routed via ${route_if:-nothing}"
+        fi
+        sudo pfctl -a com.apple/250.SwiftSshVPN -sr > "$OUT/jump-pf.txt" 2>&1 || true
+        sudo pfctl -sA > "$OUT/pf-anchors.txt" 2>&1 || true
+    else
+        fail jump "did not connect from scratch within 120 s: $(tail -1 "$OUT/jump-fresh.txt")"
+    fi
 }
 
 test_profiles() {
