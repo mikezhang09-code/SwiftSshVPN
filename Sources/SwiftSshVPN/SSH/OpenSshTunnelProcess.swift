@@ -53,7 +53,8 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
         forceIPv4: Bool = false,
         enableControlMaster: Bool = false,
         allowPubkeyAgent: Bool = false,
-        proxyJump: String = "",
+        jumpArguments: [String] = [],
+        askpassDenyHosts: [String] = [],
         identityAgent: String = "",
         keepalive: SshKeepaliveSettings = .default,
         dialAddress: String? = nil
@@ -74,13 +75,11 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
             "-o", "ConnectTimeout=8",
             "-o", "StrictHostKeyChecking=\(hostKeyChecking.rawValue)"
         ]
-        if let dialAddress {
+        // With a jump host, a pinned address belongs to the jump host's command, not to the VPS.
+        if let dialAddress, jumpArguments.isEmpty {
             args += Self.dialAddressOptions(address: dialAddress, hostname: hostname, port: port)
         }
-        let cleanJump = proxyJump.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanJump.isEmpty {
-            args += ["-J", cleanJump]
-        }
+        args += jumpArguments
         let cleanAgent = SshConfigParser.expandPath(identityAgent.trimmingCharacters(in: .whitespacesAndNewlines))
         if !cleanAgent.isEmpty {
             args += ["-o", "IdentityAgent=\(cleanAgent)"]
@@ -142,7 +141,7 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
         }
 
         if let secret, !secret.isEmpty {
-            self.askpassDir = try Self.createAskpassEnv(secret: secret, env: &env)
+            self.askpassDir = try Self.createAskpassEnv(secret: secret, env: &env, denyHosts: askpassDenyHosts)
         }
 
         args.append("\(username)@\(hostname)")
@@ -254,7 +253,10 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
         }
     }
 
-    static func createAskpassEnv(secret: String, env: inout [String: String]) throws -> URL {
+    /// Writes a password helper that answers ssh's password, passphrase and PIN prompts with
+    /// `secret`. It refuses every other prompt, and any prompt that names one of `denyHosts`: a
+    /// jump host started by `-J` inherits the helper, and must not be sent the VPS's password.
+    static func createAskpassEnv(secret: String, env: inout [String: String], denyHosts: [String] = []) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("swiftsshvpn-ap-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -264,8 +266,12 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
         try Data((secret + "\n").utf8).write(to: secretURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: secretURL.path)
 
+        let denyURL = dir.appendingPathComponent("deny")
+        let deny = denyHosts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        try Data((deny.joined(separator: "\n") + "\n").utf8).write(to: denyURL, options: .atomic)
+
         let scriptURL = dir.appendingPathComponent("askpass.sh")
-        let script = "#!/bin/sh\nexec /bin/cat \"$SWIFTSSHVPN_ASKPASS_FILE\"\n"
+        let script = askpassScript(denyFile: denyURL.path)
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
 
@@ -275,6 +281,28 @@ final class OpenSshTunnelProcess: @unchecked Sendable, TunnelWorkerHandle {
         env["SWIFTSSHVPN_ASKPASS_FILE"] = secretURL.path
         env.removeValue(forKey: "SWIFTSSHVPN_ASKPASS_SECRET")
         return dir
+    }
+
+    /// The helper script. `$1` is ssh's prompt, such as `user@host's password: `,
+    /// `(user@host) Password:` or `Enter passphrase for key '/path': `.
+    static func askpassScript(denyFile: String) -> String {
+        let quotedDeny = "'" + denyFile.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return """
+        #!/bin/sh
+        prompt=$(printf '%s' "$1" | /usr/bin/tr '[:upper:]' '[:lower:]')
+        case "$prompt" in
+          *password*|*passphrase*|*pin*) ;;
+          *) exit 1 ;;
+        esac
+        while IFS= read -r host; do
+          [ -n "$host" ] || continue
+          case "$prompt" in
+            *"@$host'"*|*"@$host)"*|*"@$host:"*|*"@[$host]"*) exit 1 ;;
+          esac
+        done < \(quotedDeny)
+        exec /bin/cat "$SWIFTSSHVPN_ASKPASS_FILE"
+
+        """
     }
 
     private func cleanupAskpass() {

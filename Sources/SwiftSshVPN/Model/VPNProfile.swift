@@ -117,8 +117,17 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
     var enableUdpRelay: Bool = false
     var udpgwPort: Int = 7300
     var proxyJump: String = ""
+    /// A jump host set field by field (see `JumpHost`). Empty port, user and key mean 22, the
+    /// VPS's user and the VPS's key. Saved only when set.
+    var jumpHost: String = ""
+    var jumpPort: Int = 0
+    var jumpUser: String = ""
+    var jumpKeyPath: String = ""
     var identityAgent: String = ""
     var portForwards: [PortForwardRule] = []
+
+    /// Whether the connection goes through a jump host.
+    var hasJumpHost: Bool { JumpHost.hasJump(self) }
 
     var enableFullVPN: Bool {
         get { proxyMode == .fullVPN }
@@ -141,6 +150,7 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         case bypassLAN, bypassChinaIPs, customBypassCIDRs, customProxyCIDRs, dnsServers
         case enableUdpRelay, udpgwPort
         case proxyJump, identityAgent, portForwards
+        case jumpHost, jumpPort, jumpUser, jumpKeyPath
     }
 
     init() {}
@@ -197,6 +207,11 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         let decodedUdpgw = try c.decodeIfPresent(Int.self, forKey: .udpgwPort) ?? 7300
         udpgwPort = (1...65535).contains(decodedUdpgw) ? decodedUdpgw : 7300
         proxyJump = try c.decodeIfPresent(String.self, forKey: .proxyJump) ?? ""
+        jumpHost = (try c.decodeIfPresent(String.self, forKey: .jumpHost) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let decodedJumpPort = try c.decodeIfPresent(Int.self, forKey: .jumpPort) ?? 0
+        jumpPort = (1...65535).contains(decodedJumpPort) ? decodedJumpPort : 0
+        jumpUser = (try c.decodeIfPresent(String.self, forKey: .jumpUser) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        jumpKeyPath = try c.decodeIfPresent(String.self, forKey: .jumpKeyPath) ?? ""
         identityAgent = try c.decodeIfPresent(String.self, forKey: .identityAgent) ?? ""
         portForwards = try c.decodeIfPresent([PortForwardRule].self, forKey: .portForwards) ?? []
     }
@@ -234,6 +249,11 @@ struct VPNProfile: Codable, Identifiable, Equatable, Hashable {
         try c.encode(enableUdpRelay, forKey: .enableUdpRelay)
         try c.encode(udpgwPort, forKey: .udpgwPort)
         try c.encode(proxyJump, forKey: .proxyJump)
+        // Left out when empty, so a profile without a jump host is saved as before.
+        if !jumpHost.isEmpty { try c.encode(jumpHost, forKey: .jumpHost) }
+        if jumpPort != 0 { try c.encode(jumpPort, forKey: .jumpPort) }
+        if !jumpUser.isEmpty { try c.encode(jumpUser, forKey: .jumpUser) }
+        if !jumpKeyPath.isEmpty { try c.encode(jumpKeyPath, forKey: .jumpKeyPath) }
         try c.encode(identityAgent, forKey: .identityAgent)
         try c.encode(portForwards, forKey: .portForwards)
     }
@@ -494,6 +514,36 @@ final class ProfileStore: ObservableObject {
 
     func setPassphrase(_ passphrase: String, for profile: VPNProfile) {
         KeychainHelper.save(passphrase, account: "\(profile.id.uuidString).passphrase")
+    }
+
+    // MARK: - Export and import
+
+    /// The known_hosts files whose lines go into an export: the app's own, then the user's.
+    var exportKnownHostsFiles: [String] { [knownHostsPath, SshKeyDiscovery.userKnownHostsPath] }
+
+    /// An export of `selection`, or of every profile.
+    func exportProfiles(_ selection: [VPNProfile]? = nil) throws -> Data {
+        try ProfileTransfer.export(selection ?? profiles, knownHostsFiles: exportKnownHostsFiles, build: BuildInfo.commit)
+    }
+
+    /// What importing `data` would do; changes nothing.
+    func planImport(_ data: Data, policy: ProfileImportPolicy) throws -> ProfileImportPlan {
+        let file = try ProfileTransfer.read(data)
+        let known = (try? String(contentsOfFile: knownHostsPath, encoding: .utf8)) ?? ""
+        return ProfileTransfer.plan(file, into: profiles, policy: policy, existingKnownHosts: known)
+    }
+
+    /// Applies a plan from `planImport`: the profile list, then the new host keys.
+    func applyImport(_ plan: ProfileImportPlan) throws {
+        profiles = plan.profiles
+        if selectedProfileId == nil { selectedProfileId = profiles.first?.id }
+        guard !plan.newKnownHosts.isEmpty else { return }
+        let url = URL(fileURLWithPath: knownHostsPath)
+        var text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        if !text.isEmpty && !text.hasSuffix("\n") { text += "\n" }
+        text += plan.newKnownHosts.joined(separator: "\n") + "\n"
+        try Data(text.utf8).write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     private func load() {
