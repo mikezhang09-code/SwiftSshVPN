@@ -834,7 +834,9 @@ struct MainView: View {
         let day = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate])
         panel.nameFieldStringValue = selection?.count == 1
             ? "\(selection![0].name).swiftsshvpn.json" : "swiftsshvpn-profiles-\(day).json"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let sshFolder = SshFolderButton.attach(to: panel)
+        let answer = withExtendedLifetime(sshFolder) { panel.runModal() }
+        guard answer == .OK, let url = panel.url else { return }
         do {
             try store.exportProfiles(selection).write(to: url, options: .atomic)
             vpn.appendLog("[Profiles] \(selection?.count ?? store.profiles.count) profile(s) exported to \(url.path)")
@@ -857,7 +859,9 @@ struct MainView: View {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.showsHiddenFiles = true
-        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let sshFolder = SshFolderButton.attach(to: panel)
+        let answer = withExtendedLifetime(sshFolder) { panel.runModal() }
+        guard answer == .OK, !panel.urls.isEmpty else { return }
         let urls = panel.urls
         let source = urls.count == 1 ? urls[0].path : "\(urls.count) items"
         do {
@@ -1582,5 +1586,44 @@ struct VpsBbrSheet: View {
         } message: {
             Text("Writes /etc/sysctl.d/99-swiftsshvpn-bbr.conf and runs sysctl -p on the selected VPS (requires root or passwordless sudo).")
         }
+    }
+}
+
+/// Opens the profile export and import dialogs in ~/.ssh, next to the keys, with a button that
+/// goes back there after browsing elsewhere (another disk, a shared or synced folder).
+@MainActor
+final class SshFolderButton: NSObject {
+    static var sshFolder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+    }
+
+    private weak var panel: NSSavePanel?
+
+    private init(panel: NSSavePanel) {
+        self.panel = panel
+    }
+
+    @objc private func goToSshFolder() {
+        panel?.directoryURL = Self.sshFolder
+    }
+
+    /// Keep the result alive while the panel runs: the button's target is weak.
+    static func attach(to panel: NSSavePanel) -> SshFolderButton {
+        let helper = SshFolderButton(panel: panel)
+        var isFolder: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: sshFolder.path, isDirectory: &isFolder) && isFolder.boolValue
+        if exists { panel.directoryURL = sshFolder }
+
+        let button = NSButton(title: "Go to ~/.ssh", target: helper, action: #selector(goToSshFolder))
+        button.bezelStyle = .rounded
+        button.isEnabled = exists
+        button.toolTip = "Show your ~/.ssh folder"
+        button.sizeToFit()
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: button.frame.width + 24, height: button.frame.height + 16))
+        button.frame.origin = NSPoint(x: 12, y: 8)
+        container.addSubview(button)
+        panel.accessoryView = container
+        (panel as? NSOpenPanel)?.isAccessoryViewDisclosed = true
+        return helper
     }
 }
