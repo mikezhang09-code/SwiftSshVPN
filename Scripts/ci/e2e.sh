@@ -75,8 +75,15 @@ egress_loop() {
 log_loop() {
     while :; do ctl log 300 2>/dev/null; sleep 3; done | awk '!seen[$0]++ { print; fflush() }' >> "$OUT/app.log"
 }
-# Rows of egress.csv between two epochs that left from the runner's own address.
-leaks_between() { awk -F, -v a="$1" -v b="$2" -v ip="$RUNNER_IP" 'NR > 1 && $1 >= a && $1 <= b && $3 == ip' "$OUT/egress.csv"; }
+# Rows of egress.csv between two epochs that left from anywhere but the two VPSes. GitHub's
+# runners share a pool of outgoing addresses and can change within a run (2027-01-01:
+# .254 at the start, .255 at the end), so any address other than a VPS counts as outside.
+leaks_between() {
+    awk -F, -v a="$1" -v b="$2" -v v1="$A1_HOST" -v v2="$E2_HOST" \
+        'NR > 1 && $1 >= a && $1 <= b && $3 != "blocked" && $3 != v1 && $3 != v2' "$OUT/egress.csv"
+}
+# True when traffic leaves outside the VPN: an address, and not one of the VPSes.
+outside_vpn() { [ -n "$1" ] && [ "$1" != "$A1_HOST" ] && [ "$1" != "$E2_HOST" ]; }
 # App log lines from clock $1 (HH:MM:SS) on.
 log_from() { awk -v t="[$1]" 'substr($0, 1, 10) >= t' "$OUT/app.log"; }
 
@@ -605,7 +612,7 @@ test_off() {
         sleep 2
         local ip ifc
         ip="$(egress_ip)"; ifc="$(default_if)"
-        [ "$ip" = "$RUNNER_IP" ] && [[ "$ifc" != utun* ]] && pass off "traffic leaves from the runner again ($ip on $ifc)" \
+        outside_vpn "$ip" && [[ "$ifc" != utun* ]] && pass off "traffic leaves from the runner again ($ip on $ifc)" \
             || fail off "after disconnecting traffic leaves from ${ip:-nothing} on ${ifc:-?}"
         netstat -rn -f inet | awk '$1=="default"' | grep -q utun && fail off "a default route through utun is left" \
             || pass off "no default route through utun is left"
