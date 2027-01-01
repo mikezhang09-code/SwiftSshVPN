@@ -1100,7 +1100,7 @@ shows the Mac's own network was changing: no address, no route, network down, or
 could not be resolved. A server that refuses, times out or rejects the login still stops the
 job at once. Unit tests only; no Mac round is needed.
 
-### Sprint 23: jump hosts done properly; profile export and import (in progress)
+### Sprint 23: jump hosts done properly; profile export and import (merged, PR #33)
 
 From the review in `docs/jump-host-from-gosshvpn.md`:
 
@@ -1120,6 +1120,12 @@ Profile export and import: a JSON file with the profiles and their servers' know
 lines; no passwords, passphrases or key files. In the profile list's menu and as
 `swiftsshvpnctl export`/`import`; profiles are matched by name (skip, replace keeping the saved
 password, or keep both).
+Import takes several files or a folder (every export directly in it); both dialogs open in
+`~/.ssh` with a "Go to ~/.ssh" button.
+
+Mac check (2027-01-01, build `bb60451`): a structured jump profile (a GCP VPS through e2-ubuntu,
+each with its own key) connected in Full VPN and traffic left from the VPS; a one-profile export
+carried both hosts' keys.
 
 ## Review evidence and limitations
 
