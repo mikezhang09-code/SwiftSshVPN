@@ -2,7 +2,7 @@
 # End-to-end tests on a GitHub macOS runner, driven through swiftsshvpnctl. Run after
 # Scripts/ci/setup.sh. Writes everything to $OUT and exits non-zero if any check fails.
 #
-#   Scripts/ci/e2e.sh [test...]        default: connect switch sshonly files off
+#   Scripts/ci/e2e.sh [test...]        default: connect switch sshonly files jump profiles off
 #
 #   connect   Full VPN to ci-a1; traffic leaves from a1's address over a utun interface
 #   switch    change to ci-e2 by hand; the tunnel is kept and nothing leaves outside the VPN
@@ -17,6 +17,11 @@
 #             without traffic leaving outside the VPN, then go back to ci-a1 once unblocked
 #   speed     one download vs four at once through the tunnel, and a 100 MB SFTP download and
 #             upload through the Files code, plain and with 150 ms added (information only)
+#   jump      ci-jump: Full VPN with the system kill switch to a1's own sshd (127.0.0.1:22)
+#             through a1 as the jump host. Traffic leaves from a1; the jump host stays routed
+#             outside the tunnel; the hop runs with the app's options; killed workers come back
+#             through pf; SFTP goes through the jump host too
+#   profiles  export a profile with swiftsshvpnctl and import it again beside the original
 #   off       disconnect; traffic leaves from the runner's own address, no utun default route
 #
 # Faults are made on the runner (pf and dummynet), never on the VPSes.
@@ -26,7 +31,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 APP="${APP:-$ROOT/build/SwiftSshVPN.app}"
 CTL="$APP/Contents/Resources/swiftsshvpnctl"
 OUT="${OUT:-${RUNNER_TEMP:-/tmp}/swiftsshvpn-e2e}"
-TESTS="${*:-connect switch sshonly files off}"
+TESTS="${*:-connect switch sshonly files jump profiles off}"
 A1_HOST=168.138.193.187
 E2_HOST=138.2.31.190
 SOCKS=127.0.0.1:1088                       # the profiles' SOCKS port; the tunnel's way in
@@ -485,6 +490,98 @@ test_speed() {
     pass speed "measured (see speed.csv)"
 }
 
+test_jump() {
+    step "jump: ci-jump, through a1 to 127.0.0.1:22, system kill switch on"
+    local start took ip ifc route_if t0 t1 back leaks
+    start=$(now)
+    if ! ctl connect ci-jump --wait 120 > "$OUT/jump-connect.txt" 2>&1; then
+        fail jump "did not connect within 120 s: $(tail -1 "$OUT/jump-connect.txt")"
+        return
+    fi
+    took=$(( $(now) - start ))
+    ip="$(egress_ip)"; ifc="$(default_if)"
+    if [ "$ip" = "$A1_HOST" ] && [[ "$ifc" == utun* ]]; then
+        pass jump "connected in ${took} s; traffic leaves from $ip on $ifc"
+    else
+        fail jump "connected, but traffic leaves from ${ip:-nothing} on ${ifc:-?}"
+    fi
+    route_if="$(route -n get "$A1_HOST" 2>/dev/null | awk '/interface:/{print $2; exit}')"
+    [[ -n "$route_if" && "$route_if" != utun* ]] && pass jump "the jump host is routed outside the tunnel (via $route_if)" \
+        || fail jump "the jump host is routed via ${route_if:-nothing}"
+    ps -axo pid=,command= > "$OUT/jump-processes.txt"
+    # The hop: ssh -W to the VPS with the app's options, not a bare -J.
+    if grep -F -- "-W [127.0.0.1]:22" "$OUT/jump-processes.txt" | grep -F "StrictHostKeyChecking=yes" | grep -F "BatchMode=yes" \
+        | grep -qF "IdentitiesOnly=yes"; then
+        pass jump "the jump host's ssh runs with the app's host-key check, batch mode and key"
+    else
+        fail jump "no jump host ssh with the app's options (see jump-processes.txt)"
+    fi
+
+    # Kill the pool; with the kill switch on, it can only come back if pf lets ssh reach the jump host.
+    t0=$(now)
+    event "killing ci-jump's ssh workers"
+    pkill -TERM -f -- "-D 127.0.0.1:.*ProxyCommand=" || pkill -TERM -f "ProxyCommand=.*$A1_HOST"
+    back=""
+    for _ in $(seq 1 90); do
+        sleep 1
+        if on_profile ci-jump && [ "$(egress_ip)" = "$A1_HOST" ]; then back=$(now); break; fi
+    done
+    if [ -n "$back" ]; then
+        pass jump "back through the jump host $((back - t0)) s after its workers were killed"
+    else
+        fail jump "not back through the jump host within 90 s of killing its workers"
+    fi
+    t1=$(( ${back:-$(now)} + 2 ))
+    leaks="$(leaks_between "$t0" "$t1")"
+    [ -z "$leaks" ] && pass jump "nothing left outside the VPN meanwhile" \
+        || fail jump "traffic left outside the VPN: $(echo "$leaks" | head -3 | tr '\n' ';')"
+
+    # SFTP through the jump host, both ways.
+    local work="$OUT/jump-files"
+    mkdir -p "$work/back"
+    head -c 2097152 /dev/urandom > "$work/e2e-jump.bin"
+    if ctl upload "$work/e2e-jump.bin" --to '~' --profile ci-jump --existing replace --wait 180 > "$work/up.txt" 2>&1 \
+        && ctl download '~/e2e-jump.bin' --to "$work/back" --profile ci-jump --existing replace --wait 180 > "$work/down.txt" 2>&1 \
+        && cmp -s "$work/e2e-jump.bin" "$work/back/e2e-jump.bin"; then
+        pass jump "SFTP through the jump host: 2 MB up and back, byte for byte"
+    else
+        fail jump "SFTP through the jump host failed: $(tail -1 "$work/up.txt" "$work/down.txt" 2>/dev/null | tr '\n' ' ')"
+    fi
+}
+
+test_profiles() {
+    step "profiles: export ci-e2, import it beside the original"
+    local file="$OUT/profiles-export.json"
+    rm -f "$file"
+    if ! ctl export "$file" ci-e2 > "$OUT/profiles-export.txt" 2>&1; then
+        fail profiles "export failed: $(tail -1 "$OUT/profiles-export.txt")"
+        return
+    fi
+    python3 - "$file" "$E2_HOST" > "$OUT/profiles-check.txt" 2>&1 <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["format"] == "swiftsshvpn-profiles", data.get("format")
+assert [p["name"] for p in data["profiles"]] == ["ci-e2"], data["profiles"]
+assert any(line.startswith(sys.argv[2] + " ") for line in data["knownHosts"]), data["knownHosts"]
+text = open(sys.argv[1]).read()
+assert "BEGIN OPENSSH PRIVATE KEY" not in text
+print("ok")
+PY
+    grep -qx ok "$OUT/profiles-check.txt" && pass profiles "exported ci-e2 with its host keys and no key material" \
+        || fail profiles "the export is not as expected: $(tail -1 "$OUT/profiles-check.txt")"
+    if ctl import "$file" > "$OUT/profiles-import-skip.txt" 2>&1 && grep -q "0 added" "$OUT/profiles-import-skip.txt"; then
+        pass profiles "importing it again skips the existing profile"
+    else
+        fail profiles "import with the default (skip): $(head -1 "$OUT/profiles-import-skip.txt")"
+    fi
+    if ctl import "$file" --existing keep-both > "$OUT/profiles-import.txt" 2>&1 \
+        && ctl profiles | grep -q "ci-e2 (2)"; then
+        pass profiles "imported beside the original as \"ci-e2 (2)\""
+    else
+        fail profiles "import with keep-both: $(head -1 "$OUT/profiles-import.txt")"
+    fi
+}
+
 test_off() {
     step "off: disconnect"
     if ctl disconnect --wait 60 > /dev/null; then
@@ -502,7 +599,7 @@ test_off() {
 
 for t in $TESTS; do
     case "$t" in
-        connect|switch|sshonly|files|bigfile|lossy|failover|speed|off) "test_$t" ;;
+        connect|switch|sshonly|files|bigfile|lossy|failover|speed|jump|profiles|off) "test_$t" ;;
         *) fail setup "unknown test: $t" ;;
     esac
 done

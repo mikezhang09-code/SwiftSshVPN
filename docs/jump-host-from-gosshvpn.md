@@ -6,6 +6,24 @@ file was tested on a Mac. Each gap below says what to verify before changing it.
 
 Host names, users and addresses below are placeholders.
 
+**Status (Sprint 23, PR #33):** P1 and P2 are done; P4 and P6 in part (see below). P3 and P5
+are not started. Review notes added after checking the code at `8074076`:
+
+- **Missed in section 2:** when the OpenSSH pool failed for a jump profile, or a password
+  profile had no saved password, the app fell back to the built-in client, which has no jump
+  support and connected to the VPS directly. Sprint 23 removes that fallback for jump profiles.
+- **Missed in P2:** the `-J` hop inherits the app's password helper, so a jump host asking for a
+  password was answered with the VPS's password. The helper now refuses any prompt that names a
+  jump host, and the structured hop is started without it unless it uses the VPS's own key.
+- **P4:** SwiftSshVPN has no per-profile connection test, so P4 applies to the diagnostics only
+  (not changed in Sprint 23).
+- **Runner test:** a1's sshd already allows the CI user's forwarding (`PermitOpen any`), so the
+  "VPS through itself" test needed no server change.
+- **P6 done:** jump host fields with "Copy from" a saved profile, the free-text `-J` under
+  "Advanced", "via host" in the profile list, the jump host in the support bundle. Export and
+  import of profiles, including both hosts' known_hosts lines (without key files or secrets;
+  GoSshVPN's encrypted export with keys is not copied).
+
 ---
 
 ## 1. What GoSshVPN now does

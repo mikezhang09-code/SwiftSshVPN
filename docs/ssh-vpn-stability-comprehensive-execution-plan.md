@@ -1091,7 +1091,7 @@ profiles), the switch tests going back to the start network by themselves, a `sl
 (sleep and wake by `pmset`, VPN back within 60 s, no leak), and `Scripts/mac-round.sh`
 (update, rebuild only when needed, run, upload). Rounds 28 to 28d: `docs/sprint21-mac-validation.md`.
 
-### Sprint 22: a transfer's first connection survives a network change (in progress)
+### Sprint 22: a transfer's first connection survives a network change (merged, PR #32)
 
 Rounds 28 and 28b: an upload started a few seconds after a Wi-Fi change stopped at once with
 "Can't assign requested address", because only a job that had already connected reconnected.
@@ -1099,6 +1099,27 @@ Now the first connection is tried again for up to 30 s (`firstConnectLimit`) whe
 shows the Mac's own network was changing: no address, no route, network down, or a name that
 could not be resolved. A server that refuses, times out or rejects the login still stops the
 job at once. Unit tests only; no Mac round is needed.
+
+### Sprint 23: jump hosts done properly; profile export and import (in progress)
+
+From the review in `docs/jump-host-from-gosshvpn.md`:
+
+1. A jump profile never falls back to the built-in (libssh2) client, which would connect to
+   the VPS directly, past the jump host. A clear error names the jump host instead.
+2. Full VPN, the system kill switch, held-tunnel failover and the address cache use the first
+   hop (the jump host), not the VPS. The VPS's name is never looked up on the Mac.
+3. Jump host fields (host, port, user, key; defaults from the VPS) build one hardened
+   `ProxyCommand` for the tunnel, the terminal and SFTP: the app's known_hosts, host-key check,
+   key, batch mode, no password sent to the jump host. The jump host's key is shown for
+   approval like a VPS's. The free-text `-J` stays for chains. The password helper now refuses
+   any prompt that names a jump host.
+4. Runner tests `jump` (Full VPN + kill switch through a1 to its own 127.0.0.1:22, workers
+   killed, SFTP) and `profiles`.
+
+Profile export and import: a JSON file with the profiles and their servers' known_hosts
+lines; no passwords, passphrases or key files. In the profile list's menu and as
+`swiftsshvpnctl export`/`import`; profiles are matched by name (skip, replace keeping the saved
+password, or keep both).
 
 ## Review evidence and limitations
 

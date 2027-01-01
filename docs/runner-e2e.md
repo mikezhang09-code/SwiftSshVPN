@@ -19,6 +19,8 @@ VPSes, on every pull request, on `main` and by hand (Actions > VPN end-to-end > 
 | switch | change to ci-e2 by hand: tunnel kept, nothing outside the VPN | always |
 | sshonly | the SSH-only profile is refused and the VPN stays put | always |
 | files | 20 MB to ci-a1 and back over SFTP, identical; large enough to go over several connections (Sprint 20) | always |
+| jump | ci-jump: Full VPN with the system kill switch to a1's own sshd (127.0.0.1:22), through a1 as the jump host. Traffic leaves from a1; a1 is routed outside the tunnel; the jump host's ssh runs with the app's host-key check, batch mode and key; killed workers come back through pf with nothing outside the VPN; 2 MB over SFTP through the jump host and back (Sprint 23) | always |
+| profiles | `swiftsshvpnctl export` of ci-e2 holds it and its host keys, no key material; importing it again skips it; `--existing keep-both` adds "ci-e2 (2)" (Sprint 23) | always |
 | off | disconnect: runner's own address again, no utun default route left | always |
 | bigfile | 512 MB to ci-a1 and back, with one SFTP connection killed at 30% each way: several connections used, the copy reconnects and resumes (at most 64 MB sent again), identical (Sprint 20) | full |
 | lossy | 10% loss + 100 ms on the line to a1 for 3 min: stays on a1, no full reconnect | full |
@@ -37,6 +39,11 @@ the tunnel reaches it. A full run moves about 2.2 GB out of a1.
 | ci-a1 | a1-ubuntu, 168.138.193.187 | yes |
 | ci-e2 | e2-ubuntu, 138.2.31.190 | yes |
 | ci-sshonly | a1-ubuntu | no (SSH and files only) |
+| ci-jump | a1-ubuntu's own sshd at 127.0.0.1:22, through a1-ubuntu as the jump host; system kill switch on | yes |
+
+The jump test needs no change on a1: its sshd already allows the CI user's forwarding
+(`AllowTcpForwarding yes`, `PermitOpen any`). The target's host keys are a1's own, added under
+`127.0.0.1` to the app's known_hosts only (`Scripts/ci/setup.sh`).
 
 ## The CI user on the VPSes
 
@@ -46,8 +53,9 @@ Both VPSes have a user `sshvpn-ci` (created 2026-12-27) with a locked password a
     restrict,port-forwarding,command="/usr/lib/openssh/sftp-server" ssh-ed25519 ... sshvpn-ci
 
 It can forward ports (the VPN) and use SFTP; it cannot run commands, get a terminal or use sudo.
-Runs keep three files in its home on a1, replaced each time: `e2e-files.bin` (20 MB),
-`e2e-big.bin` (512 MB, the bigfile test) and `100MB.bin` (the speed test's upload). Until 2026-12-27 the files test used a new name each run;
+Runs keep four files in its home on a1, replaced each time: `e2e-files.bin` (20 MB),
+`e2e-big.bin` (512 MB, the bigfile test), `100MB.bin` (the speed test's upload) and
+`e2e-jump.bin` (2 MB, the jump test). Until 2026-12-27 the files test used a new name each run;
 the nine files that left were deleted.
 Anyone with the key could use the VPSes as a proxy and reach services that listen only on their
 loopback (on a1 that includes the speed-test file server). To revoke it at once, empty that file on both VPSes; to replace it, make a new key, put
