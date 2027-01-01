@@ -845,16 +845,23 @@ struct MainView: View {
         }
     }
 
-    /// Reads an export file, says what it would do, and applies it once confirmed.
+    /// Reads export files, or every export in chosen folders, says what it would do, and
+    /// applies it once confirmed.
     private func importProfiles() {
         let panel = NSOpenPanel()
         panel.title = "Import Profiles"
-        panel.allowedContentTypes = [.json]
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        panel.message = "Choose export files, or a folder to import every export in it."
+        panel.prompt = "Import"
+        // Any file: the contents decide, so an export without the .json ending works too.
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.showsHiddenFiles = true
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let urls = panel.urls
+        let source = urls.count == 1 ? urls[0].path : "\(urls.count) items"
         do {
-            let data = try Data(contentsOf: url)
-            let skipPlan = try store.planImport(data, policy: .skip)
+            let skipPlan = try store.planImport(urls, policy: .skip)
             var policy = ProfileImportPolicy.skip
             if !skipPlan.skipped.isEmpty {
                 let alert = NSAlert()
@@ -871,7 +878,7 @@ struct MainView: View {
                 default: return
                 }
             }
-            let plan = try store.planImport(data, policy: policy)
+            let plan = try store.planImport(urls, policy: policy)
             if let activeId = vpn.activeProfileID, vpn.state.isConnected || vpn.state.isBusy,
                let active = store.profiles.first(where: { $0.id == activeId }),
                plan.replaced.contains(where: { $0.compare(active.name, options: .caseInsensitive) == .orderedSame }) {
@@ -879,8 +886,11 @@ struct MainView: View {
                 return
             }
             try store.applyImport(plan)
-            vpn.appendLog("[Profiles] imported \(url.path): \(plan.summary)")
+            vpn.appendLog("[Profiles] imported \(source): \(plan.summary)")
             var text = plan.summary.prefix(1).uppercased() + plan.summary.dropFirst() + "."
+            if !plan.passedOver.isEmpty {
+                text += "\n\nNot profile exports, passed over: " + plan.passedOver.joined(separator: ", ")
+            }
             if !plan.warnings.isEmpty { text += "\n\nTo check:\n" + plan.warnings.map { "• \($0)" }.joined(separator: "\n") }
             showAlert("Profiles imported", text)
         } catch {

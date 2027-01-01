@@ -21,6 +21,8 @@ struct ProfileExportFile: Codable, Equatable {
 struct ProfileImportPlan: Equatable {
     /// The profile list after the import, in order: existing ones first, new ones after.
     var profiles: [VPNProfile]
+    /// Files in a chosen folder that are not profile exports.
+    var passedOver: [String] = []
     var added: [String] = []
     var replaced: [String] = []
     var skipped: [String] = []
@@ -51,12 +53,16 @@ enum ProfileTransferError: Error, LocalizedError, Equatable {
     case notAnExport
     case newerVersion(Int)
     case noProfiles
+    case missing(String)
+    case noExportIn(String)
 
     var errorDescription: String? {
         switch self {
         case .notAnExport: return "This file is not a SwiftSshVPN profile export."
         case .newerVersion(let version): return "This file was exported by a newer SwiftSshVPN (format \(version)); update the app to import it."
         case .noProfiles: return "The file has no profiles."
+        case .missing(let path): return "\(path) does not exist."
+        case .noExportIn(let name): return "\(name) has no SwiftSshVPN profile export in it."
         }
     }
 }
@@ -142,6 +148,52 @@ enum ProfileTransfer {
             return ProfileExportFile(profiles: profiles)
         }
         throw ProfileTransferError.notAnExport
+    }
+
+    /// Reads every export among `urls`. A folder stands for the files directly in it (not its
+    /// subfolders or hidden files). Files in a folder that are not exports are passed over and
+    /// named in `passedOver`; a file chosen on its own that is not an export is an error.
+    /// Profiles and host keys are put together in the order found.
+    static func readAll(_ urls: [URL]) throws -> (file: ProfileExportFile, passedOver: [String]) {
+        var profiles: [VPNProfile] = []
+        var knownHosts: [String] = []
+        var passedOver: [String] = []
+        var readAny = false
+        let fm = FileManager.default
+        for url in urls {
+            var isFolder: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isFolder) else {
+                throw ProfileTransferError.missing(url.path)
+            }
+            let files: [URL]
+            if isFolder.boolValue {
+                let children = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isRegularFileKey],
+                                                            options: [.skipsHiddenFiles])) ?? []
+                files = children
+                    .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+                    .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            } else {
+                files = [url]
+            }
+            for file in files {
+                do {
+                    // Export files are small; anything large is something else.
+                    let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    guard size <= 16 * 1024 * 1024 else { throw ProfileTransferError.notAnExport }
+                    let read = try self.read(Data(contentsOf: file))
+                    profiles += read.profiles
+                    knownHosts += read.knownHosts
+                    readAny = true
+                } catch {
+                    guard isFolder.boolValue else { throw error }
+                    passedOver.append(file.lastPathComponent)
+                }
+            }
+        }
+        guard readAny else {
+            throw urls.count == 1 ? ProfileTransferError.noExportIn(urls[0].lastPathComponent) : ProfileTransferError.notAnExport
+        }
+        return (ProfileExportFile(profiles: profiles, knownHosts: knownHosts), passedOver)
     }
 
     /// Works out the import. Profiles are matched by name, ignoring case. A replaced profile

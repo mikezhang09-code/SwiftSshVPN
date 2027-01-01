@@ -95,9 +95,9 @@ public enum ControlArguments {
       wait connected|disconnected|transfer [--profile <name>] [--timeout S]
       export <file> [<profile>...]    write the profiles (all, or the ones named) and their
                                       servers' host keys to a file; no passwords or key files
-      import <file> [--existing skip|replace|keep-both]
-                                      add the profiles in an export file; a profile with the same
-                                      name is skipped by default
+      import <file or folder> [--existing skip|replace|keep-both]
+                                      add the profiles in an export file, or in every export file
+                                      in a folder; a profile with the same name is skipped by default
 
     Paths on the VPS are relative to its home folder; ~/ is accepted. Turn the tool on in the
     app first: Preferences > Allow command-line control.
@@ -229,7 +229,7 @@ public enum ControlArguments {
                 existing = value
             }
             if let flag = rest.first(where: { $0.hasPrefix("--") }) { throw ControlUsageError("Unknown option: \(flag)") }
-            guard rest.count == 1 else { throw ControlUsageError("import needs one file name.") }
+            guard rest.count == 1 else { throw ControlUsageError("import needs one file or folder.") }
             return ControlInvocation(
                 request: ControlRequest(command: .importProfiles, paths: [local(rest[0])], existing: existing),
                 json: json

@@ -526,11 +526,13 @@ final class ProfileStore: ObservableObject {
         try ProfileTransfer.export(selection ?? profiles, knownHostsFiles: exportKnownHostsFiles, build: BuildInfo.commit)
     }
 
-    /// What importing `data` would do; changes nothing.
-    func planImport(_ data: Data, policy: ProfileImportPolicy) throws -> ProfileImportPlan {
-        let file = try ProfileTransfer.read(data)
+    /// What importing the export files, or folders of them, at `urls` would do; changes nothing.
+    func planImport(_ urls: [URL], policy: ProfileImportPolicy) throws -> ProfileImportPlan {
+        let (file, passedOver) = try ProfileTransfer.readAll(urls)
         let known = (try? String(contentsOfFile: knownHostsPath, encoding: .utf8)) ?? ""
-        return ProfileTransfer.plan(file, into: profiles, policy: policy, existingKnownHosts: known)
+        var plan = ProfileTransfer.plan(file, into: profiles, policy: policy, existingKnownHosts: known)
+        plan.passedOver = passedOver
+        return plan
     }
 
     /// Applies a plan from `planImport`: the profile list, then the new host keys.

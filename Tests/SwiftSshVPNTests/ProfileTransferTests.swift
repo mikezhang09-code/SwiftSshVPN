@@ -122,6 +122,54 @@ final class ProfileTransferTests: XCTestCase {
         XCTAssertEqual(plan.summary, "2 added")
     }
 
+    private func folder() throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("import-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    func testAFolderImportsEveryExportInIt() throws {
+        let dir = try folder()
+        var first = ProfileExportFile(profiles: [profile("b", host: "b")])
+        first.knownHosts = ["b ssh-ed25519 \(key)"]
+        try JSONEncoder().encode(first).write(to: dir.appendingPathComponent("2-second.json"))
+        // No .json ending: the contents decide.
+        try JSONEncoder().encode(ProfileExportFile(profiles: [profile("a", host: "a")])).write(to: dir.appendingPathComponent("1-first.export"))
+        try Data("not json".utf8).write(to: dir.appendingPathComponent("notes.txt"))
+        try JSONEncoder().encode(ProfileExportFile(profiles: [profile("hidden", host: "h")])).write(to: dir.appendingPathComponent(".hidden.json"))
+        let sub = dir.appendingPathComponent("sub")
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        try JSONEncoder().encode(ProfileExportFile(profiles: [profile("deeper", host: "d")])).write(to: sub.appendingPathComponent("x.json"))
+
+        let (file, passedOver) = try ProfileTransfer.readAll([dir])
+        XCTAssertEqual(file.profiles.map(\.name), ["a", "b"], "in name order; hidden files and subfolders left out")
+        XCTAssertEqual(file.knownHosts, ["b ssh-ed25519 \(key)"])
+        XCTAssertEqual(passedOver, ["notes.txt"])
+    }
+
+    func testSeveralFilesAndFolders() throws {
+        let one = try folder(), two = try folder()
+        try JSONEncoder().encode(ProfileExportFile(profiles: [profile("a", host: "a")])).write(to: one.appendingPathComponent("a.json"))
+        try JSONEncoder().encode([profile("b", host: "b")]).write(to: two.appendingPathComponent("profiles.json"))
+        let (file, _) = try ProfileTransfer.readAll([one.appendingPathComponent("a.json"), two])
+        XCTAssertEqual(file.profiles.map(\.name), ["a", "b"])
+    }
+
+    func testAChosenFileThatIsNotAnExportIsAnError() throws {
+        let dir = try folder()
+        let junk = dir.appendingPathComponent("junk.json")
+        try Data("{}".utf8).write(to: junk)
+        XCTAssertThrowsError(try ProfileTransfer.readAll([junk]))
+        XCTAssertThrowsError(try ProfileTransfer.readAll([dir.appendingPathComponent("gone.json")])) {
+            XCTAssertEqual($0 as? ProfileTransferError, .missing(dir.appendingPathComponent("gone.json").path))
+        }
+        let empty = try folder()
+        XCTAssertThrowsError(try ProfileTransfer.readAll([empty])) {
+            XCTAssertEqual($0 as? ProfileTransferError, .noExportIn(empty.lastPathComponent))
+        }
+    }
+
     func testTheSameNameTwiceInOneFileCountsOnce() {
         let file = ProfileExportFile(profiles: [profile("x", host: "1"), profile("X", host: "2")])
         let plan = ProfileTransfer.plan(file, into: [], policy: .replace, existingKnownHosts: "", fileExists: { _ in true })

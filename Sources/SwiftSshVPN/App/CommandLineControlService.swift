@@ -183,8 +183,7 @@ final class CommandLineControlService {
         }
         let plan: ProfileImportPlan
         do {
-            let data = try Data(contentsOf: URL(fileURLWithPath: path))
-            plan = try store.planImport(data, policy: policy)
+            plan = try store.planImport([URL(fileURLWithPath: path)], policy: policy)
         } catch {
             return .failure("\(path) could not be imported: \(error.localizedDescription)")
         }
@@ -201,6 +200,7 @@ final class CommandLineControlService {
         vpn.appendLog("[CLI] imported \(path): \(plan.summary)")
         var lines = plan.added.map { "added: \($0)" } + plan.replaced.map { "replaced: \($0)" }
             + plan.skipped.map { "skipped: \($0)" }
+        lines += plan.passedOver.map { "not an export, passed over: \($0)" }
         lines += plan.warnings.map { "warning: \($0)" }
         return ControlResponse(ok: true, message: "Imported: \(plan.summary).", lines: lines)
     }
