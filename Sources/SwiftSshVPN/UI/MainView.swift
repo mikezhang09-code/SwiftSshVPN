@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 enum DetailTab: String, CaseIterable, Identifiable {
     case logs = "Logs"
@@ -54,6 +55,11 @@ struct MainView: View {
                                     Text("\(profile.username)@\(profile.hostname):\(String(profile.port))")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
+                                    if profile.hasJumpHost {
+                                        Text("via \(JumpHost.firstHop(of: profile).host)")
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
                                 }
                                 Spacer()
                                 if !profile.vpnAllowed {
@@ -94,6 +100,20 @@ struct MainView: View {
                     }
                     .help("Import from ~/.ssh/config")
                     .disabled(vpn.state.isConnected || vpn.state.isBusy)
+                    Menu {
+                        Button("Export All Profiles…") { exportProfiles(nil) }
+                            .disabled(store.profiles.isEmpty)
+                        if let current = store.selectedProfile {
+                            Button("Export \(current.name)…") { exportProfiles([current]) }
+                        }
+                        Divider()
+                        Button("Import Profiles…") { importProfiles() }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down.square")
+                    }
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Export or import profiles")
                     Spacer()
                     if let current = store.selectedProfile {
                         Button {
@@ -804,6 +824,91 @@ struct MainView: View {
         }
     }
 
+    // MARK: - Profile export and import
+
+    /// Writes `selection`, or every profile, to a file the user picks.
+    private func exportProfiles(_ selection: [VPNProfile]?) {
+        let panel = NSSavePanel()
+        panel.title = "Export Profiles"
+        panel.allowedContentTypes = [.json]
+        let day = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withFullDate])
+        panel.nameFieldStringValue = selection?.count == 1
+            ? "\(selection![0].name).swiftsshvpn.json" : "swiftsshvpn-profiles-\(day).json"
+        let sshFolder = SshFolderButton.attach(to: panel)
+        let answer = withExtendedLifetime(sshFolder) { panel.runModal() }
+        guard answer == .OK, let url = panel.url else { return }
+        do {
+            try store.exportProfiles(selection).write(to: url, options: .atomic)
+            vpn.appendLog("[Profiles] \(selection?.count ?? store.profiles.count) profile(s) exported to \(url.path)")
+            showAlert("Profiles exported",
+                      "\(selection?.count ?? store.profiles.count) profile(s) and their servers' host keys were written to \(url.lastPathComponent).\n\nPasswords, passphrases and private key files are not in it; keys are referred to by path.")
+        } catch {
+            showAlert("Export failed", error.localizedDescription)
+        }
+    }
+
+    /// Reads export files, or every export in chosen folders, says what it would do, and
+    /// applies it once confirmed.
+    private func importProfiles() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Profiles"
+        panel.message = "Choose export files, or a folder to import every export in it."
+        panel.prompt = "Import"
+        // Any file: the contents decide, so an export without the .json ending works too.
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.showsHiddenFiles = true
+        let sshFolder = SshFolderButton.attach(to: panel)
+        let answer = withExtendedLifetime(sshFolder) { panel.runModal() }
+        guard answer == .OK, !panel.urls.isEmpty else { return }
+        let urls = panel.urls
+        let source = urls.count == 1 ? urls[0].path : "\(urls.count) items"
+        do {
+            let skipPlan = try store.planImport(urls, policy: .skip)
+            var policy = ProfileImportPolicy.skip
+            if !skipPlan.skipped.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = "Some profiles are already here"
+                alert.informativeText = "Already here: \(skipPlan.skipped.joined(separator: ", ")).\n\nReplace keeps each one's saved password. Keep Both adds the imported ones with a number after the name."
+                alert.addButton(withTitle: "Skip Them")
+                alert.addButton(withTitle: "Replace")
+                alert.addButton(withTitle: "Keep Both")
+                alert.addButton(withTitle: "Cancel")
+                switch alert.runModal() {
+                case .alertFirstButtonReturn: policy = .skip
+                case .alertSecondButtonReturn: policy = .replace
+                case .alertThirdButtonReturn: policy = .keepBoth
+                default: return
+                }
+            }
+            let plan = try store.planImport(urls, policy: policy)
+            if let activeId = vpn.activeProfileID, vpn.state.isConnected || vpn.state.isBusy,
+               let active = store.profiles.first(where: { $0.id == activeId }),
+               plan.replaced.contains(where: { $0.compare(active.name, options: .caseInsensitive) == .orderedSame }) {
+                showAlert("Disconnect first", "\(active.name) is in use. Disconnect before replacing it, or choose Skip Them.")
+                return
+            }
+            try store.applyImport(plan)
+            vpn.appendLog("[Profiles] imported \(source): \(plan.summary)")
+            var text = plan.summary.prefix(1).uppercased() + plan.summary.dropFirst() + "."
+            if !plan.passedOver.isEmpty {
+                text += "\n\nNot profile exports, passed over: " + plan.passedOver.joined(separator: ", ")
+            }
+            if !plan.warnings.isEmpty { text += "\n\nTo check:\n" + plan.warnings.map { "• \($0)" }.joined(separator: "\n") }
+            showAlert("Profiles imported", text)
+        } catch {
+            showAlert("Import failed", error.localizedDescription)
+        }
+    }
+
+    private func showAlert(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
+    }
+
     private func formatBytes(_ bytes: UInt64) -> String {
         ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
     }
@@ -825,6 +930,7 @@ struct ProfileEditorSheet: View {
     @State private var customBypassText: String
     @State private var customProxyText: String
     @State private var dnsServersText: String
+    @State private var jumpPortText: String
     @State private var discoveredKeys: [String] = []
 
     init(store: ProfileStore, profile: VPNProfile) {
@@ -835,6 +941,36 @@ struct ProfileEditorSheet: View {
         self._customBypassText = State(initialValue: profile.customBypassCIDRs.joined(separator: ", "))
         self._customProxyText = State(initialValue: profile.customProxyCIDRs.joined(separator: ", "))
         self._dnsServersText = State(initialValue: profile.dnsServers.joined(separator: ", "))
+        self._jumpPortText = State(initialValue: profile.jumpPort > 0 ? String(profile.jumpPort) : "")
+    }
+
+    /// Saved profiles that can serve as this one's jump host: not itself, and without their own.
+    private var jumpCandidates: [VPNProfile] {
+        store.profiles.filter { $0.id != profile.id && !$0.hasJumpHost && !$0.hostname.isEmpty }
+    }
+
+    /// The profile as it would be saved, for checking the jump host fields.
+    private var profileWithJumpPort: VPNProfile {
+        var copy = profile
+        let text = jumpPortText.trimmingCharacters(in: .whitespaces)
+        copy.jumpPort = text.isEmpty ? 0 : (Int(text) ?? -1)
+        return copy
+    }
+
+    private var jumpProblem: String? {
+        if Int(jumpPortText.trimmingCharacters(in: .whitespaces)) == nil, !jumpPortText.trimmingCharacters(in: .whitespaces).isEmpty {
+            return "The jump port must be a number."
+        }
+        return JumpHost.validationError(profileWithJumpPort)
+    }
+
+    private func copyJump(from source: VPNProfile) {
+        profile.jumpHost = source.hostname
+        jumpPortText = source.port == 22 ? "" : String(source.port)
+        profile.jumpUser = source.username == profile.username ? "" : source.username
+        let key = source.authMode == .sshKey ? source.privateKeyPath : ""
+        profile.jumpKeyPath = key == profile.privateKeyPath ? "" : key
+        profile.proxyJump = ""
     }
 
     var body: some View {
@@ -845,7 +981,38 @@ struct ProfileEditorSheet: View {
                     TextField("Hostname / IP", text: $profile.hostname)
                     TextField("Port", value: $profile.port, format: .number)
                     TextField("Username", text: $profile.username)
-                    TextField("ProxyJump (-J, optional)", text: $profile.proxyJump)
+                }
+
+                Section("Jump host (optional)") {
+                    HStack {
+                        TextField("Jump host (name or address)", text: $profile.jumpHost)
+                        Menu("Copy from") {
+                            ForEach(jumpCandidates) { candidate in
+                                Button("\(candidate.name) (\(candidate.username)@\(candidate.hostname))") { copyJump(from: candidate) }
+                            }
+                        }
+                        .disabled(jumpCandidates.isEmpty)
+                        .fixedSize()
+                    }
+                    if !profile.jumpHost.trimmingCharacters(in: .whitespaces).isEmpty {
+                        TextField("Jump port (22)", text: $jumpPortText)
+                        TextField("Jump user (same as the VPS)", text: $profile.jumpUser)
+                        TextField("Jump key (same as the VPS)", text: $profile.jumpKeyPath)
+                        Text("The VPS is reached through this host. Full VPN and the kill switch keep the jump host reachable, and its key is checked like the VPS's. It needs AllowTcpForwarding for this user.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    DisclosureGroup("Advanced: ProxyJump text (-J)") {
+                        TextField("e.g. user@bastion or host1,host2", text: $profile.proxyJump)
+                        Text("Passed to ssh as -J. The hops use your ~/.ssh/config for their keys and host keys, not this app's settings. Use the fields above unless you need a chain.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    if let jumpProblem {
+                        Text(jumpProblem)
+                            .font(.caption)
+                            .foregroundColor(.red)
+                    }
                 }
 
                 Section("Authentication") {
@@ -985,6 +1152,15 @@ struct ProfileEditorSheet: View {
                     profile.customProxyCIDRs = SplitTunnelCIDR.parseList(customProxyText)
                     let parsedDns = SplitTunnelCIDR.parseIPList(dnsServersText)
                     profile.dnsServers = parsedDns.isEmpty ? ["1.1.1.1", "8.8.8.8"] : parsedDns
+                    profile.jumpHost = profile.jumpHost.trimmingCharacters(in: .whitespacesAndNewlines)
+                    profile.jumpUser = profile.jumpUser.trimmingCharacters(in: .whitespacesAndNewlines)
+                    profile.jumpKeyPath = profile.jumpKeyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    profile.proxyJump = profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines)
+                    profile.jumpPort = profile.jumpHost.isEmpty ? 0 : max(0, profileWithJumpPort.jumpPort)
+                    if profile.jumpHost.isEmpty {
+                        profile.jumpUser = ""
+                        profile.jumpKeyPath = ""
+                    }
                     store.upsert(profile)
                     store.setPassword(password, for: profile)
                     store.setPassphrase(passphrase, for: profile)
@@ -992,7 +1168,7 @@ struct ProfileEditorSheet: View {
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(profile.name.trimmingCharacters(in: .whitespaces).isEmpty || profile.hostname.trimmingCharacters(in: .whitespaces).isEmpty || profile.username.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(profile.name.trimmingCharacters(in: .whitespaces).isEmpty || profile.hostname.trimmingCharacters(in: .whitespaces).isEmpty || profile.username.trimmingCharacters(in: .whitespaces).isEmpty || jumpProblem != nil)
             }
             .padding()
         }
@@ -1410,5 +1586,44 @@ struct VpsBbrSheet: View {
         } message: {
             Text("Writes /etc/sysctl.d/99-swiftsshvpn-bbr.conf and runs sysctl -p on the selected VPS (requires root or passwordless sudo).")
         }
+    }
+}
+
+/// Opens the profile export and import dialogs in ~/.ssh, next to the keys, with a button that
+/// goes back there after browsing elsewhere (another disk, a shared or synced folder).
+@MainActor
+final class SshFolderButton: NSObject {
+    static var sshFolder: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+    }
+
+    private weak var panel: NSSavePanel?
+
+    private init(panel: NSSavePanel) {
+        self.panel = panel
+    }
+
+    @objc private func goToSshFolder() {
+        panel?.directoryURL = Self.sshFolder
+    }
+
+    /// Keep the result alive while the panel runs: the button's target is weak.
+    static func attach(to panel: NSSavePanel) -> SshFolderButton {
+        let helper = SshFolderButton(panel: panel)
+        var isFolder: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: sshFolder.path, isDirectory: &isFolder) && isFolder.boolValue
+        if exists { panel.directoryURL = sshFolder }
+
+        let button = NSButton(title: "Go to ~/.ssh", target: helper, action: #selector(goToSshFolder))
+        button.bezelStyle = .rounded
+        button.isEnabled = exists
+        button.toolTip = "Show your ~/.ssh folder"
+        button.sizeToFit()
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: button.frame.width + 24, height: button.frame.height + 16))
+        button.frame.origin = NSPoint(x: 12, y: 8)
+        container.addSubview(button)
+        panel.accessoryView = container
+        (panel as? NSOpenPanel)?.isAccessoryViewDisclosed = true
+        return helper
     }
 }

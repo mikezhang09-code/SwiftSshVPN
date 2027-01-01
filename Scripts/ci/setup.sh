@@ -29,6 +29,9 @@ chmod 600 "$KEY"
 ssh-keygen -y -f "$KEY" > /dev/null || { echo "CI_SSH_KEY is not a usable private key" >&2; exit 1; }
 grep -v '^#' "$ROOT/Scripts/ci/known_hosts" > "$SUPPORT/known_hosts"
 grep -v '^#' "$ROOT/Scripts/ci/known_hosts" >> "$HOME/.ssh/known_hosts"
+# The jump test reaches a1's own sshd at 127.0.0.1:22 through a1: the same host keys, under
+# 127.0.0.1. Only in the app's file, so nothing else on the runner trusts them for localhost.
+grep "^$A1_HOST " "$ROOT/Scripts/ci/known_hosts" | sed "s/^$A1_HOST /127.0.0.1 /" >> "$SUPPORT/known_hosts"
 umask 022
 
 echo "== Profiles"
@@ -44,7 +47,16 @@ EOF
     echo "["
     profile ci-a1      11111111-0000-4000-8000-0000000000a1 "$A1_HOST" true;  echo ","
     profile ci-e2      11111111-0000-4000-8000-0000000000e2 "$E2_HOST" true;  echo ","
-    profile ci-sshonly 11111111-0000-4000-8000-00000000005f "$A1_HOST" false
+    profile ci-sshonly 11111111-0000-4000-8000-00000000005f "$A1_HOST" false; echo ","
+    # Through a1 to a1's own sshd on its loopback, with the system kill switch on: the jump host
+    # must be routed outside the tunnel and allowed through pf.
+    cat <<EOF
+  {"id":"11111111-0000-4000-8000-0000000000a3","name":"ci-jump","hostname":"127.0.0.1","port":22,
+   "username":"$CI_USER","authMode":"SSH Key","privateKeyPath":"$KEY","proxyMode":"Full VPN (utun)",
+   "vpnAllowed":true,"autoReconnect":true,"killSwitch":false,"systemKillSwitch":true,
+   "bypassLAN":true,"bypassChinaIPs":false,"sshPoolSize":2,"autoFailoverAfterAttempts":3,
+   "jumpHost":"$A1_HOST"}
+EOF
     echo "]"
 } > "$SUPPORT/profiles.json"
 plutil -lint "$SUPPORT/profiles.json" >/dev/null 2>&1 || python3 -m json.tool "$SUPPORT/profiles.json" >/dev/null

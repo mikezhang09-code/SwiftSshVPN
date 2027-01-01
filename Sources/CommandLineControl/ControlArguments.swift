@@ -93,6 +93,11 @@ public enum ControlArguments {
                                       transfer options: --profile <name> (default: the one in use),
                                       --existing skip|replace|keep-both (default skip), --wait S
       wait connected|disconnected|transfer [--profile <name>] [--timeout S]
+      export <file> [<profile>...]    write the profiles (all, or the ones named) and their
+                                      servers' host keys to a file; no passwords or key files
+      import <file or folder> [--existing skip|replace|keep-both]
+                                      add the profiles in an export file, or in every export file
+                                      in a folder; a profile with the same name is skipped by default
 
     Paths on the VPS are relative to its home folder; ~/ is accepted. Turn the tool on in the
     app first: Preferences > Allow command-line control.
@@ -207,6 +212,28 @@ public enum ControlArguments {
             default: throw ControlUsageError("wait needs connected, disconnected or transfer.")
             }
             return ControlInvocation(request: nil, wait: target, waitSeconds: timeout > 0 ? timeout : 60, json: json)
+        case "export":
+            guard let file = rest.first else { throw ControlUsageError("export needs a file name.") }
+            if let flag = rest.first(where: { $0.hasPrefix("--") }) { throw ControlUsageError("Unknown option: \(flag)") }
+            let names = Array(rest.dropFirst())
+            return ControlInvocation(
+                request: ControlRequest(command: .exportProfiles, paths: [local(file)], names: names.isEmpty ? nil : names),
+                json: json
+            )
+        case "import":
+            var existing = ControlExisting.skip
+            if let text = try option("--existing") {
+                guard let value = ControlExisting(rawValue: text) else {
+                    throw ControlUsageError("--existing takes skip, replace or keep-both.")
+                }
+                existing = value
+            }
+            if let flag = rest.first(where: { $0.hasPrefix("--") }) { throw ControlUsageError("Unknown option: \(flag)") }
+            guard rest.count == 1 else { throw ControlUsageError("import needs one file or folder.") }
+            return ControlInvocation(
+                request: ControlRequest(command: .importProfiles, paths: [local(rest[0])], existing: existing),
+                json: json
+            )
         case "help", "--help", "-h":
             throw ControlUsageError("")
         default:

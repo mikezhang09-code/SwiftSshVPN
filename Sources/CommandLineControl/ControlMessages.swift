@@ -11,6 +11,10 @@ public enum ControlCommand: String, Codable, Sendable, CaseIterable {
     case log
     case upload
     case download
+    /// Write the profiles, or the named ones, to `paths[0]`.
+    case exportProfiles = "export"
+    /// Add the profiles in the file `paths[0]`.
+    case importProfiles = "import"
 }
 
 /// What to do with a file whose name is already used at the destination.
@@ -31,6 +35,8 @@ public struct ControlRequest: Codable, Equatable, Sendable {
     public var existing: ControlExisting?
     /// For `log`: how many lines.
     public var count: Int?
+    /// For `export`: the profiles to write; all when nil.
+    public var names: [String]?
 
     public init(
         command: ControlCommand,
@@ -38,7 +44,8 @@ public struct ControlRequest: Codable, Equatable, Sendable {
         paths: [String]? = nil,
         destination: String? = nil,
         existing: ControlExisting? = nil,
-        count: Int? = nil
+        count: Int? = nil,
+        names: [String]? = nil
     ) {
         self.command = command
         self.profile = profile
@@ -46,6 +53,7 @@ public struct ControlRequest: Codable, Equatable, Sendable {
         self.destination = destination
         self.existing = existing
         self.count = count
+        self.names = names
     }
 }
 

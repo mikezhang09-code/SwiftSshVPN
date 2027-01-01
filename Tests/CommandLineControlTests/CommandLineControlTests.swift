@@ -7,6 +7,20 @@ final class ControlArgumentsTests: XCTestCase {
         try ControlArguments.parse(words, currentDirectory: "/Users/me/work")
     }
 
+    func testExportAndImport() throws {
+        XCTAssertEqual(try parse("export", "vps.json").request,
+                       ControlRequest(command: .exportProfiles, paths: ["/Users/me/work/vps.json"]))
+        XCTAssertEqual(try parse("export", "~/x.json", "a1-ubuntu", "e2-ubuntu").request?.names, ["a1-ubuntu", "e2-ubuntu"])
+        XCTAssertEqual(try parse("import", "vps.json").request,
+                       ControlRequest(command: .importProfiles, paths: ["/Users/me/work/vps.json"], existing: .skip))
+        XCTAssertEqual(try parse("import", "vps.json", "--existing", "replace").request?.existing, .replace)
+        XCTAssertThrowsError(try parse("export"))
+        XCTAssertThrowsError(try parse("import"))
+        XCTAssertThrowsError(try parse("import", "a.json", "b.json"))
+        XCTAssertThrowsError(try parse("import", "a.json", "--existing", "merge"))
+        XCTAssertThrowsError(try parse("export", "a.json", "--force"))
+    }
+
     func testConnectWithAWait() throws {
         let invocation = try parse("connect", "a1-ubuntu", "--wait", "60")
         XCTAssertEqual(invocation.request, ControlRequest(command: .connect, profile: "a1-ubuntu"))

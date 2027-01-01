@@ -497,7 +497,20 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         recordEvent(category: .control, eventName: "connect_start", reasonCode: "user_connect", detail: "\(profile.proxyMode.rawValue) \(profile.hostname):\(profile.port)")
         appendLog("Starting \(profile.proxyMode.rawValue) for \(profile.username)@\(profile.hostname):\(profile.port) (build \(BuildInfo.commit))")
 
+        if let problem = JumpHost.validationError(profile) {
+            appendLog("[ssh] \(profile.name): \(problem)")
+            disconnectSync(nextState: .error(problem))
+            return
+        }
         let direct = directOpenSshCandidate(for: profile)
+        if direct == nil, profile.hasJumpHost {
+            // The built-in client cannot go through a jump host: it would connect to the VPS
+            // directly, past the jump host, without saying so.
+            let reason = "\(profile.name) connects through a jump host, which needs OpenSSH and a key, an agent or a saved password"
+            appendLog("[ssh] \(reason)")
+            disconnectSync(nextState: .error(reason))
+            return
+        }
         let previousStop = !isHoldingTunnel && !TunnelHelperClient.pendingStops.isIdle
         if direct == nil, !isHoldingTunnel, !previousStop {
             startLibsshSetup(profile: profile)
@@ -602,7 +615,10 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         let forceIPv4: Bool
         let allowPubkeyAgent: Bool
         let poolSize: Int
-        let proxyJump: String
+        /// `-J` or a `ProxyCommand` for the jump host, from `JumpHost`; empty without one.
+        let jumpArguments: [String]
+        /// Jump host names the password helper must not answer.
+        let askpassDenyHosts: [String]
         let identityAgent: String
         let keepalive: SshKeepaliveSettings
         /// Connect here instead of looking up `hostname`.
@@ -671,7 +687,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
     private func directOpenSshCandidate(for profile: VPNProfile) -> DirectOpenSshCandidate? {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/ssh") else { return nil }
-        let hasJump = !profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasJump = profile.hasJumpHost
         let hasAgent = !profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         guard let creds = directCredentials(for: profile, hasJump: hasJump, hasAgent: hasAgent) else { return nil }
@@ -762,16 +778,48 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             hostKeyChecking = approved
         }
 
+        // A jump host's key can be read directly, so it is shown for approval like a VPS's.
+        var hopChecking: HostKeyChecking = .strict
+        if let jump = JumpHost.structured(profile),
+           !SshKeyDiscovery.isHostKnown(hostname: jump.host, port: jump.port,
+                                        knownHostsFiles: [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]) {
+            if heldDialAddress != nil {
+                appendLog("[ssh] WARNING: the jump host \(jump.host) is not in known_hosts and names cannot be looked up while traffic is held; OpenSSH will record its key on first use")
+                hopChecking = .acceptNew
+            } else {
+                state = .connecting("Verifying host key for the jump host \(jump.host)...")
+                guard let approved = await approveScannedHostKey(hostname: jump.host, port: jump.port) else {
+                    guard connectionAttemptId == attemptId else { return }
+                    disconnectSync(nextState: .error("Host key for the jump host \(jump.host) was not approved"))
+                    return
+                }
+                guard connectionAttemptId == attemptId else { return }
+                hopChecking = approved
+            }
+        }
+
         state = .connecting("Starting OpenSSH tunnel pool...")
+        // ssh's TCP connection goes to the first hop: the jump host when there is one. Full VPN
+        // keeps that address outside the tunnel and the kill switch lets ssh reach it. A VPS
+        // behind a jump host is never looked up here; only the jump host can.
+        let firstHop = JumpHost.firstHop(of: profile)
         let resolvedIP: String?
         if let heldDialAddress {
             resolvedIP = heldDialAddress
         } else {
-            resolvedIP = await resolveRemoteIP(hostname: cleanHost)
+            resolvedIP = await resolveRemoteIP(hostname: firstHop.host)
         }
         guard connectionAttemptId == attemptId else { return }
-        let remoteIP = resolvedIP ?? cleanHost
+        let remoteIP = resolvedIP ?? firstHop.host
         let isIPv4 = Self.isIPv4Address(remoteIP)
+        let knownHostsFiles = [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]
+        let hop = JumpHost.HopSettings(
+            hostKeyChecking: hopChecking,
+            dialAddress: profile.hasJumpHost ? dialAddressOverride(for: profile) : nil,
+            mayUseAskpass: Self.jumpMayUseAskpass(profile: profile, vpsKeyPath: candidate.keyPath, secret: candidate.secret),
+            identityAgent: profile.identityAgent
+        )
+        let jumpArguments = JumpHost.sshArguments(for: profile, hop: hop, knownHostsFiles: knownHostsFiles, keepalive: profile.sshKeepalive)
         let cfg = ActiveOpenSshConfig(
             hostname: cleanHost,
             port: profile.port,
@@ -782,10 +830,11 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             forceIPv4: isIPv4,
             allowPubkeyAgent: candidate.allowPubkeyAgent,
             poolSize: max(1, min(4, profile.sshPoolSize)),
-            proxyJump: profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines),
+            jumpArguments: jumpArguments,
+            askpassDenyHosts: Self.askpassDenyHosts(for: profile),
             identityAgent: profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines),
             keepalive: profile.sshKeepalive,
-            dialAddress: dialAddressOverride(for: profile)
+            dialAddress: profile.hasJumpHost ? nil : dialAddressOverride(for: profile)
         )
 
         do {
@@ -813,6 +862,14 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             ensurePoolCapacity(config: cfg, attemptId: attemptId)
         } catch {
             guard connectionAttemptId == attemptId else { return }
+            if profile.hasJumpHost {
+                // No fallback: the built-in client would connect to the VPS past the jump host.
+                let reason = "Could not connect through the jump host \(JumpHost.firstHop(of: profile).host): \(error.localizedDescription)"
+                appendLog("[ssh] \(reason)")
+                if continueFailover(afterFailure: reason, isLocal: false) { return }
+                disconnectSync(nextState: .error(reason))
+                return
+            }
             appendLog("[ssh] Direct OpenSSH deferred to CSSH verification/auth: \(error.localizedDescription)")
             startLibsshSetup(profile: profile)
         }
@@ -1219,7 +1276,8 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 forceIPv4: config.forceIPv4,
                 enableControlMaster: isPrimary,
                 allowPubkeyAgent: config.allowPubkeyAgent,
-                proxyJump: config.proxyJump,
+                jumpArguments: config.jumpArguments,
+                askpassDenyHosts: config.askpassDenyHosts,
                 identityAgent: config.identityAgent,
                 keepalive: config.keepalive,
                 dialAddress: config.dialAddress
@@ -1401,7 +1459,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             // Early re-assertion only; reconnect loops wait for a confirmed result through
             // `confirmSystemKillSwitchForRecovery()` before handing traffic to a new transport.
             Task { @MainActor in
-                if let err = await helper.setSystemKillSwitch(block: true, vpsIP: remoteIP, sshPort: profile.port, bypassCidrs: bypass) {
+                if let err = await helper.setSystemKillSwitch(block: true, vpsIP: remoteIP, sshPort: JumpHost.firstHop(of: profile).port, bypassCidrs: bypass) {
                     self.appendLog("[VPN] Failed to enforce system kill switch: \(err)")
                     self.recordEvent(
                         category: .helper,
@@ -1430,7 +1488,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             bypassChinaIPs: profile.bypassChinaIPs,
             customBypassCIDRs: profile.customBypassCIDRs
         )
-        return await helper.setSystemKillSwitch(block: true, vpsIP: remoteIP, sshPort: profile.port, bypassCidrs: bypass)
+        return await helper.setSystemKillSwitch(block: true, vpsIP: remoteIP, sshPort: JumpHost.firstHop(of: profile).port, bypassCidrs: bypass)
     }
 
     /// Records a failed kill-switch confirmation during recovery and keeps traffic blocked.
@@ -2612,7 +2670,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         store.selectedProfileId = profile.id
         Task { @MainActor in
             // Names can still be looked up through the VPN now, but not once traffic is held.
-            let host = profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+            let host = JumpHost.firstHop(of: profile).host
             if Self.heldTunnelAddress(hostname: host, known: self.knownAddresses) == nil {
                 let address = await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -2735,10 +2793,14 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private func canHoldTunnel(for next: VPNProfile) -> Bool {
         guard let helper = tunnelHelper, !isRepairingHelper, supersededHelper == nil,
               tunnelRun != nil || (isHoldingTunnel && helper.mayHoldKillSwitch) else { return false }
-        guard next.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            // ssh connects to the jump host, and the helper routes only the VPS around the tunnel.
-            appendLog("[VPN] \(next.name) uses a jump host, which cannot be reached past the tunnel; taking the tunnel down, so traffic is not protected until it connects")
-            return false
+        // The helper routes the first hop around the tunnel: the jump host for a jump profile. A
+        // `-J` text whose first hop is a name cannot be used while names cannot be looked up.
+        if JumpHost.structured(next) == nil, JumpHost.freeText(next) != nil {
+            let first = JumpHost.firstHop(of: next).host
+            guard Self.isIPv4Address(first) || Self.isIPv6Address(first) else {
+                appendLog("[VPN] \(next.name)'s ProxyJump text starts with a name, which cannot be looked up past the tunnel; taking the tunnel down, so traffic is not protected until it connects")
+                return false
+            }
         }
         return true
     }
@@ -2750,9 +2812,23 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         return known[host.lowercased()]
     }
 
+    /// The jump host may use the password helper only when it logs in with the VPS's own key:
+    /// then the helper can only be asked for that key's passphrase.
+    nonisolated static func jumpMayUseAskpass(profile: VPNProfile, vpsKeyPath: String?, secret: String?) -> Bool {
+        guard profile.authMode == .sshKey, !(secret ?? "").isEmpty,
+              let jumpKey = JumpHost.structured(profile)?.keyPath, let vpsKeyPath else { return false }
+        return jumpKey == SshConfigParser.expandPath(vpsKeyPath)
+    }
+
+    /// Jump host names the password helper must refuse, leaving out the VPS's own name.
+    nonisolated static func askpassDenyHosts(for profile: VPNProfile) -> [String] {
+        let vps = profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return JumpHost.hostNames(profile).filter { $0.lowercased() != vps }
+    }
+
     private func dialAddressOverride(for profile: VPNProfile) -> String? {
         guard let heldDialAddress,
-              heldDialAddress != profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+              heldDialAddress != JumpHost.firstHop(of: profile).host else { return nil }
         return heldDialAddress
     }
 
@@ -2761,14 +2837,15 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     /// attempt must not go on; the next one is scheduled then.
     private func pointHeldTunnel(at profile: VPNProfile, attemptId: UUID) async -> Bool {
         guard let helper = tunnelHelper else { return true }
-        guard let address = Self.heldTunnelAddress(hostname: profile.hostname, known: knownAddresses) else {
-            failHeldAttempt("The address of \(profile.hostname) is not known, and names cannot be looked up while traffic is blocked", isLocal: false)
+        let firstHop = JumpHost.firstHop(of: profile)
+        guard let address = Self.heldTunnelAddress(hostname: firstHop.host, known: knownAddresses) else {
+            failHeldAttempt("The address of \(firstHop.host) is not known, and names cannot be looked up while traffic is blocked", isLocal: false)
             return false
         }
         if helper.mayHoldKillSwitch {
             let bypass = tunnelRun?.settings.bypassCidrs
                 ?? TunnelRunSettings(profile: profile, ipv6TcpEnabled: false).bypassCidrs
-            let outcome = await helper.confirmSystemKillSwitch(vpsIP: address, sshPort: profile.port, bypassCidrs: bypass)
+            let outcome = await helper.confirmSystemKillSwitch(vpsIP: address, sshPort: JumpHost.firstHop(of: profile).port, bypassCidrs: bypass)
             guard connectionAttemptId == attemptId else { return false }
             switch outcome {
             case .confirmed:
@@ -2804,12 +2881,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
     /// Remembers where the profiles' servers are while names can be looked up.
     private func rememberAddresses(connected profile: VPNProfile, remoteIP: String, attemptId: UUID) {
-        let current = profile.hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let current = JumpHost.firstHop(of: profile).host.lowercased()
         if Self.isIPv4Address(remoteIP) || Self.isIPv6Address(remoteIP) {
             knownAddresses[current] = remoteIP
         }
         guard store.autoFailover else { return }
-        let others = Set(store.profiles.map { $0.hostname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let others = Set(store.profiles.map { JumpHost.firstHop(of: $0).host.lowercased() })
             .filter { !$0.isEmpty && $0 != current && !Self.isIPv4Address($0) && !Self.isIPv6Address($0) }
         guard !others.isEmpty else { return }
         Task { @MainActor in
@@ -2835,7 +2912,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         try await helper.start(
             socksPort: settings.socksPort,
             vpsIP: remoteIP,
-            sshPort: profile.port,
+            sshPort: JumpHost.firstHop(of: profile).port,
             ipv6TcpEnabled: settings.ipv6TcpEnabled,
             bypassCidrs: settings.bypassCidrs,
             proxyCidrs: settings.proxyCidrs,
@@ -2850,12 +2927,12 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     private func takeOverHeldTunnel(_ held: TunnelHelperClient, profile: VPNProfile, remoteIP: String, settings: TunnelRunSettings) async throws {
         if profile.systemKillSwitch {
             if let error = await held.setSystemKillSwitch(
-                block: true, vpsIP: remoteIP, sshPort: profile.port, bypassCidrs: settings.bypassCidrs
+                block: true, vpsIP: remoteIP, sshPort: JumpHost.firstHop(of: profile).port, bypassCidrs: settings.bypassCidrs
             ) {
                 throw NSError(domain: "VPNManager", code: -3, userInfo: [NSLocalizedDescriptionKey: "System kill switch not confirmed: \(error)"])
             }
         } else if held.mayHoldKillSwitch {
-            await releaseKillSwitch(held, remoteIP: remoteIP, sshPort: profile.port)
+            await releaseKillSwitch(held, remoteIP: remoteIP, sshPort: JumpHost.firstHop(of: profile).port)
         }
     }
 
@@ -2876,7 +2953,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
         attemptId: UUID
     ) async throws -> (helper: TunnelHelperClient, utunName: String)? {
         appendLog("[VPN] \(profile.name) needs other tunnel settings; replacing the kept tunnel with traffic blocked")
-        let outcome = await held.confirmSystemKillSwitch(vpsIP: remoteIP, sshPort: profile.port, bypassCidrs: settings.bypassCidrs)
+        let outcome = await held.confirmSystemKillSwitch(vpsIP: remoteIP, sshPort: JumpHost.firstHop(of: profile).port, bypassCidrs: settings.bypassCidrs)
         guard connectionAttemptId == attemptId else { return nil }
         let blocked = outcome == .confirmed
         if !blocked {
@@ -2905,7 +2982,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             return nil
         }
         if blocked, !profile.systemKillSwitch {
-            await releaseKillSwitch(helper, remoteIP: remoteIP, sshPort: profile.port)
+            await releaseKillSwitch(helper, remoteIP: remoteIP, sshPort: JumpHost.firstHop(of: profile).port)
         }
         return (helper, utunName)
     }
@@ -2949,7 +3026,9 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
                 forceIPv4: Self.isIPv4Address(remoteIP),
                 allowPubkeyAgent: false,
                 poolSize: max(1, min(4, profile.sshPoolSize)),
-                proxyJump: profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines),
+                // The built-in client never serves a jump profile (see `connect`).
+                jumpArguments: [],
+                askpassDenyHosts: [],
                 identityAgent: profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines),
                 keepalive: profile.sshKeepalive,
                 dialAddress: dialAddressOverride(for: profile)
@@ -3312,7 +3391,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             let gate = await Self.gateHelperRepair(
                 protectionRequired: profile.systemKillSwitch,
                 confirm: {
-                    await oldHelper.confirmSystemKillSwitch(vpsIP: remoteIP, sshPort: profile.port, bypassCidrs: bypassCidrs)
+                    await oldHelper.confirmSystemKillSwitch(vpsIP: remoteIP, sshPort: JumpHost.firstHop(of: profile).port, bypassCidrs: bypassCidrs)
                 },
                 isCurrent: { [weak self] in
                     guard let self else { return false }
@@ -4633,9 +4712,20 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
             "-o", "TCPKeepAlive=yes",
             "-o", "StrictHostKeyChecking=accept-new"
         ]
-        let cleanJump = profile.proxyJump.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !cleanJump.isEmpty {
-            args += ["-J", cleanJump]
+        let knownHostsForJump = [store.knownHostsPath, SshKeyDiscovery.userKnownHostsPath]
+        if let jump = JumpHost.structured(profile) {
+            let known = SshKeyDiscovery.isHostKnown(hostname: jump.host, port: jump.port, knownHostsFiles: knownHostsForJump)
+            let expandedKey = resolvedKeyPath.map { SshConfigParser.expandPath($0) }
+            let hop = JumpHost.HopSettings(
+                hostKeyChecking: known ? .strict : .acceptNew,
+                dialAddress: nil,
+                mayUseAskpass: Self.jumpMayUseAskpass(profile: profile, vpsKeyPath: expandedKey,
+                                                      secret: store.passphrase(for: profile)),
+                identityAgent: profile.identityAgent
+            )
+            args += JumpHost.sshArguments(for: profile, hop: hop, knownHostsFiles: knownHostsForJump, keepalive: profile.sshKeepalive)
+        } else {
+            args += JumpHost.sshArguments(for: profile, hop: JumpHost.HopSettings(), knownHostsFiles: knownHostsForJump, keepalive: profile.sshKeepalive)
         }
         let cleanAgent = SshConfigParser.expandPath(profile.identityAgent.trimmingCharacters(in: .whitespacesAndNewlines))
         if !cleanAgent.isEmpty {
@@ -4673,7 +4763,7 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
 
         var askpassDir: URL?
         if let secret, !secret.isEmpty {
-            askpassDir = try? OpenSshTunnelProcess.createAskpassEnv(secret: secret, env: &env)
+            askpassDir = try? OpenSshTunnelProcess.createAskpassEnv(secret: secret, env: &env, denyHosts: Self.askpassDenyHosts(for: profile))
         }
         args.append(target)
 
@@ -4895,7 +4985,13 @@ final class VPNManager: ObservableObject, VpnSessionDelegate {
     var currentLogLines: [String] { logBuffer.lines }
 
     func exportSupportBundleData() throws -> Data {
-        let endpoint = activeProfile.map { "\($0.username)@\($0.hostname):\($0.port)" }
+        let endpoint = activeProfile.map { profile -> String in
+            let vps = "\(profile.username)@\(profile.hostname):\(profile.port)"
+            guard profile.hasJumpHost else { return vps }
+            let hop = JumpHost.firstHop(of: profile)
+            let kind = JumpHost.structured(profile) != nil ? "jump host" : "-J text"
+            return "\(vps) via \(hop.host):\(hop.port) (\(kind))"
+        }
         let snapshot = metricsCollector.buildSnapshot(
             bytesSent: bytesSent,
             bytesReceived: bytesReceived,

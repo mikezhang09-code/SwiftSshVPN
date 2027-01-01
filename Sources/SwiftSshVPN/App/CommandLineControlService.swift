@@ -84,6 +84,10 @@ final class CommandLineControlService {
             return ControlResponse(ok: true, lines: Array(vpn.currentLogLines.suffix(count)))
         case .upload, .download:
             return transfer(request)
+        case .exportProfiles:
+            return exportProfiles(request)
+        case .importProfiles:
+            return importProfiles(request)
         }
     }
 
@@ -143,6 +147,62 @@ final class CommandLineControlService {
         }
         vpn.appendLog("[CLI] support bundle written to \(path)")
         return ControlResponse(ok: true, message: "Support bundle written to \(path).")
+    }
+
+    private func exportProfiles(_ request: ControlRequest) -> ControlResponse {
+        guard let path = request.paths?.first, path.hasPrefix("/") else { return .failure("export needs a file name.") }
+        guard !FileManager.default.fileExists(atPath: path) else {
+            return .failure("\(path) already exists; choose another name.")
+        }
+        var selection: [VPNProfile]?
+        if let names = request.names {
+            do { selection = try names.map { try profile(named: $0) } } catch let refusal as Refusal {
+                return .failure(refusal.message)
+            } catch {
+                return .failure(error.localizedDescription)
+            }
+        }
+        do {
+            let data = try store.exportProfiles(selection)
+            try data.write(to: URL(fileURLWithPath: path), options: .withoutOverwriting)
+        } catch {
+            return .failure("The profiles could not be written: \(error.localizedDescription)")
+        }
+        let count = selection?.count ?? store.profiles.count
+        vpn.appendLog("[CLI] \(count) profile(s) exported to \(path)")
+        return ControlResponse(ok: true, message: "\(count) profile(s) written to \(path). Passwords, passphrases and key files are not in it.")
+    }
+
+    private func importProfiles(_ request: ControlRequest) -> ControlResponse {
+        guard let path = request.paths?.first, path.hasPrefix("/") else { return .failure("import needs a file name.") }
+        let policy: ProfileImportPolicy
+        switch request.existing ?? .skip {
+        case .skip: policy = .skip
+        case .replace: policy = .replace
+        case .keepBoth: policy = .keepBoth
+        }
+        let plan: ProfileImportPlan
+        do {
+            plan = try store.planImport([URL(fileURLWithPath: path)], policy: policy)
+        } catch {
+            return .failure("\(path) could not be imported: \(error.localizedDescription)")
+        }
+        if let activeId = vpn.activeProfileID, let active = store.profiles.first(where: { $0.id == activeId }),
+           vpn.state.isConnected || vpn.state.isBusy,
+           plan.replaced.contains(where: { $0.compare(active.name, options: .caseInsensitive) == .orderedSame }) {
+            return .failure("\(active.name) is in use; disconnect before replacing it, or import with --existing skip.")
+        }
+        do {
+            try store.applyImport(plan)
+        } catch {
+            return .failure("The profiles were imported, but the host keys could not be saved: \(error.localizedDescription)")
+        }
+        vpn.appendLog("[CLI] imported \(path): \(plan.summary)")
+        var lines = plan.added.map { "added: \($0)" } + plan.replaced.map { "replaced: \($0)" }
+            + plan.skipped.map { "skipped: \($0)" }
+        lines += plan.passedOver.map { "not an export, passed over: \($0)" }
+        lines += plan.warnings.map { "warning: \($0)" }
+        return ControlResponse(ok: true, message: "Imported: \(plan.summary).", lines: lines)
     }
 
     private func transfer(_ request: ControlRequest) -> ControlResponse {
