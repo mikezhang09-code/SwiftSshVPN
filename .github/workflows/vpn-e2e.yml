@@ -6,7 +6,7 @@ name: VPN end-to-end
 # See docs/runner-e2e.md.
 #
 #   pull requests, main:  the quick set (about 5 minutes)
-#   nightly, label e2e-full on a pull request, or Run workflow:  everything (about 20 minutes)
+#   weekly, label e2e-full on a pull request, or Run workflow:  everything (about 20 minutes)
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ on:
         description: Tests to run
         default: connect switch sshonly files bigfile lossy failover speed jump profiles off
   schedule:
-    - cron: "0 19 * * *"   # 03:00 in UTC+8
+    - cron: "0 19 * * 6"   # Sundays 03:00 in UTC+8 (Saturdays 19:00 UTC)
   push:
     branches: [ main ]
   pull_request:

@@ -27,7 +27,7 @@ VPSes, on every pull request, on `main` and by hand (Actions > VPN end-to-end > 
 | failover | the runner drops all traffic to a1:22: on ci-e2 within 75 s, nothing outside the VPN, then back to ci-a1 | full |
 | speed | one download vs four at once through the tunnel, and a 100 MB SFTP download and upload, plain and with 150 ms added (information only) | full |
 
-Pull requests and `main` run the quick set (always). The full set runs nightly at 03:00 (UTC+8),
+Pull requests and `main` run the quick set (always). The full set runs weekly, Sundays at 03:00 (UTC+8),
 when a pull request has the label `e2e-full`, or by hand (Actions > VPN end-to-end > Run workflow,
 where the tests can be chosen). Faults are made on the runner with pf and dummynet, never on the
 VPSes. The speed test downloads a 100 MB file from `sshvpn-ci-speed.service` on a1-ubuntu, a
