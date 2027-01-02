@@ -46,8 +46,12 @@ mkdir -p "$OUT"
 
 FAILS=0
 pass() { echo "PASS  [$1] $2" | tee -a "$OUT/results.txt"; }
-fail() { echo "FAIL  [$1] $2" | tee -a "$OUT/results.txt"; FAILS=$((FAILS + 1)); }
-warn() { echo "WARN  [$1] $2" | tee -a "$OUT/results.txt"; }
+# On GitHub, failures and warnings are also annotations: shown on the run's page and readable
+# through the public API (check-runs/<job>/annotations) without signing in, unlike the logs and
+# the results artifact. Used by the weekly check of the scheduled run.
+annotate() { [ -n "${GITHUB_ACTIONS:-}" ] && echo "::$1 title=$2::$(printf '%s' "$3" | sed 's/%/%25/g')" || true; }
+fail() { echo "FAIL  [$1] $2" | tee -a "$OUT/results.txt"; FAILS=$((FAILS + 1)); annotate error "$1" "$2"; }
+warn() { echo "WARN  [$1] $2" | tee -a "$OUT/results.txt"; annotate warning "$1" "$2"; }
 info() { echo "INFO  [$1] $2" | tee -a "$OUT/results.txt"; }
 step() { echo; echo "== $(date +%T) $*"; }
 event() { echo "$(date +%T) $*" | tee -a "$OUT/events.txt"; }
